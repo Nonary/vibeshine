@@ -39,18 +39,24 @@ namespace VibeSpeakers.Setup {
 }
 '@}
 }
+function RequireSetupStateAcl($acl){
+ $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+ $trusted=@('S-1-5-18','S-1-5-32-544')
+ Require ($descriptor.Owner.Value -in $trusted -and $null -ne $descriptor.DiscretionaryAcl) 'Setup state must have an administrative owner and a DACL'
+ foreach($ace in $descriptor.DiscretionaryAcl){
+  if([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly){continue}
+  Require ($ace -is [Security.AccessControl.QualifiedAce]) 'Unrecognized setup state ACE'
+  if($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessDenied){continue}
+  Require ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed) 'Unrecognized setup access rule'
+  # Include delete-child, generic write/all, ownership, and DACL changes.
+  Require ($ace.SecurityIdentifier.Value -in $trusted -or ($ace.AccessMask -band 0x500D0156L) -eq 0) 'Setup state has untrusted write permissions'
+ }
+}
 function ReadState([string]$sid){
  $file=Join-Path (StateDirectory $sid) 'setup.json'
  if(!(Test-Path -LiteralPath $file)){return $null}
  NoLinks $file
- $acl=Get-Acl -LiteralPath $file
- Require ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -in @('S-1-5-18','S-1-5-32-544')) 'Setup state is not administrator-owned'
- foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-  if($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')){
-   $unsafe=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor [Security.AccessControl.FileSystemRights]::Delete
-   Require (($ace.FileSystemRights -band $unsafe) -eq 0) 'Setup state has untrusted write permissions'
-  }
- }
+ RequireSetupStateAcl (Get-Acl -LiteralPath $file)
  $value=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
  Require ($value.Schema -ceq 'vibe-speakers-setup/1' -and $value.UserSid -ceq $sid) 'Setup journal belongs to another user or version'
  return $value
@@ -89,9 +95,22 @@ function CheckPayload {
 
 function CheckDriverPackage {
  $dir=Join-Path (PackageRoot) 'drivers\usbip-win2'
- $lock=Get-Content (Join-Path $dir 'release-lock.json') -Raw|ConvertFrom-Json
+ $lock=Get-Content -LiteralPath (Join-Path $dir 'release-lock.json') -Raw|ConvertFrom-Json
  Require ($lock.version -ceq '0.9.8.1' -and $lock.installer_sha256 -ieq '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A') 'Wrong USB/IP package version'
- foreach($p in $lock.files.PSObject.Properties){Require ((Hash (Join-Path $dir $p.Name)) -ieq $p.Value) ('Signed package hash differs: '+$p.Name)}
+ # This setup source is bound to the MSI. An installed manifest cannot select
+ # other paths or redefine the expected bytes for privileged driver staging.
+ $expected=@{
+  'usbip2_ude.inf'='1ae9e8dc497929de1a6be1291ae1dca6a19e7fd6c0351e8c266f65dd91f15073'
+  'usbip2_ude.sys'='abd4fc43dce40e027e4acc884cbfe92433e026206f6565c5ee5284a39441169a'
+  'usbip2_ude.cat'='84dd6cc5985857adf1514a9ee202210ff3ee1384c9be40fd49d6810e23e25f3a'
+  'usbip2_filter.inf'='b7fe01b04793d2f83cf3407601f2c835f1a10c2618e32a52c8fdef1da6b79bff'
+  'usbip2_filter.sys'='b93a5fc3c23d56f9b49634742374e32f269e53f764caa2d5fcb43e3259f7eced'
+  'usbip2_filter.cat'='f259d60bdb5ad9d7a976418bfc9156b788dfcec9b67c8d05d036eb03fb18ffe1'
+ }
+ Require (@($lock.files.PSObject.Properties).Count -eq $expected.Count) 'Unexpected USB/IP package contents'
+ foreach($name in $expected.Keys){
+  Require ($lock.files.$name -ieq $expected[$name] -and (Hash (Join-Path $dir $name)) -ieq $expected[$name]) ('Signed package hash differs: '+$name)
+ }
  foreach($name in 'usbip2_ude.cat','usbip2_filter.cat','usbip2_ude.sys','usbip2_filter.sys'){
   $signature=Get-AuthenticodeSignature -LiteralPath (Join-Path $dir $name)
   Require ($signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'CN=Microsoft Windows Hardware Compatibility Publisher(,|$)') ('Microsoft signature invalid: '+$name)
@@ -140,14 +159,7 @@ function ReadBootObservation([string]$file,[string]$boot,[int]$secureBoot){
  Require ((Split-Path $parent) -ieq $temp -and (Split-Path $parent -Leaf) -match '^VibeshineInstallerRecovery_[0-9a-f]{32}$') 'Security observation is outside the protected installer namespace'
  NoLinks $full
  foreach($path in @($parent,$full)){
-  $acl=Get-Acl -LiteralPath $path
-  Require ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -in @('S-1-5-18','S-1-5-32-544')) 'Security observation is not administrator-owned'
-  foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-   if($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')){
-    $writes=0x500D0156L
-    Require (([long]$ace.FileSystemRights -band $writes) -eq 0) 'Security observation has untrusted writers'
-   }
-  }
+  RequireSetupStateAcl (Get-Acl -LiteralPath $path)
  }
  $stream=[IO.FileStream]::new($full,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
  try{

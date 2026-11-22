@@ -23,13 +23,8 @@ function ProtectedAcl([bool]$directory){
  return $acl
 }
 function CheckJournalDirectory([string]$path){
- NoLinks $path;$acl=Get-Acl -LiteralPath $path
- Require ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -in @('S-1-5-18','S-1-5-32-544')) 'Setup journal directory is not administrator-owned; do not take over foreign state'
- foreach($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-  if($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')){
-   Require (($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Write) -eq 0 -and ($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ChangePermissions) -eq 0 -and ($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Delete) -eq 0 -and ($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::TakeOwnership) -eq 0) 'Untrusted write access on setup journal'
-  }
- }
+ NoLinks $path
+ RequireSetupStateAcl (Get-Acl -LiteralPath $path)
 }
 function SaveProtected([string]$name,$value){
  CheckJournalDirectory $stateDir
@@ -84,7 +79,7 @@ function RemoveOwned($state){
    MarkRemoved $state
   }finally{$lease.Dispose()}
  }else{
-  Require ($state.Phase -eq 'Installing') 'Ready controller instance is missing from the journal'
+  Require ($state.Phase -eq 'Installing' -and $state.RegistrationAttempted -is [bool] -and !$state.RegistrationAttempted) 'Controller identity is unknown; preserve the journal and inspect the device before retrying'
   MarkRemoved $state
  }
 }
@@ -143,7 +138,7 @@ try{
  $token=[guid]::NewGuid().ToString('N')
  $sddl=[VibeSpeakers.Setup.UsbIpDeviceSecurity]::Sddl($TargetUserSid)
  $pending=[pscustomobject]@{Schema='vibe-speakers-setup/1';UserSid=$TargetUserSid;UserAccount=$targetAccount;Token=$token;TargetSddl=$sddl;
-  Phase='Installing';ControllerInstance='';CreatedUtc=[datetime]::UtcNow.ToString('o');RemovedUtc=$null;CreatedByVibeshine=$true;SharedDriversRetained=$true;
+  Phase='Installing';RegistrationAttempted=$false;ControllerInstance='';CreatedUtc=[datetime]::UtcNow.ToString('o');RemovedUtc=$null;CreatedByVibeshine=$true;SharedDriversRetained=$true;
    SetupBoot=$facts.BootTime;RebootRequired=$false;InstallRoot=(PackageRoot);InstallerTransaction=$InstallerTransaction;
    InstallerBootReceipt=$BootReceipt;InstallerCommitted=([string]::IsNullOrEmpty($InstallerTransaction))}
  SaveProtected 'setup.json' $pending
@@ -156,6 +151,9 @@ try{
   }
  }
  $record=[Action[string]]{param($id) $pending.ControllerInstance=$id;SaveProtected 'setup.json' $pending}
+ # A crash between PnP registration and the ID callback must remain recoverable.
+ $pending.RegistrationAttempted=$true
+ SaveProtected 'setup.json' $pending
  $created=[VibeSpeakers.Setup.UsbControllerSetup]::Create($token,$sddl,$record)
  $pending.ControllerInstance=$created.InstanceId
  $pending.RebootRequired=$pending.RebootRequired -or $created.RebootRequired
@@ -170,7 +168,7 @@ try{
  $failure=$_
  if($pending){
   try{
-   if(!$pending.ControllerInstance -or [VibeSpeakers.Setup.UsbControllerSetup]::LastCreateRolledBack){MarkRemoved $pending}
+   if([VibeSpeakers.Setup.UsbControllerSetup]::LastCreateRolledBack){MarkRemoved $pending}
    else{RemoveOwned $pending}
   }catch{
    Write-Output ('VIBE_SPEAKERS_WARNING: Owned device cleanup could not complete: '+$_.Exception.Message)

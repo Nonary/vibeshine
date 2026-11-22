@@ -43,9 +43,10 @@ namespace VibeSpeakers.Setup {
    }finally{SetupDiDestroyDeviceInfoList(s);}
   }
   public static RootResult Create(string token,string sddl,Action<string> registeredJournal){
+   LastCreateRolledBack=true; // No PnP registration has been attempted yet.
    string marker=Marker(token);var descriptor=UsbIpDeviceSecurity.FromSddl(sddl);
    var security=Convert.FromBase64String(descriptor.BytesBase64);
-   IntPtr s=NewSet();bool registered=false,installed=false;string createdId=null;var i=NewInfo();LastCreateRolledBack=false;
+   IntPtr s=NewSet();bool registrationAttempted=false,installed=false;string createdId=null;var i=NewInfo();
    try{
     Guid g=Class;Check(SetupDiCreateDeviceInfoW(s,"USB",ref g,"Vibe Speakers transport",IntPtr.Zero,1,ref i));
     byte[] ids=Encoding.Unicode.GetBytes("ROOT\\USBIP_WIN2\\UDE\0\0");
@@ -53,7 +54,8 @@ namespace VibeSpeakers.Setup {
     byte[] name=Encoding.Unicode.GetBytes(marker+"\0");Check(SetupDiSetDeviceRegistryPropertyW(s,ref i,12,name,(uint)name.Length));
     var key=new Key{Format=new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),Id=26};
     Check(SetupDiSetDevicePropertyW(s,ref i,ref key,20,security,(uint)security.Length,0));
-    Check(SetupDiCallClassInstaller(0x19,s,ref i));registered=true;
+    registrationAttempted=true;LastCreateRolledBack=false;
+    Check(SetupDiCallClassInstaller(0x19,s,ref i));
     var id=new StringBuilder(512);uint required;Check(SetupDiGetDeviceInstanceIdW(s,ref i,id,(uint)id.Capacity,out required));
     createdId=id.ToString();registeredJournal(createdId);
     bool reboot;Check(DiInstallDevice(IntPtr.Zero,s,ref i,IntPtr.Zero,0,out reboot));
@@ -64,8 +66,7 @@ namespace VibeSpeakers.Setup {
     if(ReadMarker(s,ref i)!=marker)throw new InvalidOperationException("Own marker changed during installation");
     installed=true;return new RootResult{InstanceId=id.ToString(),Marker=marker,RebootRequired=reboot};
    }finally{
-    if(!registered)LastCreateRolledBack=true;
-    if(registered&&!installed){
+    if(registrationAttempted&&!installed){
      // This is the private SetupAPI handle created above. It cannot refer to a
      // controller from an older journal, even when the instance-ID read failed.
      try{LastCreateRolledBack=SetupDiCallClassInstaller(5,s,ref i);}catch{}

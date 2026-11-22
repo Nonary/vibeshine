@@ -152,17 +152,12 @@
     <CustomAction Id="RollbackVibeSpeakers" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="rollback" Return="ignore" Impersonate="no" />
     <CustomAction Id="CommitVibeSpeakers" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="commit" Return="ignore" Impersonate="no" />
     <CustomAction Id="DisableVibeSpeakers" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="commit" Return="ignore" Impersonate="no" />
-    <CustomAction Id="SetInstallVibeSpeakers" Property="InstallVibeSpeakers"
-      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;[INSTALL_ROOT]VibeSpeakers\Setup\Invoke-AdminSetup.ps1&quot; -Action Install -TargetUserSid &quot;[VIBE_SETUP_USER_SID]&quot; -InstallerTransaction &quot;[ProductCode]&quot; -BootReceipt &quot;[VIBE_SETUP_BOOT_RECEIPT]&quot; -ConfirmSetup" />
-    <CustomAction Id="SetRollbackVibeSpeakers" Property="RollbackVibeSpeakers"
-      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;[INSTALL_ROOT]VibeSpeakers\Setup\Invoke-AdminSetup.ps1&quot; -Action Rollback -TargetUserSid &quot;[VIBE_SETUP_USER_SID]&quot; -InstallerTransaction &quot;[ProductCode]&quot; -BootReceipt &quot;[VIBE_SETUP_BOOT_RECEIPT]&quot; -ConfirmSetup" />
-    <CustomAction Id="SetCommitVibeSpeakers" Property="CommitVibeSpeakers"
-      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;[INSTALL_ROOT]VibeSpeakers\Setup\Invoke-AdminSetup.ps1&quot; -Action Commit -TargetUserSid &quot;[VIBE_SETUP_USER_SID]&quot; -InstallerTransaction &quot;[ProductCode]&quot; -BootReceipt &quot;[VIBE_SETUP_BOOT_RECEIPT]&quot; -ConfirmSetup" />
+    <CustomAction Id="SetInstallVibeSpeakers" BinaryKey="InstallRootGuard" DllEntry="SetInstallVibeSpeakers" Execute="immediate" Return="check" />
+    <CustomAction Id="SetRollbackVibeSpeakers" BinaryKey="InstallRootGuard" DllEntry="SetRollbackVibeSpeakers" Execute="immediate" Return="check" />
+    <CustomAction Id="SetCommitVibeSpeakers" BinaryKey="InstallRootGuard" DllEntry="SetCommitVibeSpeakers" Execute="immediate" Return="check" />
     <CustomAction Id="RemoveVibeSpeakers" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="check" Impersonate="no" />
-    <CustomAction Id="SetRemoveVibeSpeakers" Property="RemoveVibeSpeakers"
-      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;[INSTALL_ROOT]VibeSpeakers\Setup\Remove-Installed.ps1&quot;" />
-    <CustomAction Id="SetDisableVibeSpeakers" Property="DisableVibeSpeakers"
-      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;[INSTALL_ROOT]VibeSpeakers\Setup\Remove-Installed.ps1&quot;" />
+    <CustomAction Id="SetRemoveVibeSpeakers" BinaryKey="InstallRootGuard" DllEntry="SetRemoveVibeSpeakers" Execute="immediate" Return="check" />
+    <CustomAction Id="SetDisableVibeSpeakers" BinaryKey="InstallRootGuard" DllEntry="SetDisableVibeSpeakers" Execute="immediate" Return="check" />
     <CustomAction Id="InstallUsbIpTransport" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
     <CustomAction Id="RegisterVulkanHdrLayer" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Return="ignore" Impersonate="no" />
 
