@@ -427,14 +427,10 @@ struct usb_session_t::impl_t {
       const auto previous_format=format_backend->read();
       const auto desired_format=format_backend->target(format);
       evidence["format_change_required"]=previous_format!=desired_format;
-      if(previous_format!=desired_format){
-        format_backend->set(desired_format);
-        const auto observed=format_backend->read();
-        const auto settled=format_backend->settle(desired_format,observed,format_backend->read_public_mix());
-        need(settled.target_matched,"Owned USB format did not settle");
-        evidence["format_settle_reads"]=settled.reads;
-        evidence["format_settle_qpc"]=settled.final_read_qpc;
-      }
+      const auto settled=settle_owned_usb_format(*format_backend,previous_format,desired_format);
+      evidence["format_settle_reads"]=settled.reads;
+      evidence["format_settle_qpc"]=settled.final_read_qpc;
+      need(settled.target_matched,"Owned USB format did not settle");
       std::string binding_error;const auto binding_ok=usb_source_t::inspect_binding(bound,binding_error);need(binding_ok,binding_error.empty()?"Read-only USB binding check failed":binding_error.c_str());evidence["binding_sha256"]=binding_sha;evidence["binding"]=binding;evidence["ready"]=true;evidence["ready_qpc"]=qpc();
       need(!cancelled||!cancelled(),"Managed USB start cancelled before role assignment");
       *target=bound.endpoint;const auto assignment=manager->assign(*context.get(),bound.endpoint,false);assigned=true;need(assignment==0,"USB render-role assignment failed");evidence["roles_assigned"]=context->control->render_roles();need(std::all_of(evidence["roles_assigned"].begin(),evidence["roles_assigned"].end(),[this](const json& id){return id==bound.endpoint;}),"USB render-role assignment readback differs");evidence["assignment_qpc"]=qpc();receipt("ready");return true;

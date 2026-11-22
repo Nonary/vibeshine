@@ -34,6 +34,21 @@ namespace {
       if(s.partial_readback&&s.sets==1)s.current.mix_format={2};
     }
   };
+  struct delayed_public_mix : backend {
+    using backend::backend;
+    std::vector<unsigned char> public_mix{2};
+    bool converges = true;
+    std::vector<unsigned char> read_public_mix() override { return public_mix; }
+    atmos_format_settle_t settle(const atmos_device_state_t &target, const atmos_device_state_t &policy,
+                                 const std::vector<unsigned char> &observed_mix) override {
+      check(observed_mix == public_mix);
+      if (converges) public_mix = target.mix_format;
+      atmos_format_settle_t result;
+      result.target_matched = policy == target && public_mix == target.mix_format;
+      result.timed_out = !result.target_matched;
+      return result;
+    }
+  };
   struct affinity {std::thread::id owner;bool correct=true;unsigned calls=0;};
   struct affine_probe:backend {
     affinity &a;
@@ -57,6 +72,22 @@ int main(){try{
   check((atmos_format_t{6,0x60f,32,24}.valid()));check(!(atmos_format_t{6,0x63f,32,24}.valid()));
   check(!(atmos_format_t{12,0x2d63f,32,16}.valid()));
   state normal;
+  {
+    state device;
+    delayed_public_mix live(device);
+    const auto target = live.target({});
+    device.current = target;
+    check(live.read_public_mix() != target.mix_format);
+    const auto settled = settle_owned_usb_format(live, live.read(), target);
+    check(live.read_public_mix() == target.mix_format && settled.target_matched && device.sets == 0);
+    live.public_mix = {9};
+    live.converges = false;
+    const auto unavailable = settle_owned_usb_format(live, live.read(), target);
+    check(unavailable.timed_out && !unavailable.target_matched && device.sets == 0);
+    device.current = {{1}, {2}};
+    live.converges = true;
+    check(settle_owned_usb_format(live, live.read(), target).target_matched && device.sets == 1);
+  }
   {atmos_device_lease_t lease(std::make_unique<backend>(normal));check(lease.inspect()&&normal.sets==0);check(lease.apply({}));check(lease.report().active);check(lease.restore()&&lease.report().restore==atmos_restore_e::restored);check(lease.restore());}
   check(normal.current==(atmos_device_state_t{{1},{2}})&&normal.sets==2);
   state partial_readback;partial_readback.partial_readback=true;

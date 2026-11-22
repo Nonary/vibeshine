@@ -53,6 +53,8 @@ namespace audio {
     virtual atmos_device_state_t target(const atmos_format_t &) = 0;
     virtual void set(const atmos_device_state_t &) = 0;
   };
+  atmos_format_settle_t settle_owned_usb_format(atmos_device_backend_t &backend,
+      atmos_device_state_t current, const atmos_device_state_t &target);
   enum class atmos_restore_e { untouched, restored, conflict, failed };
   struct atmos_device_report_t {
     bool applied = false, active = false, apply_readback_valid = false;

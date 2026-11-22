@@ -59,6 +59,15 @@ namespace audio {
   std::unique_ptr<atmos_device_backend_t> make_affine_atmos_backend(std::function<std::unique_ptr<atmos_device_backend_t>()> factory) {
     return std::make_unique<affine_backend>(std::move(factory));
   }
+  atmos_format_settle_t settle_owned_usb_format(atmos_device_backend_t &backend,
+      atmos_device_state_t current, const atmos_device_state_t &target) {
+    if (current != target) {
+      backend.set(target);
+      current = backend.read();
+    }
+    // Windows may have applied the policy before the public audio client sees it.
+    return backend.settle(target, current, backend.read_public_mix());
+  }
   atmos_device_lease_t::atmos_device_lease_t(std::unique_ptr<atmos_device_backend_t> backend):backend_(std::move(backend)) {}
   atmos_device_lease_t::~atmos_device_lease_t() { restore(); }
   void atmos_device_lease_t::set_recorded(const atmos_device_state_t &value,atmos_setter_diagnostic_t &diagnostic) {
