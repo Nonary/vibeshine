@@ -114,15 +114,24 @@ namespace audio::protocol {
       if (line.size() > 2048 || line.find('\r') != std::string_view::npos) return false;
       if (line.starts_with("s=")) client = line.substr(2);
       else if (line.starts_with("a=")) {
-        const auto delimiter = line.find(':', 2);
-        if (delimiter == std::string_view::npos || delimiter == 2) return false;
-        const auto name = line.substr(2, delimiter - 2);
-        auto value = line.substr(delimiter + 1);
-        // GFE-style ANNOUNCE values may carry a single trailing space.
-        if (!value.empty() && value.back() == ' ') value.remove_suffix(1);
-        if (value.empty()) return false;
-        const auto [entry, inserted] = attributes.emplace(name, value);
-        if (!inserted && (name.starts_with("x-nv-audio.") || name.starts_with("x-nv-aqos.") || name == "x-ss-audio-codec-accept")) return false;
+        const auto attribute = line.substr(2);
+        const auto delimiter = attribute.find(':');
+        const auto name = attribute.substr(0, delimiter);
+        if (name.empty()) return false;
+        if (delimiter == std::string_view::npos) {
+          // SDP property attributes (RFC 8866 sections 5.13 and 9) carry no
+          // value. They do not populate GameStream's parameter map.
+          constexpr std::string_view token_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`{|}~";
+          if (name.find_first_not_of(token_chars) != std::string_view::npos ||
+              name.starts_with("x-nv-") || name.starts_with("x-ml-") || name.starts_with("x-ss-") || name.starts_with("x-vibe-")) return false;
+        } else {
+          auto value = attribute.substr(delimiter + 1);
+          // GFE-style ANNOUNCE values may carry a single trailing space.
+          if (!value.empty() && value.back() == ' ') value.remove_suffix(1);
+          if (value.empty()) return false;
+          const auto [entry, inserted] = attributes.emplace(name, value);
+          if (!inserted && (name.starts_with("x-nv-audio.") || name.starts_with("x-nv-aqos.") || name == "x-ss-audio-codec-accept")) return false;
+        }
       }
       if (end == std::string_view::npos) break;
       begin = end + 1;

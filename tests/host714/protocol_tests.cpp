@@ -146,7 +146,16 @@ int main() {
   CHECK(attributes.at("x-nv-audio.surround.numChannels") == "12");
   CHECK(!parse_announce_attributes(announce + "\na=x-nv-audio.surround.numChannels:12", attributes, client));
   CHECK(!parse_announce_attributes("a=x-nv-audio.surround.numChannels:", attributes, client));
-  CHECK(!parse_announce_attributes("a=missing-colon", attributes, client));
+  for (const auto property : {"recvonly", "sendonly", "sendrecv", "inactive", "x-private-flag"}) {
+    const auto with_property = "a=" + std::string(property) + "\r\n" + announce;
+    CHECK(parse_announce_attributes(with_property, attributes, client));
+    CHECK(client == "client" && attributes.size() == 4);
+    CHECK(attributes.find(property) == attributes.end());
+  }
+  for (const auto malformed : {"a=", "a=bad name", "a=bad/name", "a=x-nv-audio.surround.numChannels",
+                               "a=x-nv-aqos.packetDuration", "a=x-ss-audio-codec-accept", "a=x-ml-general.featureFlags"}) {
+    CHECK(!parse_announce_attributes(malformed, attributes, client));
+  }
   CHECK(!parse_announce_attributes(std::string("a=x:1\0x", 7), attributes, client));
   CHECK(!parse_announce_attributes(std::string(65537, 'a'), attributes, client));
   CHECK(!parse_announce_attributes("a=x:" + std::string(2049, 'a'), attributes, client));
