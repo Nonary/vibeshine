@@ -9,6 +9,7 @@
 
 #include "../../../usbip_win2_abi.h"
 #include "mmcss_audio.h"
+#include "controller_start.h"
 
 #include <algorithm>
 #include <array>
@@ -392,6 +393,12 @@ namespace vibe::usb_audio {
         busid(owned.busid),serial(owned.serial),
         driver(open_driver(exact_instance,&host_node)) {}
 
+    void stop_worker() {
+      stop = true;
+      if (stop_event) SetEvent(stop_event.value);
+      if (worker.joinable()) worker.join();
+    }
+
     bool stopped=false;
     counters stop_and_join() {
       if(stopped)return final_counters;
@@ -401,11 +408,7 @@ namespace vibe::usb_audio {
         stop_attach_attempts();
         detach_owned();
       }
-      stop = true;
-      if(stop_event)SetEvent(stop_event.value);
-      if (worker.joinable()) {
-        worker.join();
-      }
+      stop_worker();
       protocol.close();
       // Socket loss schedules retries even for PLUGIN_HARDWARE_ONCE.
       // Cancel just this controller's exact location after socket closure.
@@ -767,7 +770,8 @@ namespace vibe::usb_audio {
   std::unique_ptr<controller> create(profile format,callbacks handlers,const std::wstring& controller_instance,bool verified_managed_owner) {
     if(!format.valid()||!verified_managed_owner)return {};
     auto state=std::make_shared<controller::impl>(format,std::move(handlers),controller_instance,verified_managed_owner);
-    if(!state->start())return {};
-    return std::unique_ptr<controller>(new controller(std::move(state)));
+    auto result=std::unique_ptr<controller>(new controller(state));
+    if (!detail::start_with_borrowed_callbacks(*state)) return {};
+    return result;
   }
 } // namespace vibe::usb_audio

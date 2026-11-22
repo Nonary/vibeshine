@@ -70,6 +70,27 @@ int main(){try {
    need(binding_gate.accept(h,other,pcm,14000)!=nullptr,"Different USB vendor accepted");}
   pcm[0]=pcm24?1.0f/8388608.0f:1.0f/32768.0f;
   audio::usb_block_validator_t gate;need(!gate.accept(h,s,pcm,14000),"Valid first USB block rejected");
+  {
+   auto wrapped=h;wrapped.firstUrbSequence=UINT32_MAX;wrapped.lastUrbSequence=0;
+   wrapped.lastUrbFrameOffset=119;
+   audio::usb_block_validator_t rollover;
+   need(!rollover.accept(wrapped,s,pcm,14000),"Valid block spanning the USB/IP sequence wrap rejected");
+   auto continuation=wrapped;++continuation.blockSequence;continuation.firstFrame+=Frames;
+   continuation.firstUrbSequence=0;continuation.lastUrbSequence=1;continuation.firstUrbFrameOffset=120;
+   need(!rollover.accept(continuation,s,pcm,14000),"Continuation of the wrapped URB rejected");
+   auto successor=h;successor.firstFrame=h.firstFrame+2*Frames;successor.firstUrbSequence=0;
+   successor.firstReceiveQpc=h.lastReceiveQpc+1;
+   auto preceding=h;preceding.lastUrbSequence=UINT32_MAX;
+   need(audio::usb_overflow_successor(preceding,successor),"Confirmed same-epoch successor across URB wrap rejected");
+  }
+  {
+   auto span=h;span.firstUrbSequence=17;span.lastUrbSequence=20;
+   audio::usb_block_validator_t ordered;
+   need(!ordered.accept(span,s,pcm,14000),"Initial multi-URB block rejected");
+   auto overlapping=span;++overlapping.blockSequence;overlapping.firstFrame+=Frames;
+   overlapping.firstUrbSequence=19;overlapping.lastUrbSequence=21;
+   need(ordered.accept(overlapping,s,pcm,14000)!=nullptr,"Block starting inside an already consumed URB range accepted");
+  }
   auto second=h;second.blockSequence=1;second.firstFrame+=240;second.firstUrbFrameOffset=240;second.lastUrbFrameOffset=479;
   need(!gate.accept(second,s,pcm,14000),"Second half of same URB rejected");
   auto next=second;next.blockSequence=2;next.firstFrame+=240;next.firstUrbSequence=next.lastUrbSequence=29;

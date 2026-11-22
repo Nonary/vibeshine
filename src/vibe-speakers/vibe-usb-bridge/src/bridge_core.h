@@ -113,7 +113,7 @@ public:
   if(!m.frames)return NoError; // A legitimate empty ISO request is not PCM.
   if(started_){
    if(m.epoch!=epoch_)return EpochChanged;
-   if(m.first_frame!=nextFrame_||m.sequence<=lastUrb_)return SequenceGap;
+   if(m.first_frame!=nextFrame_||!UrbFollows(m.sequence,lastUrb_))return SequenceGap;
    if(m.receive_qpc<lastReceive_||m.qpc_frequency!=frequency_)return InvalidRecord;
   }else{epoch_=m.epoch;frequency_=m.qpc_frequency;started_=true;}
   std::uint32_t urbFrame=0;

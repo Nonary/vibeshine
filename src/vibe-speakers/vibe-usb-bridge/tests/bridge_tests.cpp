@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define VIBE_BRIDGE_TESTING
 #include "../src/bridge_main.cpp"
+#include "../../vibe-usb-audio/src/controller_start.h"
 #include <cstdlib>
 #include <new>
 #include <cmath>
@@ -16,6 +17,33 @@ namespace {
 using namespace vibe_bridge;
 std::uint64_t checks=0;
 void Check(bool v,const char* text){++checks;if(!v)throw std::runtime_error(text);}
+void StartupLifetimeTests(){
+ enum class Outcome { success, failure, exception };
+ struct Startup {
+  Outcome outcome;
+  Handle stop{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+  std::thread worker;
+  bool retired=false;
+  explicit Startup(Outcome value):outcome(value){}
+  bool start(){
+   worker=std::thread([this]{WaitForSingleObject(stop.Get(),INFINITE);retired=true;});
+   if(outcome==Outcome::exception)throw std::runtime_error("start interrupted");
+   return outcome==Outcome::success;
+  }
+  void stop_worker(){SetEvent(stop.Get());if(worker.joinable())worker.join();}
+  ~Startup(){stop_worker();}
+ };
+ for(auto outcome:{Outcome::success,Outcome::failure,Outcome::exception}){
+  auto retained=std::make_shared<Startup>(outcome);
+  Check(retained->stop.Valid(),"Startup fixture event");
+  bool started=false,threw=false;
+  try{started=usb::detail::start_with_borrowed_callbacks(*retained);}
+  catch(const std::runtime_error&){threw=true;}
+  Check(started==(outcome==Outcome::success)&&threw==(outcome==Outcome::exception),"Original startup outcome preserved");
+  Check(retained->worker.joinable()==started,"Only a successful startup hands off a worker");
+  if(!started)Check(retained->retired,"Callbacks finished even when completion retains state");
+ }
+}
 struct Fixture {
  Profile p;usb::pcm_metadata m{};
  std::vector<std::uint8_t> bytes;
@@ -61,6 +89,17 @@ void ProfileTests(){
 void IntegrityTests(){
  Profile p{48000,12,240,0x2d63f,32,24};const std::uint64_t nonce[]{1,2};BlockAssembler a;
  auto f=Fixture(p,480);const auto sink=[](const AudioMessage&){return true;};const auto clock=[]{return 1000ull;};
+ {
+  a.Reset(p,nonce);
+  auto before=Fixture(p,120,0,UINT32_MAX),after=Fixture(p,120,120,1);
+  before.m.receive_qpc=100;before.m.ready_qpc=110;
+  after.m.receive_qpc=120;after.m.ready_qpc=130;
+  AudioMessage result{};
+  Check(a.Append(before.m,before.packets,before.bytes,clock,sink)==NoError,"First half before URB wrap");
+  Check(a.Append(after.m,after.packets,after.bytes,clock,[&](const AudioMessage& b){result=b;return true;})==NoError,"Complete audio block across USB/IP sequence wrap");
+  Check(result.info.firstUrbSequence==UINT32_MAX&&result.info.lastUrbSequence==1,"Preserve original URB numbers across wrap");
+  for(unsigned i=0;i<Frames*p.channels;++i)Check(result.samples[i]==before.Expected(i/p.channels,i%p.channels),"Wrapped block preserves all PCM lanes");
+ }
  {auto empty=Fixture(p,0);a.Reset(p,nonce);bool emitted=false;Check(a.Append(empty.m,empty.packets,empty.bytes,clock,[&](const AudioMessage&){emitted=true;return true;})==NoError&&!emitted,"Empty ISO request creates no PCM");}
  auto invalid=[&](Fixture bad,ErrorCode wanted){a.Reset(p,nonce);Check(a.Append(bad.m,bad.packets,bad.bytes,clock,sink)==wanted,"Malformed record rejected");};
  {auto b=f;b.m.frames++;invalid(b,InvalidRecord);}{auto b=f;b.m.channels=8;invalid(b,InvalidRecord);}
@@ -325,6 +364,6 @@ int main(int argc,char** argv){
   if(!trigger.Valid()||WaitForSingleObject(trigger.Get(),6000)!=WAIT_OBJECT_0)return 3;
   TerminateProcess(GetCurrentProcess(),73);return 73;
  }
- try{ProfileTests();IntegrityTests();QueueTests();PipelineTests();SteadyAllocation();HelloTests();PipeTests();TerminalCloseTests();OverflowRecoveryTests();DiagnosticDrainRace();TerminalAndResetRaces();ManagedOwnerTests();LockedImageTests();std::cout<<"PASS "<<checks<<" checks; 10 native profiles, fragments, resets, backpressure, actual pipe/owner crash; steady new="<<newCount<<"\n";return 0;}
+ try{StartupLifetimeTests();ProfileTests();IntegrityTests();QueueTests();PipelineTests();SteadyAllocation();HelloTests();PipeTests();TerminalCloseTests();OverflowRecoveryTests();DiagnosticDrainRace();TerminalAndResetRaces();ManagedOwnerTests();LockedImageTests();std::cout<<"PASS "<<checks<<" checks; 10 native profiles, fragments, resets, backpressure, actual pipe/owner crash; steady new="<<newCount<<"\n";return 0;}
  catch(const std::exception& e){countNew=false;std::cerr<<"FAIL: "<<e.what()<<" after "<<checks<<" checks\n";return 1;}
 }

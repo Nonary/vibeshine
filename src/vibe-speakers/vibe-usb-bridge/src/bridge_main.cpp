@@ -210,12 +210,17 @@ public:
   assembler_.Reset(profile_,nonce_);observed_=id;queue_.ResetMaximumAfterProducerStopped();
   ResetEvent(fault.Get());active_.store(id,std::memory_order_release);
  }
- void Disarm(){active_.store(0,std::memory_order_release);while(inFlight_.load(std::memory_order_acquire)!=0)WaitForSingleObject(idle_.Get(),INFINITE);}
+ // Order callback entry and disarm across both atomics. A callback that sees
+ // the old generation must already be counted when the owner checks for idle.
+ void Disarm(){
+  active_.store(0,std::memory_order_seq_cst);
+  while(inFlight_.load(std::memory_order_seq_cst)!=0)WaitForSingleObject(idle_.Get(),INFINITE);
+ }
  ErrorCode Error()const noexcept{return failure_.load(std::memory_order_acquire);}
  const std::atomic<ErrorCode>& ErrorSource()const noexcept{return failure_;}
  void Reset(std::uint32_t epoch,bool terminalAs0)noexcept{
-  inFlight_.fetch_add(1,std::memory_order_acq_rel);ResetEvent(idle_.Get());
-  if(active_.load(std::memory_order_acquire)&&seen_.load(std::memory_order_acquire)){
+  inFlight_.fetch_add(1,std::memory_order_seq_cst);ResetEvent(idle_.Get());
+  if(active_.load(std::memory_order_seq_cst)&&seen_.load(std::memory_order_acquire)){
 #ifdef VIBE_BRIDGE_TESTING
    if(resetObservedHook)resetObservedHook();
 #endif
@@ -225,8 +230,8 @@ public:
  }
  bool Terminal()const noexcept{return terminal_.load(std::memory_order_acquire);}
  bool Native(const usb::pcm_metadata& m,std::span<const usb::iso_packet> packets,std::span<const std::uint8_t> bytes)noexcept{
-  inFlight_.fetch_add(1,std::memory_order_acq_rel);ResetEvent(idle_.Get());
-  const auto id=active_.load(std::memory_order_acquire);
+  inFlight_.fetch_add(1,std::memory_order_seq_cst);ResetEvent(idle_.Get());
+  const auto id=active_.load(std::memory_order_seq_cst);
   if(id&&Error()==NoError){
    if(Terminal()){Fail(EpochChanged);inFlight_.fetch_sub(1,std::memory_order_acq_rel);SetEvent(idle_.Get());return true;}
    if(observed_!=id){assembler_.Reset(profile_,nonce_);observed_=id;}

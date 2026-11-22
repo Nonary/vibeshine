@@ -26,7 +26,7 @@ inline bool usb_fresh_native_epoch(std::uint32_t prior_epoch,std::uint64_t prior
 inline bool usb_overflow_successor(const vibe_input::AudioHeader& last,const vibe_input::AudioHeader& first) noexcept {
   return last.epoch && first.epoch==last.epoch && first.blockSequence==0 &&
          last.firstFrame<=UINT64_MAX-vibe_input::Frames && first.firstFrame>last.firstFrame+vibe_input::Frames &&
-         first.firstReceiveQpc>last.lastReceiveQpc && first.firstUrbSequence>last.lastUrbSequence;
+         first.firstReceiveQpc>last.lastReceiveQpc && vibe_input::UrbFollows(first.firstUrbSequence,last.lastUrbSequence);
 }
 class usb_recovery_limit_t {
   std::uint64_t previous_qpc_=0;
@@ -55,14 +55,15 @@ class usb_block_validator_t {
    return "USB sequence/position/loss contract mismatch";
   if(!h.firstReceiveQpc||h.lastReceiveQpc<h.firstReceiveQpc||h.blockReadyQpc<h.lastReceiveQpc||
      h.enqueueQpc<h.blockReadyQpc||h.sendQpc<h.enqueueQpc||received<h.sendQpc||
-     !h.qpcFrequency||h.qpcFrequency!=s.qpcFrequency||h.firstUrbSequence>h.lastUrbSequence||
+     !h.qpcFrequency||h.qpcFrequency!=s.qpcFrequency||h.firstUrbSequence>UINT32_MAX||
+     (h.firstUrbSequence!=h.lastUrbSequence&&!UrbFollows(h.lastUrbSequence,h.firstUrbSequence))||
      h.firstUrbFrameOffset>=65536||h.lastUrbFrameOffset>=65536||
      (h.firstUrbSequence==h.lastUrbSequence&&h.lastUrbFrameOffset!=h.firstUrbFrameOffset+Frames-1)||
      h.queueCapacityBlocks!=s.queueBlocks||!h.queueDepthBlocks||h.queueDepthBlocks>h.queueCapacityBlocks)
    return "USB provenance/timing/queue contract mismatch";
   if(previous_valid_&&(h.epoch!=previous_.epoch||h.firstFrame!=previous_.firstFrame+Frames||
-     h.firstUrbSequence<previous_.firstUrbSequence||h.lastUrbSequence<previous_.lastUrbSequence||
-     h.firstReceiveQpc<previous_.firstReceiveQpc||h.lastReceiveQpc<previous_.lastReceiveQpc||
+     (h.firstUrbSequence!=previous_.lastUrbSequence&&!UrbFollows(h.firstUrbSequence,previous_.lastUrbSequence))||
+     h.firstReceiveQpc<previous_.lastReceiveQpc||
      h.blockReadyQpc<previous_.blockReadyQpc||h.enqueueQpc<previous_.enqueueQpc||h.sendQpc<previous_.sendQpc||
      (h.firstUrbSequence==previous_.lastUrbSequence&&h.firstUrbFrameOffset!=previous_.lastUrbFrameOffset+1)))
    return "USB epoch/frame/URB continuity changed";

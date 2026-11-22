@@ -8,6 +8,13 @@ constexpr std::uint32_t Magic=0x42535556u; // VUSB
 constexpr std::uint16_t Version=1;
 constexpr std::uint32_t SampleRate=48000, Frames=240, MaximumChannels=12;
 constexpr std::uint32_t QueueBlocks=4, MaximumAgeMs=20;
+// IPC retains the raw 32-bit USB/IP request numbers, including rollover.
+// Within a bounded audio interval only the forward half-range is unambiguous.
+constexpr bool UrbFollows(std::uint64_t next,std::uint64_t previous) noexcept {
+ if(next>UINT32_MAX||previous>UINT32_MAX)return false;
+ const auto distance=static_cast<std::uint32_t>(next-previous);
+ return distance!=0 && distance<=INT32_MAX;
+}
 constexpr std::uint32_t EndpointCharacters=128, InstanceCharacters=200;
 enum SourceKind : std::uint32_t { UserModeUsb=1 };
 enum MessageType : std::uint16_t { Hello=1, Welcome=2, Audio=3, Error=4, Goodbye=5 };
