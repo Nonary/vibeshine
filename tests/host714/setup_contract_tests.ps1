@@ -40,6 +40,12 @@ foreach($action in 'SetInstallVibeSpeakers','SetRollbackVibeSpeakers','SetCommit
  Require ($definition.GetAttribute('BinaryKey') -ceq 'InstallRootGuard' -and $definition.GetAttribute('DllEntry') -ceq $action -and $definition.GetAttribute('Return') -ceq 'check') "MSI action $action must prepare its privileged command from the package"
 }
 Write-Output 'PASS actual MSI transaction ownership and all five package-owned entry points'
+[xml]$sequence=Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\packaging\windows\wix\patch_custom_actions.wxs') -Raw
+$vibeActions=@($sequence.SelectNodes("//*[local-name()='Custom' and contains(@Action,'VibeSpeakers')]") | Where-Object { $_.Action -notin 'RestoreSavedVibeSpeakersSelection','DefaultVibeSpeakersSelection' })
+Require ($vibeActions.Count -eq 11) 'Missing Vibe MSI execution conditions'
+foreach($step in $vibeActions){
+ Require ($step.InnerText.Contains('$(var.VibeSpeakersBundled)=1') -and !$step.InnerText.Contains('VIBE_SPEAKERS_BUNDLED')) 'A caller may not change whether Vibe actions are part of this build'
+}
 $guardPath=Join-Path $PSScriptRoot '..\..\packaging\windows\wix\vibe_setup_guard.ps1'
 $guardAst=[Management.Automation.Language.Parser]::ParseFile($guardPath,[ref]$tokens,[ref]$errors)
 Require ($errors.Count -eq 0) 'Embedded PowerShell policy syntax'

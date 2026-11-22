@@ -131,6 +131,9 @@
          repair removes write access that every account on the PC would otherwise
          have. Repair runs as SYSTEM, is best-effort, and can never fail an install. -->
     <Binary Id="InstallRootGuard" SourceFile="$(var.BinDir)\sunshine_install_guard.dll" />
+    <?if $(var.VibeSpeakersBundled) = 1?>
+    <Binary Id="VibeGuardPayload" SourceFile="$(var.BinDir)\vibe-payload-identity.txt"/>
+    <?endif?>
     <CustomAction Id="ValidateInstallRootPreview" BinaryKey="InstallRootGuard" DllEntry="ValidateInstallRootPreview" Execute="immediate" Return="check" />
     <CustomAction Id="ValidateInstallRoot" BinaryKey="InstallRootGuard" DllEntry="ValidateInstallRoot" Execute="immediate" Return="check" />
     <CustomAction Id="SetRepairInstallRoot" Property="RepairInstallRoot" Value="[INSTALL_ROOT]" />

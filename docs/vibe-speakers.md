@@ -89,10 +89,17 @@ explicitly exclude `SUNSHINE_ENABLE_VIBE_SPEAKERS` show its unavailability in th
 UI instead of offering a working-looking source. All supported profiles use
 USB identity **1209:7140**, with unique instance serial numbers.
 
-Deep-signing includes `tools/VibeUsbBridge.exe`. Executable hashes are computed
-from the protected final installed files after signing and held as file/process
-pins for the session. A pre-signing hash is not persisted as an update barrier.
-The shared signed driver/catalog/INF files are never modified by signing.
+Immediately before WiX packaging, CPack records the staged host and Bridge file
+hashes and Windows SHA-256 image digests in the MSI Binary table, together with
+the hashes of the payload marker and USB/IP release lock. The embedded setup
+guard holds the checked paths against replacement. It accepts the exact staged
+executables or the same Windows image with a valid embedded Authenticode
+signature. This supports deep-signing `sunshine.exe` and
+`tools/VibeUsbBridge.exe` after packaging. The guard also checks the setup
+sources against its compiled hashes and the six driver files against the
+package's release lock before calling the installation script. Streaming pins
+the final installed host/Bridge files and processes for the active session.
+The shared driver packages keep their original catalog, INF and SYS bytes.
 
 ## Diagnostics and tests
 

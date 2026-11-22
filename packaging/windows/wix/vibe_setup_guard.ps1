@@ -28,6 +28,15 @@ function ProtectVibePath([string]$path,[bool]$directory,[bool]$ancestor){
  AssertVibeAcl $raw $ancestor
 }
 
+function AssertVibeExecutable([string]$path,$handle,[string]$raw,[string]$image){
+ if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $raw){return}
+ # The release signer modifies the staged PE after CPack. Only a valid
+ # embedded signature on the exact same Windows image is an alternative.
+ if([VibePeIdentity]::Digest($handle) -ine $image){throw ('Executable differs from the MSI: '+$path)}
+ $signature=Get-AuthenticodeSignature -LiteralPath $path
+ if($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode'){throw ('Expected a valid embedded signature: '+$path)}
+}
+
 function ProtectVibeFolders([string]$root){
  if($root -notmatch '^[A-Za-z]:\\' -or $root.Substring(2).Contains(':') -or [IO.Path]::GetFullPath($root) -ine $root){throw 'Expected a local canonical folder'}
  $volume=[IO.Path]::GetPathRoot($root)
@@ -104,10 +113,19 @@ public static class VibeSetupPin {
 '@
  $root=$installRoot.TrimEnd('\')
  if($action -eq 'Remove' -and !(NeedsVibeRemoval $users $root)){return}
+ # EMBED_VIBE_PE_IDENTITY
+ $hostRaw,$hostImage,$bridgeRaw,$bridgeImage,$markerHash,$lockHash=$payload.Split(' ')
  ProtectVibeFolders $root
  $setup=[IO.Path]::Combine($root,'VibeSpeakers\Setup')
  foreach($relative in @('VibeSpeakers','VibeSpeakers\Setup','tools')){ProtectVibePath ([IO.Path]::Combine($root,$relative)) $true $false}
- foreach($relative in @('sunshine.exe','tools\VibeUsbBridge.exe','VibeSpeakers\installed-payload.json')){ProtectVibePath ([IO.Path]::Combine($root,$relative)) $false $false}
+ foreach($entry in @(@('sunshine.exe',$hostRaw,$hostImage),@('tools\VibeUsbBridge.exe',$bridgeRaw,$bridgeImage))){
+  $file=[IO.Path]::Combine($root,$entry[0])
+  ProtectVibePath $file $false $false
+  AssertVibeExecutable $file $pins[$pins.Count-1] $entry[1] $entry[2]
+ }
+ $marker=[IO.Path]::Combine($root,'VibeSpeakers\installed-payload.json')
+ ProtectVibePath $marker $false $false
+ if((Get-FileHash -LiteralPath $marker).Hash -ine $markerHash){throw 'Vibe payload marker differs from the MSI'}
  foreach($name in $expected.Keys){
   $file=[IO.Path]::Combine($setup,$name)
   ProtectVibePath $file $false $false
@@ -115,8 +133,14 @@ public static class VibeSetupPin {
  }
  if($action -eq 'Install'){
   foreach($relative in @('drivers','drivers\usbip-win2')){ProtectVibePath ([IO.Path]::Combine($root,$relative)) $true $false}
-  foreach($name in @('release-lock.json','usbip2_ude.inf','usbip2_ude.sys','usbip2_ude.cat','usbip2_filter.inf','usbip2_filter.sys','usbip2_filter.cat')){
-   ProtectVibePath ([IO.Path]::Combine($root,'drivers\usbip-win2',$name)) $false $false
+  $lockFile=[IO.Path]::Combine($root,'drivers\usbip-win2\release-lock.json')
+  ProtectVibePath $lockFile $false $false
+  if((Get-FileHash -LiteralPath $lockFile).Hash -ine $lockHash){throw 'USB/IP release lock differs from the MSI'}
+  $lock=Get-Content -LiteralPath $lockFile -Raw|ConvertFrom-Json
+  foreach($name in @('usbip2_ude.inf','usbip2_ude.sys','usbip2_ude.cat','usbip2_filter.inf','usbip2_filter.sys','usbip2_filter.cat')){
+   $file=[IO.Path]::Combine($root,'drivers\usbip-win2',$name)
+   ProtectVibePath $file $false $false
+   if((Get-FileHash -LiteralPath $file).Hash -ine $lock.files.$name){throw ('USB/IP file differs from the package: '+$name)}
   }
  }
  if($action -eq 'Remove'){& ([IO.Path]::Combine($setup,'Remove-Installed.ps1'))}

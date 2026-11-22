@@ -97,15 +97,15 @@
            There is intentionally no matching USB/IP uninstall action. -->
       <Custom Action="SetInstallUsbIpTransport" After="InstallBundledDrivers">NOT REMOVE AND USBIP_TRANSPORT_BUNDLED = "1" AND INSTALL_USBIP_TRANSPORT = "1"</Custom>
       <Custom Action="InstallUsbIpTransport" After="SetInstallUsbIpTransport">NOT REMOVE AND USBIP_TRANSPORT_BUNDLED = "1" AND INSTALL_USBIP_TRANSPORT = "1"</Custom>
-      <Custom Action="DefaultVibeSpeakersUser" Before="InstallInitialize">NOT REMOVE AND NOT VIBE_SETUP_USER_SID AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="SetRollbackVibeSpeakers" After="InstallUsbIpTransport">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="RollbackVibeSpeakers" After="SetRollbackVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="SetInstallVibeSpeakers" After="RollbackVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="InstallVibeSpeakers" After="SetInstallVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="SetCommitVibeSpeakers" After="InstallVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="CommitVibeSpeakers" After="SetCommitVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="1"</Custom>
-      <Custom Action="SetDisableVibeSpeakers" After="CommitVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="0"</Custom>
-      <Custom Action="DisableVibeSpeakers" After="SetDisableVibeSpeakers">NOT REMOVE AND VIBE_SPEAKERS_BUNDLED="1" AND INSTALL_VIBE_SPEAKERS="0"</Custom>
+      <Custom Action="DefaultVibeSpeakersUser" Before="InstallInitialize">NOT REMOVE AND NOT VIBE_SETUP_USER_SID AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="SetRollbackVibeSpeakers" After="InstallUsbIpTransport">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="RollbackVibeSpeakers" After="SetRollbackVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="SetInstallVibeSpeakers" After="RollbackVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="InstallVibeSpeakers" After="SetInstallVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="SetCommitVibeSpeakers" After="InstallVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="CommitVibeSpeakers" After="SetCommitVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="1"</Custom>
+      <Custom Action="SetDisableVibeSpeakers" After="CommitVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="0"</Custom>
+      <Custom Action="DisableVibeSpeakers" After="SetDisableVibeSpeakers">NOT REMOVE AND $(var.VibeSpeakersBundled)=1 AND INSTALL_VIBE_SPEAKERS="0"</Custom>
       <Custom Action="SetRegisterVulkanHdrLayer" After="DisableVibeSpeakers">NOT REMOVE AND INSTALL_VIRTUAL_DISPLAY_DRIVER &lt;&gt; "0"</Custom>
       <Custom Action="RegisterVulkanHdrLayer" After="SetRegisterVulkanHdrLayer">NOT REMOVE AND INSTALL_VIRTUAL_DISPLAY_DRIVER &lt;&gt; "0"</Custom>
       <Custom Action="SetMigrateConfig" After="RegisterVulkanHdrLayer">NOT Installed AND NOT REMOVE</Custom>
@@ -114,8 +114,8 @@
       <Custom Action="RunInstallerMigrations" After="SetRunInstallerMigrations">NOT Installed AND NOT REMOVE</Custom>
 
       <!-- Uninstall before file removal -->
-      <Custom Action="SetRemoveVibeSpeakers" Before="RemoveVibeSpeakers">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND VIBE_SPEAKERS_BUNDLED="1"</Custom>
-      <Custom Action="RemoveVibeSpeakers" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND VIBE_SPEAKERS_BUNDLED="1"</Custom>
+      <Custom Action="SetRemoveVibeSpeakers" Before="RemoveVibeSpeakers">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND $(var.VibeSpeakersBundled)=1</Custom>
+      <Custom Action="RemoveVibeSpeakers" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND $(var.VibeSpeakersBundled)=1</Custom>
       <Custom Action="SetRestoreNvPrefsUndo" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RestoreNvPrefsUndo" After="SetRestoreNvPrefsUndo">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
 
