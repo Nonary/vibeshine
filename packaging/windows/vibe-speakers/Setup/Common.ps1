@@ -13,11 +13,15 @@ function StateDirectory([string]$sid){
  $parsed=[Security.Principal.SecurityIdentifier]::new($sid);Require ($parsed.IsAccountSid()) 'A real account SID is required'
  return (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ('VibeSpeakers\users\'+$parsed.Value))
 }
-function OwnsInstallerTransaction($state,[string]$root,[string]$transaction){
+# The MSI ProductCode also identifies subsequent repairs. The protected boot
+# observation path is unique to the administrator-approved installer invocation.
+function OwnsInstallerTransaction($state,[string]$root,[string]$transaction,[string]$bootReceipt){
  return ($null -ne $state -and $state.CreatedByVibeshine -is [bool] -and $state.CreatedByVibeshine -and
   $state.InstallRoot -ieq $root -and $state.Phase -in @('Installing','Ready') -and
   $state.InstallerCommitted -is [bool] -and !$state.InstallerCommitted -and
-  $transaction -match '^\{[0-9A-Fa-f-]{36}\}$' -and $state.InstallerTransaction -ieq $transaction)
+   $transaction -match '^\{[0-9A-Fa-f-]{36}\}$' -and $state.InstallerTransaction -ieq $transaction -and
+   ![string]::IsNullOrWhiteSpace($bootReceipt) -and $state.InstallerBootReceipt -is [string] -and
+   $state.InstallerBootReceipt -ceq $bootReceipt)
 }
 function LoadNative {
  if(!('VibeSpeakers.Setup.UsbIpDeviceSecurity' -as [type])){

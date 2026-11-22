@@ -16,18 +16,30 @@ foreach($file in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\..\pack
 }
 Write-Output 'PASS actual setup compatibility policy and all product PowerShell syntax'
 $transaction='{01234567-0123-4567-89AB-0123456789AB}'
-$owned=[pscustomobject]@{CreatedByVibeshine=$true;InstallRoot='C:\Program Files\Sunshine';Phase='Ready';InstallerCommitted=$false;InstallerTransaction=$transaction}
-Require (OwnsInstallerTransaction $owned $owned.InstallRoot $transaction) 'Fresh MSI transaction not owned'
+$receipt='C:\Windows\Temp\VibeshineInstallerRecovery_11111111111111111111111111111111\vibe-boot.json'
+$nextReceipt='C:\Windows\Temp\VibeshineInstallerRecovery_22222222222222222222222222222222\vibe-boot.json'
+$owned=[pscustomobject]@{CreatedByVibeshine=$true;InstallRoot='C:\Program Files\Sunshine';Phase='Ready';InstallerCommitted=$false;InstallerTransaction=$transaction;InstallerBootReceipt=$receipt}
+Require (OwnsInstallerTransaction $owned $owned.InstallRoot $transaction $receipt) 'Fresh MSI transaction not owned'
+Require (!(OwnsInstallerTransaction $owned $owned.InstallRoot $transaction $nextReceipt)) 'A repair of the same MSI may not adopt a previous transaction'
+Require (!(OwnsInstallerTransaction $owned $owned.InstallRoot $transaction '')) 'A missing receipt may not match an active transaction'
 $owned.Phase='Installing'
-Require (OwnsInstallerTransaction $owned $owned.InstallRoot $transaction) 'Interrupted driver staging must remain eligible for rollback'
+Require (OwnsInstallerTransaction $owned $owned.InstallRoot $transaction $receipt) 'Interrupted driver staging must remain eligible for rollback'
 $owned.Phase='Ready'
 foreach($case in @(@('CreatedByVibeshine',$false),@('InstallRoot','C:\Foreign'),@('Phase','Removed'),@('InstallerCommitted',$true),@('InstallerCommitted','false'),@('InstallerTransaction','{11234567-0123-4567-89AB-0123456789AB}'))){
  $old=$owned.($case[0]);$owned.($case[0])=$case[1]
- Require (!(OwnsInstallerTransaction $owned 'C:\Program Files\Sunshine' $transaction)) ('Unsafe installer rollback accepted: '+$case[0])
+ Require (!(OwnsInstallerTransaction $owned 'C:\Program Files\Sunshine' $transaction $receipt)) ('Unsafe installer rollback accepted: '+$case[0])
  $owned.($case[0])=$old
 }
-Require (!(OwnsInstallerTransaction ([pscustomobject]@{Phase='Ready'}) $owned.InstallRoot $transaction)) 'Pre-existing journal adopted by rollback'
-Write-Output 'PASS actual MSI transaction ownership/commit/rollback decisions'
+$owned.PSObject.Properties.Remove('InstallerBootReceipt')
+Require (!(OwnsInstallerTransaction $owned $owned.InstallRoot $transaction $receipt)) 'An incomplete legacy journal may not be adopted by a new transaction'
+
+$wixPath=Join-Path $PSScriptRoot '..\..\packaging\windows\wix\custom_actions.wxs'
+[xml]$wix=Get-Content -LiteralPath $wixPath -Raw
+foreach($action in 'SetInstallVibeSpeakers','SetRollbackVibeSpeakers','SetCommitVibeSpeakers'){
+ $definition=$wix.SelectSingleNode("//*[local-name()='CustomAction' and @Id='$action']")
+ Require ($definition -and $definition.GetAttribute('Value').Contains('-BootReceipt "[VIBE_SETUP_BOOT_RECEIPT]"')) "MSI action $action does not forward the invocation receipt"
+}
+Write-Output 'PASS actual MSI transaction ownership and receipt forwarding'
 $now=[datetime]::UtcNow;$boot=$now.AddHours(-1).ToString('o')
 $observation=[pscustomobject]@{Schema='vibe-speakers-installer-security/1';BootTime=$boot;ObservedUtc=$now.AddSeconds(-2).ToString('o');SecureBoot=$true;TestSigning=$false;NoIntegrityChecks=$false}
 ValidateBootObservation $observation $boot 1 $now

@@ -112,7 +112,7 @@ try{
   return
  }
  if($Action -in @('Rollback','Commit')){
-  if(!(OwnsInstallerTransaction $state (PackageRoot) $InstallerTransaction)){return}
+  if(!(OwnsInstallerTransaction $state (PackageRoot) $InstallerTransaction $BootReceipt)){return}
   if($Action -eq 'Rollback'){RemoveOwned $state}
   elseif($state.Phase -eq 'Ready'){
    CheckOwnership $state
@@ -144,7 +144,8 @@ try{
  $sddl=[VibeSpeakers.Setup.UsbIpDeviceSecurity]::Sddl($TargetUserSid)
  $pending=[pscustomobject]@{Schema='vibe-speakers-setup/1';UserSid=$TargetUserSid;UserAccount=$targetAccount;Token=$token;TargetSddl=$sddl;
   Phase='Installing';ControllerInstance='';CreatedUtc=[datetime]::UtcNow.ToString('o');RemovedUtc=$null;CreatedByVibeshine=$true;SharedDriversRetained=$true;
-  SetupBoot=$facts.BootTime;RebootRequired=$false;InstallRoot=(PackageRoot);InstallerTransaction=$InstallerTransaction;InstallerCommitted=([string]::IsNullOrEmpty($InstallerTransaction))}
+   SetupBoot=$facts.BootTime;RebootRequired=$false;InstallRoot=(PackageRoot);InstallerTransaction=$InstallerTransaction;
+   InstallerBootReceipt=$BootReceipt;InstallerCommitted=([string]::IsNullOrEmpty($InstallerTransaction))}
  SaveProtected 'setup.json' $pending
  $dep=Join-Path (PackageRoot) 'drivers\usbip-win2'
  foreach($name in 'usbip2_filter.inf','usbip2_ude.inf'){
