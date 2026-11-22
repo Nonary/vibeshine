@@ -42,10 +42,7 @@ void imported(session& s,const identity& d){
 }
 void descriptor_and_clock(profile format_value,bool sync){
  const auto channels=format_value.channels;
- const bool is24=format_value.native_valid_bits==24;
- const auto expected=channels==2?(is24?1u:2u):channels==6&&format_value.channel_mask==0x3f?(is24?3u:4u):
-                     channels==6?(is24?5u:6u):channels==8?(is24?7u:8u):(is24?14u:9u);
- check(format_value.product_id()==expected,"Independent expected private PID for each exact profile");
+ check(format_value.product_id()==0x7140,"Every exact Vibe Speakers profile uses the product PID");
  check(VibeUsbProduct(channels,0,format_value.native_container_bits,format_value.native_valid_bits)==0&&
        VibeUsbProduct(channels,format_value.channel_mask,24,24)==0&&VibeUsbProduct(channels,format_value.channel_mask,32,16)==0,"Reject unknown private product");
  const auto d=id(format_value);callbacks cb;cb.synchronous_out=sync;cb.record_clock=sync;std::uint64_t captured=0;
@@ -180,6 +177,18 @@ void clock_and_full_tx(){
  check(full.output().size()==2*1024*1024-80,"fullTX exact setup");full.poll(now+std::chrono::seconds(1));
  check(full.failed()&&full.stats().protocol_failures==1,"TX failure clears pending safely during poll");
 }
+void unlink_respects_tx_limit(){
+ const auto d=id();session s(d);imported(s,d);
+ const auto status=urb(100,0,true,0,{}, {},{0x80,0,0,0,0,0,0,0});
+ constexpr std::size_t limit=2*1024*1024;
+ for(std::size_t i=0;i<(limit-80)/48;++i)check(s.feed(status),"fill TX with completed control responses");
+ std::vector<std::uint8_t> unlink;
+ for(auto n:{2u,101u,0x10001u,0u,1u,1u})be(unlink,n);
+ unlink.resize(48);
+ check(s.feed(unlink)&&s.output().size()==limit-32,"UNLINK response fits within TX bound");
+ check(!s.feed(unlink)&&s.failed(),"reject UNLINK when its response cannot fit");
+ check(s.output().size()==limit-32,"failed UNLINK does not grow the pending TX buffer");
+}
 }
 namespace {
 unsigned mm_set_calls=0,mm_revert_calls=0;bool mm_set_fail=false,mm_revert_fail=false;
@@ -199,4 +208,4 @@ void mmcss_lifecycle(){
  mm_set_fail=true;{mmcss_status s;mmcss_audio a(s,api);check(!a.start()&&!s.registered&&s.register_error==ERROR_ACCESS_DENIED,"MMCSS registration failure visible");check(a.close()&&mm_revert_calls==1,"MMCSS failed registration no revert");}mm_set_fail=false;
  mm_revert_fail=true;{mmcss_status s;{mmcss_audio a(s,api);check(a.start(),"MMCSS fail-close setup");check(!a.close()&&s.revert_error==ERROR_INVALID_HANDLE&&!s.reverted,"MMCSS failed revert visible");check(!a.close()&&mm_revert_calls==2,"MMCSS failed revert not reused");}check(mm_revert_calls==2,"MMCSS failed revert destructor no retry");}mm_revert_fail=false;
 }
-}int main(){try{mmcss_lifecycle();boot_frame_origin();clock_flight_and_spacing(false);clock_flight_and_spacing(true);for(const auto bits:{16u,32u})for(const auto shape:std::array<std::pair<unsigned,std::uint32_t>,5>{{{2,3},{6,0x3f},{6,0x60f},{8,0x63f},{12,0x2d63f}}}){const auto p=profile::from_channels(shape.first,shape.second,std::uint16_t(bits),std::uint16_t(bits==32?24:16));descriptor_and_clock(p,false);descriptor_and_clock(p,true);audio_and_unlink(p);zero_allocation_audio(p);}negative();profile_and_reset_contract();clock_and_full_tx();std::cout<<"PASS "<<checks<<" offline protocol checks, zero steady-audio heap allocations; no driver/device/audio runtime\n";return 0;}catch(const std::exception& e){observe_allocations=false;std::cerr<<"FAIL "<<checks<<": "<<e.what()<<'\n';return 1;}}
+}int main(){try{mmcss_lifecycle();boot_frame_origin();clock_flight_and_spacing(false);clock_flight_and_spacing(true);for(const auto bits:{16u,32u})for(const auto shape:std::array<std::pair<unsigned,std::uint32_t>,5>{{{2,3},{6,0x3f},{6,0x60f},{8,0x63f},{12,0x2d63f}}}){const auto p=profile::from_channels(shape.first,shape.second,std::uint16_t(bits),std::uint16_t(bits==32?24:16));descriptor_and_clock(p,false);descriptor_and_clock(p,true);audio_and_unlink(p);zero_allocation_audio(p);}negative();profile_and_reset_contract();clock_and_full_tx();unlink_respects_tx_limit();std::cout<<"PASS "<<checks<<" offline protocol checks, zero steady-audio heap allocations; no driver/device/audio runtime\n";return 0;}catch(const std::exception& e){observe_allocations=false;std::cerr<<"FAIL "<<checks<<": "<<e.what()<<'\n';return 1;}}

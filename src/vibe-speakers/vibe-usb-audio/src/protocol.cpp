@@ -140,6 +140,7 @@ bool session::parse_one(){
  const auto* w=receive_.data();const auto cmd=be32(w),seq=be32(w+4);
  if(be32(w+8)!=0x10001u){fail("devid");return false;}
  if(cmd==2){
+  if(header_size>max_buffer-transmit_.size()){fail("transmit bound");return false;}
   const auto victim=be32(w+20);auto it=std::find_if(pending_.begin(),pending_.end(),[&](const urb* u){return u->sequence==victim;});
   const bool removed=it!=pending_.end();if(removed){auto* u=*it;trace(*u,3);if(u->captured)for(const auto& p:packets(*u))stats_.audio_frames_unlinked_after_capture+=p.length/identity_.format.frame_bytes();u->used=false;pending_.erase(it);++stats_.canceled;}
   put32(transmit_,4);put32(transmit_,seq);transmit_.resize(transmit_.size()+12);put32(transmit_,removed?std::uint32_t(canceled):0);transmit_.resize(transmit_.size()+24);
