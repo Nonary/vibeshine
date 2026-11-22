@@ -73,6 +73,16 @@ if(HOST714_BUILD_TRANSPORT)
     target_include_directories(Host714EncoderTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support" "${HOST_ROOT}" "${OPUS_INCLUDE_DIR}")
     target_link_libraries(Host714EncoderTests PRIVATE "${OPUS_LIBRARY}")
     add_test(NAME host714_encoder_source COMMAND Host714EncoderTests)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_executable(Host714EncoderExceptionTest encoder_exception_test.cpp
+            "${HOST_ROOT}/src/audio_encoder.cpp" "${HOST_ROOT}/src/audio_protocol.cpp"
+            "${HOST_ROOT}/src/audio_policy.cpp")
+        target_include_directories(Host714EncoderExceptionTest PRIVATE "${HOST_ROOT}" "${OPUS_INCLUDE_DIR}")
+        target_link_libraries(Host714EncoderExceptionTest PRIVATE "${OPUS_LIBRARY}")
+        target_link_options(Host714EncoderExceptionTest PRIVATE -static-libgcc -static-libstdc++
+            -Wl,--wrap,opus_multistream_encoder_create -Wl,--wrap,opus_multistream_encoder_destroy)
+        add_test(NAME host714_encoder_exception_retry COMMAND Host714EncoderExceptionTest)
+    endif()
     # The host and client each contain a different pinned nanors tree with global
     # C symbol names. Keep the actual Common receiver in its normal shared library
     # so it uses its own RS/crypto implementation and cannot interpose host symbols.

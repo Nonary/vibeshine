@@ -63,10 +63,12 @@ namespace audio {
       }
     }
     int status = OPUS_OK;
-    auto *candidate = opus_multistream_encoder_create(profile.sample_rate, profile.channels, profile.streams,
-      profile.coupled, profile.mapping.data(), OPUS_APPLICATION_RESTRICTED_LOWDELAY, &status);
+    std::unique_ptr<OpusMSEncoder, decltype(&opus_multistream_encoder_destroy)> candidate {
+      opus_multistream_encoder_create(profile.sample_rate, profile.channels, profile.streams,
+        profile.coupled, profile.mapping.data(), OPUS_APPLICATION_RESTRICTED_LOWDELAY, &status),
+      opus_multistream_encoder_destroy
+    };
     if (!candidate || status != OPUS_OK) {
-      if (candidate) opus_multistream_encoder_destroy(candidate);
       error = std::string("Opus encoder create: ") + opus_strerror(status);
       return false;
     }
@@ -75,18 +77,17 @@ namespace audio {
       error = std::string(operation) + ": " + opus_strerror(result);
       return false;
     };
-    if (!check(opus_multistream_encoder_ctl(candidate, OPUS_SET_BITRATE(profile.bitrate)), "OPUS_SET_BITRATE") ||
-        !check(opus_multistream_encoder_ctl(candidate, OPUS_SET_VBR(0)), "OPUS_SET_VBR") ||
-        !check(opus_multistream_encoder_ctl(candidate, OPUS_GET_BITRATE(&child_bitrate_)), "OPUS_GET_BITRATE child rates") ||
-        !check(opus_multistream_encoder_ctl(candidate, OPUS_SET_LSB_DEPTH(24)), "OPUS_SET_LSB_DEPTH") ||
-        !check(opus_multistream_encoder_ctl(candidate, OPUS_GET_LSB_DEPTH(&lsb_depth_)), "OPUS_GET_LSB_DEPTH") ||
-        !check(opus_multistream_encoder_ctl(candidate, OPUS_GET_LOOKAHEAD(&lookahead_)), "OPUS_GET_LOOKAHEAD") || lsb_depth_ != 24) {
+    if (!check(opus_multistream_encoder_ctl(candidate.get(), OPUS_SET_BITRATE(profile.bitrate)), "OPUS_SET_BITRATE") ||
+        !check(opus_multistream_encoder_ctl(candidate.get(), OPUS_SET_VBR(0)), "OPUS_SET_VBR") ||
+        !check(opus_multistream_encoder_ctl(candidate.get(), OPUS_GET_BITRATE(&child_bitrate_)), "OPUS_GET_BITRATE child rates") ||
+        !check(opus_multistream_encoder_ctl(candidate.get(), OPUS_SET_LSB_DEPTH(24)), "OPUS_SET_LSB_DEPTH") ||
+        !check(opus_multistream_encoder_ctl(candidate.get(), OPUS_GET_LSB_DEPTH(&lsb_depth_)), "OPUS_GET_LSB_DEPTH") ||
+        !check(opus_multistream_encoder_ctl(candidate.get(), OPUS_GET_LOOKAHEAD(&lookahead_)), "OPUS_GET_LOOKAHEAD") || lsb_depth_ != 24) {
       if(error.empty())error="Opus did not retain the requested 24-bit input precision";
-      opus_multistream_encoder_destroy(candidate);
       return false;
     }
     profile_ = profile;
-    encoder_ = candidate;
+    encoder_ = candidate.release();
     return true;
   }
 
