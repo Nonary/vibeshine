@@ -1,4 +1,53 @@
+extern thread_local bool reject_nothrow_allocation;
+void test_deferred_bridge_exit(bool exit_before_handoff) {
+  const auto name = L"Local\\VibeUsbGuardTest_" + random_name();
+  const auto gate_name = name + L"_exit";
+  handle_t gate(CreateEventW(nullptr, TRUE, FALSE, gate_name.c_str()));
+  handle_t lease(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
+  need(gate && lease, "Cannot create test events");
+  auto wait = std::make_unique<bridge_exit_wait>();
+  const auto image = current_image();
+  auto command = quote(image) + L" " + quote(gate_name);
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info{};
+  need(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                      nullptr, nullptr, &startup, &info) != FALSE, "Cannot start local guard-test child");
+  handle_t child(info.hProcess), thread(info.hThread), observer;
+  need(DuplicateHandle(GetCurrentProcess(), child.value, GetCurrentProcess(), &observer.value,
+                       SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0) != FALSE, "Cannot observe test child");
+  need(WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT, "Test child exited early");
+  if (exit_before_handoff) {
+    need(SetEvent(gate.value) && WaitForSingleObject(child.value, 5000) == WAIT_OBJECT_0,
+         "Test child did not exit before handoff");
+  }
+
+  reject_nothrow_allocation = true;
+  bridge_exit_wait::retain(std::move(wait), std::move(child), {std::move(lease), {}, {}, {}});
+  reject_nothrow_allocation = false;
+  if (!exit_before_handoff) {
+    handle_t observed(OpenEventW(SYNCHRONIZE, FALSE, name.c_str()));
+    need(SetEvent(gate.value) != FALSE, "Cannot release test child");
+    need(bool(observed), "Controller reservation lost before the owned child exited");
+  }
+  const auto deadline = GetTickCount64() + 5000;
+  for (;;) {
+    handle_t remaining(OpenEventW(SYNCHRONIZE, FALSE, name.c_str()));
+    if (!remaining) {
+      need(GetLastError() == ERROR_FILE_NOT_FOUND, "Cannot observe released test reservation");
+      DWORD code = STILL_ACTIVE;
+      need(WaitForSingleObject(observer.value, 0) == WAIT_OBJECT_0 &&
+           GetExitCodeProcess(observer.value, &code) && code == 0, "Reservation ended before successful child exit");
+      break;
+    }
+    remaining.reset();
+    need(GetTickCount64() < deadline, "Controller reservation leaked after child exit");
+    Sleep(1);
+  }
+}
 void test_usb_session_guards(){
+  test_deferred_bridge_exit(false);
+  test_deferred_bridge_exit(true);
   need(hash_text(std::string(64,'a'))&&!hash_text(std::string(63,'a'))&&!hash_text(std::string(64,'g')),"Hash guard regression");
   need(controller_text("ROOT\\USB\\0000")&&!controller_text("ROOT\\OTHER\\0000")&&!controller_text("ROOT\\USB\\0000\\extra")&&!controller_text("ROOT\\USB\\"),"Controller guard regression");
   need(quote(L"abc")==L"\"abc\""&&quote(L"a b")==L"\"a b\""&&quote(L"a\\")==L"\"a\\\\\""&&quote(L"a\"b")==L"\"a\\\"b\"","Command line quoting regression");

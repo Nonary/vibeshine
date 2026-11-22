@@ -5,7 +5,6 @@
 #include <filesystem>
 #include <fstream>
 #include <cwctype>
-#include <new>
 #include <stdexcept>
 #include <utility>
 #include <mutex>
@@ -63,6 +62,28 @@ struct handle_t {
   handle_t& operator=(handle_t&& other)noexcept{if(this!=&other){reset();value=std::exchange(other.value,INVALID_HANDLE_VALUE);}return *this;}
   ~handle_t(){reset();}void reset(){if(value&&value!=INVALID_HANDLE_VALUE)CloseHandle(value);value=INVALID_HANDLE_VALUE;}
   explicit operator bool()const{return value&&value!=INVALID_HANDLE_VALUE;}
+};
+struct bridge_exit_wait {
+  handle_t process;
+  std::array<handle_t,4> guards;
+  PTP_WAIT wait;
+
+  bridge_exit_wait(): wait(CreateThreadpoolWait(on_exit, this, nullptr)) {
+    need(wait != nullptr, "Cannot reserve USB bridge exit wait");
+  }
+  ~bridge_exit_wait() { CloseThreadpoolWait(wait); }
+
+  static void CALLBACK on_exit(PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) noexcept {
+    delete static_cast<bridge_exit_wait*>(context);
+  }
+
+  static void retain(std::unique_ptr<bridge_exit_wait> state, handle_t child, std::array<handle_t,4> guards) noexcept {
+    state->process = std::move(child);
+    state->guards = std::move(guards);
+    // One-shot wait. The process may already have exited by the time it is armed.
+    auto* owned = state.release();
+    SetThreadpoolWait(owned->wait, owned->process.value, nullptr);
+  }
 };
 std::wstring wide(const std::string& text){
   need(!text.empty()&&text.size()<32700&&text.find('\0')==std::string::npos,"Invalid USB managed text");
@@ -363,6 +384,7 @@ struct usb_session_t::impl_t {
   std::shared_ptr<std::string> target=std::make_shared<std::string>();
   std::unique_ptr<context_manager_t> manager;audio_ctx_ref_t context;
   handle_t bridge_image,self_image,child,ready,stop_event,ownership;
+  std::unique_ptr<bridge_exit_wait> exit_wait;
   DWORD child_pid=0,child_session=0;std::uint64_t child_created=0;bool attempted=false,finished=false,assigned=false;unsigned stop_attempts=0;
   explicit impl_t(usb_launch_config_t value):config(std::move(value)){}
   void error(const std::string& message){if(!failure.empty())failure+="; ";failure+=message;evidence["error"]=failure;}
@@ -412,6 +434,8 @@ struct usb_session_t::impl_t {
 #endif
       evidence["owner_binding"]={{"pid",owner_pid},{"creation_time",owner_created},{"windows_session",owner_session},{"image",narrow(self)},{"sha256",self_sha}};
       if(config.raw)args.push_back(L"--raw");if(!config.detailed)args.push_back(L"--summary-only");std::wstring command;for(const auto& arg:args){if(!command.empty())command+=L' ';command+=quote(arg);}need(command.size()<32700,"Managed command exceeds limit");
+      // Reserve both the exit context and the OS wait before a child can own the controller.
+      exit_wait=std::make_unique<bridge_exit_wait>();
       STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};evidence["launch_qpc"]=qpc();
       need(CreateProcessW(wide(config.bridge_executable).c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,std::filesystem::path(wide(config.bridge_executable)).parent_path().c_str(),&startup,&process)!=FALSE,"Pinned USB bridge launch failed");
       child=handle_t(process.hProcess);handle_t child_thread(process.hThread);child_pid=process.dwProcessId;child_created=created(child.value);DWORD windows_session=0;need(ProcessIdToSessionId(child_pid,&windows_session)!=FALSE,"Child Windows session unavailable");DWORD current_session=0;need(ProcessIdToSessionId(GetCurrentProcessId(),&current_session)&&current_session==windows_session,"Child session differs");
@@ -532,9 +556,8 @@ struct usb_session_t::impl_t {
     if(child&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT){
       // Retain the exact process/image/controller ownership until real exit,
       // even when a caller releases a failed session. No forced termination.
-      struct retired {handle_t process,image,self,lease,stop;};
-      auto* state=new(std::nothrow) retired{std::move(child),std::move(bridge_image),std::move(self_image),std::move(ownership),std::move(stop_event)};
-      if(state){try{std::thread([state]{WaitForSingleObject(state->process.value,INFINITE);delete state;}).detach();}catch(...){/* Keep ownership resources until process shutdown. */}}
+      bridge_exit_wait::retain(std::move(exit_wait),std::move(child),
+        {std::move(bridge_image),std::move(self_image),std::move(ownership),std::move(stop_event)});
     }
   }
 };
