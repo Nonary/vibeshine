@@ -33,8 +33,17 @@ function SaveProtected([string]$name,$value){
  $temp=Join-Path $stateDir ([guid]::NewGuid().ToString('N')+'.tmp')
  $data=[Text.UTF8Encoding]::new($false).GetBytes(($value|ConvertTo-Json -Depth 15))
  $stream=[IO.FileStream]::new($temp,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::WriteData,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,(ProtectedAcl $false))
- try{$stream.Write($data,0,$data.Length);$stream.Flush($true)}finally{$stream.Dispose()}
- if(Test-Path -LiteralPath $file){[IO.File]::Replace($temp,$file,($file+'.previous-'+[guid]::NewGuid().ToString('N')+'.json'))}else{[IO.File]::Move($temp,$file)}
+ try {
+  try{$stream.Write($data,0,$data.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+  if(Test-Path -LiteralPath $file){
+   $previous=$file+'.previous.json'
+   if(Test-Path -LiteralPath $previous){NoLinks $previous}
+   [IO.File]::Replace($temp,$file,$previous)
+  }else{[IO.File]::Move($temp,$file)}
+ }finally{
+  # Keep the recovery candidate if a filesystem error also lost the current file.
+  if([IO.File]::Exists($temp) -and [IO.File]::Exists($file)){[IO.File]::Delete($temp)}
+ }
 }
 function EnsureJournalDirectory {
  $base=Split-Path (Split-Path $stateDir)

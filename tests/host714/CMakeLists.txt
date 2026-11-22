@@ -199,4 +199,6 @@ if(WIN32)
     add_test(NAME vibe_usb_production_session_guards COMMAND VibeUsbSessionGuardTests)
     add_test(NAME vibe_usb_setup_policy COMMAND powershell.exe -NoProfile -ExecutionPolicy RemoteSigned
         -File "${CMAKE_CURRENT_SOURCE_DIR}/setup_contract_tests.ps1")
+    add_test(NAME vibe_usb_setup_journal COMMAND powershell.exe -NoProfile -ExecutionPolicy RemoteSigned
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/setup_journal_tests.ps1")
 endif()
