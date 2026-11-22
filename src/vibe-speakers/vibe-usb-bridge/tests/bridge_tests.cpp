@@ -154,6 +154,9 @@ void DiagnosticDrainRace(){
  d->RequestStopForTest(); // deterministic publication before writer resumes
  SetEvent(release.Get());d->Stop();
  Check(!d->Failed()&&d->NativeWrittenAfterStop()==1,"Last record survives shutdown race");
+ d.reset();
+ for(const auto* extension:{L".vusbraw",L".native.jsonl"})
+  Check(DeleteFileW((prefix+extension).c_str())!=FALSE,"Remove completed drain-test output");
 }
 void TerminalAndResetRaces(){
  Profile p{48000,2,240,3,32,24};const std::uint64_t nonce[]{19,23};auto owner=std::make_unique<Pipeline>(p);auto& pipe=*owner;
