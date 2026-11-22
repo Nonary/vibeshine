@@ -12,7 +12,7 @@ namespace audio {
     void *channel_data;
     buffer_t data;
     std::shared_ptr<delivery_state_t> delivery;
-    // Only the opt-in Atmos path uses this storage. Legacy ownership and bytes
+    // Only the opt-in Vibe Speakers path uses this storage. Legacy ownership and bytes
     // remain unchanged. Moving a packet never allocates an inline payload.
     std::array<std::uint8_t, 1400> inline_data {};
     std::size_t inline_bytes = 0;

@@ -159,14 +159,14 @@ if(HOST714_BUILD_TRANSPORT)
             "$<TARGET_FILE:moonlight-common-c>" "$<TARGET_FILE_DIR:Host714TransportTests>"
         VERBATIM)
 
-    add_executable(AtmosDeviceTests atmos_device_tests.cpp
-        "${HOST_ROOT}/src/audio_atmos_device.cpp" "${HOST_ROOT}/src/audio_encoder.cpp"
+    add_executable(UsbFormatLeaseTests usb_format_lease_tests.cpp
+        "${HOST_ROOT}/src/audio_usb_format_lease.cpp" "${HOST_ROOT}/src/audio_encoder.cpp"
         "${HOST_ROOT}/src/audio_protocol.cpp" "${HOST_ROOT}/src/audio_policy.cpp")
-    target_include_directories(AtmosDeviceTests PRIVATE "${HOST_ROOT}" "${OPUS_INCLUDE_DIR}")
-    target_link_libraries(AtmosDeviceTests PRIVATE "${OPUS_LIBRARY}" Threads::Threads)
-    add_test(NAME atmos_product_format_lease COMMAND AtmosDeviceTests)
+    target_include_directories(UsbFormatLeaseTests PRIVATE "${HOST_ROOT}" "${OPUS_INCLUDE_DIR}")
+    target_link_libraries(UsbFormatLeaseTests PRIVATE "${OPUS_LIBRARY}" Threads::Threads)
+    add_test(NAME vibe_usb_format_lease COMMAND UsbFormatLeaseTests)
     if(MINGW)
-        target_link_options(AtmosDeviceTests PRIVATE -static-libgcc -static-libstdc++)
+        target_link_options(UsbFormatLeaseTests PRIVATE -static-libgcc -static-libstdc++)
     endif()
     if(WIN32)
         add_executable(VibeUsbMmcssTests usb_mmcss_tests.cpp)

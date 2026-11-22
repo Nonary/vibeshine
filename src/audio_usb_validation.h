@@ -38,7 +38,7 @@ public:
   }
 };
 // Pure strict USB-specific gate, shared by the actual client and offline tests.
-// There is deliberately no kernel state, RingReady or fake AtmosRecord here.
+// There is deliberately no kernel state or fabricated native record here.
 class usb_block_validator_t {
  bool previous_valid_=false;
  vibe_input::AudioHeader previous_{};

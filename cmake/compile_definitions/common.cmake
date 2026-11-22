@@ -152,7 +152,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/audio_encoder.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio_usb_source.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio_usb_session.cpp"
-        "${CMAKE_SOURCE_DIR}/src/audio_atmos_device.cpp"
+        "${CMAKE_SOURCE_DIR}/src/audio_usb_format_lease.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio_protocol.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio_transport.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio_context.cpp"

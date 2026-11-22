@@ -96,7 +96,7 @@ namespace audio {
     const auto settings=config::audio_714_startup_settings();
     if(settings.source!="vibe_usb")return {};
     const bool pcm16=settings.usb.sample_format=="pcm16";
-    const atmos_format_t format{channels,mask,static_cast<std::uint16_t>(pcm16?16:32),static_cast<std::uint16_t>(pcm16?16:24)};
+    const usb_format_t format{channels,mask,static_cast<std::uint16_t>(pcm16?16:32),static_cast<std::uint16_t>(pcm16?16:24)};
     std::string preparation_error;
     auto session=usb_session_t::acquire(usb_launch_settings(settings),format,preparation_error);
     if(!session)BOOST_LOG(error)<<"Vibe Speakers profile preparation failed: "<<preparation_error;
@@ -193,14 +193,14 @@ namespace audio {
       profile.bitrate = settings.bitrate;
       config.delivery = std::make_shared<delivery_state_t>();
     }
-    const auto &atmos_settings=config::audio_714_startup_settings();
-    if(atmos_settings.source=="vibe_usb") {
+    const auto &vibe_settings=config::audio_714_startup_settings();
+    if(vibe_settings.source=="vibe_usb") {
       if(config.packetDuration!=5||config.use_ac3||config.use_eac3||config.bypass_opus||
-         (atmos_settings.usb.sample_format!="pcm24"&&atmos_settings.usb.sample_format!="pcm16")) {
+         (vibe_settings.usb.sample_format!="pcm24"&&vibe_settings.usb.sample_format!="pcm16")) {
         reason="USB input requires exact 48kHz/240-frame Opus and pcm24 or pcm16; no fallback";return false;
       }
-      profile.source_kind="user_mode_usb";profile.usb=atmos_settings.usb;profile.source_path=profile.usb.endpoint;
-      profile.usb_launch=usb_launch_settings(atmos_settings);
+      profile.source_kind="user_mode_usb";profile.usb=vibe_settings.usb;profile.source_path=profile.usb.endpoint;
+      profile.usb_launch=usb_launch_settings(vibe_settings);
       profile.usb.format.channels = usb_channels;
       profile.usb.format.channel_mask = usb_mask;
       profile.usb.format.container_bits=profile.usb.sample_format=="pcm24"?32:16;profile.usb.format.valid_bits=profile.usb.sample_format=="pcm24"?24:16;
@@ -424,7 +424,7 @@ namespace audio {
     }
   }
 
-  // Project Atmos owns a format lease and the existing routing context; the
+  // Vibe Speakers owns a format lease and the existing routing context; the
   // isolated native/synthetic 12ch paths do not. There is no extra PCM queue:
   // source -> production encoder -> existing production packet queue.
   static void capture_discrete(safe::mail_t mail, const config_t &config, void *channel_data) {

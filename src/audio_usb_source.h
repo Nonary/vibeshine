@@ -1,6 +1,6 @@
 #pragma once
 #include "audio_policy.h"
-#include "audio_atmos_format.h"
+#include "audio_usb_format.h"
 #include "vibe_input_protocol.h"
 #include <memory>
 #include <functional>
@@ -12,7 +12,7 @@ struct usb_source_config_t {
  std::string pipe {R"(\\.\pipe\VibeSpeakersUsb)"};
  std::string bridge_executable,bridge_sha256,endpoint,usb_instance,controller_instance,serial,service;
  unsigned port=0;
- atmos_format_t format {};
+ usb_format_t format {};
  std::string sample_format {"pcm24"};
 };
 struct usb_source_statistics_t {

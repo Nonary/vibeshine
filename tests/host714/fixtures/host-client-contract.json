@@ -1,5 +1,5 @@
 {
-  "schema": "project-atmos-host-client-contract/1",
+  "schema": "vibe-speakers-host-client-contract/1",
   "status": "reconciled with completed client; production codec/packetizer and synthetic source through actual Common receiver verified offline; hardware gates remain open",
   "source_date": "2026-11-03",
   "source_pins": {
@@ -98,7 +98,7 @@
   ],
   "forbidden_claims": [
     "7.1 plus four silent channels is real 7.1.4",
-    "Atmos source metadata preserved",
+    "Vibe Speakers source metadata preserved",
     "bit-perfect Opus",
     "synthetic source proves game capture"
   ],

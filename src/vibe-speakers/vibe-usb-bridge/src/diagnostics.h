@@ -5,7 +5,7 @@
 #include <thread>
 
 namespace vibe_bridge {
-// Independent original-native record format. It is deliberately NOT .atmoscap.
+// Independent record format for original USB PCM data.
 // All little endian; header then packetCount*(offset,length) then ORIGINAL USB
 // buffer (including any gaps between packets). Packed PCM is never fabricated.
 #pragma pack(push,1)

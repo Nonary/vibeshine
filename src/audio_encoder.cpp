@@ -56,10 +56,10 @@ namespace audio {
     }
     if (profile.source_kind == "user_mode_usb") {
       if (!floating_point_build()) {
-        error = "Project Atmos requires a floating-point Opus build; fixed-point would reduce input precision";return false;
+        error = "Vibe Speakers requires a floating-point Opus build; fixed-point would reduce input precision";return false;
       }
       if (profile.frame_size != 240) {
-        error = "Project Atmos requires actual 240-frame / 5ms packets";return false;
+        error = "Vibe Speakers requires actual 240-frame / 5ms packets";return false;
       }
     }
     int status = OPUS_OK;
@@ -125,12 +125,12 @@ namespace audio {
       error = std::string("Opus encode: ") + opus_strerror(bytes);
       return -1;
     }
-    const bool atmos = profile_.source_kind == "user_mode_usb";
-    if ((profile_.channels == 12 || atmos) && bytes != profile_.bitrate / 1600) {
+    const bool usb_capture = profile_.source_kind == "user_mode_usb";
+    if ((profile_.channels == 12 || usb_capture) && bytes != profile_.bitrate / 1600) {
       error = "Opus payload did not match the fixed 5ms CBR session budget";
       return -1;
     }
-    if (atmos) {
+    if (usb_capture) {
       // SET_BITRATE retains the aggregate request; GET_BITRATE reports child
       // rates and initially still sees their defaults. Observe it only as a
       // diagnostic. The real emitted packet, including multistream framing,

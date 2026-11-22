@@ -84,7 +84,7 @@ void test_usb_session_guards(){
   const json valid={{"Schema","vibe-usb-bridge-binding/1"},{"event","binding"},{"qpc_frequency",10000000},{"source_kind","user_mode_usb"},{"pid",123},{"creation_time",456},{"windows_session",1},{"vendor",0x1209},{"product",0x7140},{"channels",12},{"channel_mask",0x2d63f},{"sample_rate",48000},{"container_bits",32},{"valid_bits",24},{"controller_instance",expected.controller_instance},{"pipe_name","VibeSpeakersUsb_test"},{"owner_verified",true},{"owner_pid",GetCurrentProcessId()},{"owner_creation_time",created(GetCurrentProcess())},{"worker_mmcss_registered",true},{"worker_thread_id",999}};
   validate_binding(valid,expected,123,456,1);
   need(profile_product(expected.format)==0x7140,"Original 12-channel PCM24 product changed");
-  const std::array<atmos_format_t,4> six_profiles{{{6,0x3f,32,24},{6,0x60f,32,24},{6,0x3f,16,16},{6,0x60f,16,16}}};
+  const std::array<usb_format_t,4> six_profiles{{{6,0x3f,32,24},{6,0x60f,32,24},{6,0x3f,16,16},{6,0x60f,16,16}}};
   for(const auto& profile:six_profiles){
     auto offered=expected;offered.format=profile;
     auto binding=valid;binding["channels"]=6;binding["channel_mask"]=profile.channel_mask;

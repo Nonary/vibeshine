@@ -84,7 +84,7 @@ int main() {
     }
     count_allocations=false;
     check(good&&delivery->completed()==1000&&datagrams==1500&&bytes>0,"production ingress/encoder/transport failed");
-    check(encoder.packet_budget_verified()&&encoder.effective_packet_bitrate()==600000&&encoder.lsb_depth()==24,"actual Atmos packet budget or input precision was not verified");
+    check(encoder.packet_budget_verified()&&encoder.effective_packet_bitrate()==600000&&encoder.lsb_depth()==24,"actual Vibe Speakers packet budget or input precision was not verified");
     check(cpp_allocations==0,"steady production packet path allocated C++ storage");
     check(crypto_allocations==0,"steady production packet path allocated OpenSSL storage");
     check(queue.unsafe().data()==allocation&&queue.unsafe().capacity()==capacity,"queue grew during production ingress");

@@ -22,9 +22,9 @@ public:
   static bool configured(const usb_launch_config_t&,std::string& error);
   static usb_launch_config_t bundled_configuration(usb_launch_config_t);
   static std::string availability_json();
-  static std::shared_ptr<usb_session_t> acquire(usb_launch_config_t, atmos_format_t,
+  static std::shared_ptr<usb_session_t> acquire(usb_launch_config_t, usb_format_t,
       std::string& error, const std::function<bool()>& cancelled={});
-  bool start(atmos_format_t,const std::function<bool()>& cancelled={});
+  bool start(usb_format_t,const std::function<bool()>& cancelled={});
   bool stop() noexcept;
   const usb_source_config_t& source() const;
   const std::string& error() const;

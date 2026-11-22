@@ -12,7 +12,7 @@ class usb_lab_metrics {
   std::uint64_t rows_=0,section_=0;
 public:
   static std::uint64_t now(){LARGE_INTEGER q{};QueryPerformanceCounter(&q);return q.QuadPart;}
-  explicit usb_lab_metrics(const atmos_format_t& format) noexcept {
+  explicit usb_lab_metrics(const usb_format_t& format) noexcept {
    try {
     std::array<wchar_t,32768> path{};
     const auto n=GetEnvironmentVariableW(L"VIBE_USB_LAB_METRICS_PREFIX",path.data(),DWORD(path.size()));

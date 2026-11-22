@@ -5,7 +5,7 @@
 namespace audio {
 class usb_lab_metrics {
 public:
- explicit usb_lab_metrics(const atmos_format_t&){}
+ explicit usb_lab_metrics(const usb_format_t&){}
  static std::uint64_t now(){return 0;}
  constexpr bool enabled()const{return false;}
  void next_section(){}

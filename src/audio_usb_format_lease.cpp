@@ -1,4 +1,4 @@
-#include "audio_atmos_device.h"
+#include "audio_usb_format_lease.h"
 #include <stdexcept>
 #include <utility>
 #include <thread>
@@ -10,11 +10,11 @@ namespace audio {
     // Format/role lifecycle work only, never called from the audio block loop.
     // The backend is created, used and destroyed on one worker so COM and the
     // named ownership mutex cannot migrate when a display-held context ends.
-    class affine_backend final:public atmos_device_backend_t {
+    class affine_backend final:public usb_format_backend_t {
       std::mutex caller_,mutex_;
       std::condition_variable changed_;
       std::thread worker_;
-      std::unique_ptr<atmos_device_backend_t> inner_;
+      std::unique_ptr<usb_format_backend_t> inner_;
       std::function<void()> command_;
       std::exception_ptr error_;
       bool ready_=false,pending_=false,done_=false,stopping_=false;
@@ -25,7 +25,7 @@ namespace audio {
         if(error_)std::rethrow_exception(error_);
       }
     public:
-      explicit affine_backend(std::function<std::unique_ptr<atmos_device_backend_t>()> factory) {
+      explicit affine_backend(std::function<std::unique_ptr<usb_format_backend_t>()> factory) {
         worker_=std::thread([this,factory=std::move(factory)] {
           std::unique_lock lock(mutex_);lock.unlock();
           try{inner_=factory();}catch(...){lock.lock();error_=std::current_exception();ready_=true;changed_.notify_all();return;}
@@ -46,21 +46,21 @@ namespace audio {
         if(worker_.joinable())worker_.join();
       }
       void verify()override{invoke([this]{inner_->verify();});}
-      atmos_device_state_t read()override{atmos_device_state_t result;invoke([&]{result=inner_->read();});return result;}
+      usb_format_state_t read()override{usb_format_state_t result;invoke([&]{result=inner_->read();});return result;}
       std::vector<unsigned char> read_public_mix()override{std::vector<unsigned char> result;invoke([&]{result=inner_->read_public_mix();});return result;}
-      atmos_format_settle_t settle(const atmos_device_state_t &target,const atmos_device_state_t &initial,const std::vector<unsigned char> &mix)override {
-        atmos_format_settle_t result;invoke([&]{result=inner_->settle(target,initial,mix);});return result;
+      usb_format_settle_t settle(const usb_format_state_t &target,const usb_format_state_t &initial,const std::vector<unsigned char> &mix)override {
+        usb_format_settle_t result;invoke([&]{result=inner_->settle(target,initial,mix);});return result;
       }
-      atmos_setter_diagnostic_t last_setter_diagnostic()override{atmos_setter_diagnostic_t result;invoke([&]{result=inner_->last_setter_diagnostic();});return result;}
-      atmos_device_state_t target(const atmos_format_t &format)override{atmos_device_state_t result;invoke([&]{result=inner_->target(format);});return result;}
-      void set(const atmos_device_state_t &value)override{invoke([&]{inner_->set(value);});}
+      usb_format_setter_diagnostic_t last_setter_diagnostic()override{usb_format_setter_diagnostic_t result;invoke([&]{result=inner_->last_setter_diagnostic();});return result;}
+      usb_format_state_t target(const usb_format_t &format)override{usb_format_state_t result;invoke([&]{result=inner_->target(format);});return result;}
+      void set(const usb_format_state_t &value)override{invoke([&]{inner_->set(value);});}
     };
   }
-  std::unique_ptr<atmos_device_backend_t> make_affine_atmos_backend(std::function<std::unique_ptr<atmos_device_backend_t>()> factory) {
+  std::unique_ptr<usb_format_backend_t> make_affine_usb_format_backend(std::function<std::unique_ptr<usb_format_backend_t>()> factory) {
     return std::make_unique<affine_backend>(std::move(factory));
   }
-  atmos_format_settle_t settle_owned_usb_format(atmos_device_backend_t &backend,
-      atmos_device_state_t current, const atmos_device_state_t &target) {
+  usb_format_settle_t settle_owned_usb_format(usb_format_backend_t &backend,
+      usb_format_state_t current, const usb_format_state_t &target) {
     if (current != target) {
       backend.set(target);
       current = backend.read();
@@ -68,20 +68,20 @@ namespace audio {
     // Windows may have applied the policy before the public audio client sees it.
     return backend.settle(target, current, backend.read_public_mix());
   }
-  atmos_device_lease_t::atmos_device_lease_t(std::unique_ptr<atmos_device_backend_t> backend):backend_(std::move(backend)) {}
-  atmos_device_lease_t::~atmos_device_lease_t() { restore(); }
-  void atmos_device_lease_t::set_recorded(const atmos_device_state_t &value,atmos_setter_diagnostic_t &diagnostic) {
+  usb_format_lease_t::usb_format_lease_t(std::unique_ptr<usb_format_backend_t> backend):backend_(std::move(backend)) {}
+  usb_format_lease_t::~usb_format_lease_t() { restore(); }
+  void usb_format_lease_t::set_recorded(const usb_format_state_t &value,usb_format_setter_diagnostic_t &diagnostic) {
     try { backend_->set(value); }
     catch(...) { diagnostic=backend_->last_setter_diagnostic();throw; }
     diagnostic=backend_->last_setter_diagnostic();
   }
-  bool atmos_device_lease_t::inspect() {
+  bool usb_format_lease_t::inspect() {
     try { backend_->verify(); report_.before=backend_->read(); report_.after=report_.before; return true; }
     catch(const std::exception &e) { report_.error=e.what(); return false; }
   }
-  bool atmos_device_lease_t::apply(const atmos_format_t &format) {
-    if(report_.active || report_.applied) { report_.error="Atmos format lease cannot be reused";return false; }
-    if(!format.valid()) { report_.error="Unsupported Atmos format; no fallback";return false; }
+  bool usb_format_lease_t::apply(const usb_format_t &format) {
+    if(report_.active || report_.applied) { report_.error="Vibe Speakers USB format lease cannot be reused";return false; }
+    if(!format.valid()) { report_.error="Unsupported Vibe Speakers USB format; no fallback";return false; }
     try {
       backend_->verify(); report_.before=backend_->read(); report_.installed=backend_->target(format);
       // Own the intended value before the mutation: even a failed setter may
@@ -96,12 +96,12 @@ namespace audio {
       if(report_.apply_settle.qpc_frequency)report_.after=report_.apply_settle.final_readback;
       if(report_.after!=report_.installed ||
          (report_.apply_settle.qpc_frequency&&!report_.apply_settle.target_matched))
-        throw std::runtime_error("Atmos format readback differs from requested format");
+        throw std::runtime_error("Vibe Speakers USB format readback differs from requested format");
       return true;
     } catch(const std::exception &e) { report_.error=e.what(); restore(); return false; }
   }
-  bool atmos_device_lease_t::restore() noexcept {
-    if(!report_.active) return report_.restore!=atmos_restore_e::failed;
+  bool usb_format_lease_t::restore() noexcept {
+    if(!report_.active) return report_.restore!=usb_format_restore_e::failed;
     report_.active=false;
     try {
       backend_->verify(); const auto current=backend_->read(); report_.after=current;
@@ -112,24 +112,24 @@ namespace audio {
         if(report_.restore_settle.qpc_frequency){
           report_.after=report_.restore_settle.final_readback;
           if(report_.after!=report_.before||!report_.restore_settle.target_matched)
-            throw std::runtime_error("Atmos original format restore readback failed");
+            throw std::runtime_error("Vibe Speakers original USB format restore readback failed");
         }
-        report_.restore=atmos_restore_e::restored; return true;
+        report_.restore=usb_format_restore_e::restored; return true;
       }
       const bool owned_partial=(current.device_format==report_.before.device_format || current.device_format==report_.installed.device_format) &&
         (current.mix_format==report_.before.mix_format || current.mix_format==report_.installed.mix_format);
-      if(current!=report_.installed && !owned_partial) { report_.restore=atmos_restore_e::conflict; return true; }
+      if(current!=report_.installed && !owned_partial) { report_.restore=usb_format_restore_e::conflict; return true; }
       set_recorded(report_.before,report_.restore_setter); backend_->verify(); report_.after=backend_->read();
       report_.restore_settle=backend_->settle(report_.before,report_.after,{});
       if(report_.restore_settle.qpc_frequency)report_.after=report_.restore_settle.final_readback;
       if(report_.after!=report_.before ||
          (report_.restore_settle.qpc_frequency&&!report_.restore_settle.target_matched))
-        throw std::runtime_error("Atmos original format restore readback failed");
-      report_.restore=atmos_restore_e::restored; return true;
-    } catch(const std::exception &e) { report_.restore=atmos_restore_e::failed;report_.error+=(report_.error.empty()?"":"; ")+std::string(e.what());return false; }
+        throw std::runtime_error("Vibe Speakers original USB format restore readback failed");
+      report_.restore=usb_format_restore_e::restored; return true;
+    } catch(const std::exception &e) { report_.restore=usb_format_restore_e::failed;report_.error+=(report_.error.empty()?"":"; ")+std::string(e.what());return false; }
   }
 #ifndef _WIN32
-  std::unique_ptr<atmos_device_backend_t> make_owned_usb_format_backend(const usb_source_config_t &) {
+  std::unique_ptr<usb_format_backend_t> make_owned_usb_format_backend(const usb_source_config_t &) {
     throw std::runtime_error("Owned Vibe Speakers format lease requires Windows");
   }
 #endif

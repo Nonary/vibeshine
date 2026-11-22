@@ -1,5 +1,5 @@
 #include "audio_usb_session.h"
-#include "audio_atmos_device.h"
+#include "audio_usb_format_lease.h"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -347,7 +347,7 @@ public:
   std::unique_ptr<platf::mic_t> microphone(const std::uint8_t*,int,std::uint32_t,std::uint32_t,bool,bool)override{return {};}
 };
 // Read-only exact import-table absence, independent of endpoint disappearance.
-std::uint16_t profile_product(const atmos_format_t& format){
+std::uint16_t profile_product(const usb_format_t& format){
   const auto id=VibeUsbProduct(format.channels,format.channel_mask,format.container_bits,format.valid_bits);
   need(id!=0,"Unknown USB profile product ID");
   return id;
@@ -406,7 +406,7 @@ struct usb_session_t::impl_t {
     *target=candidate.endpoint;need(control->adopt_for_restore(candidate.endpoint),"Failed-start role ownership could not be adopted");
     bound=std::move(candidate);assigned=true;evidence["failed_start_role_target_known"]=true;evidence["failed_start_role_adopted_without_writes"]=true;evidence["binding_sha256"]=binding_sha;evidence["binding"]=binding;
   }
-  bool start(atmos_format_t format,const std::function<bool()>& cancelled){
+  bool start(usb_format_t format,const std::function<bool()>& cancelled){
     try{
       need(!attempted,"Managed USB sessions are single-use");attempted=true;need(usb_session_t::configured(config,failure),"Managed USB configuration rejected");need(format.valid(),"Unsupported exact native USB format");
       need(!cancelled||!cancelled(),"Managed USB start cancelled");
@@ -621,7 +621,7 @@ bool usb_session_t::configured(const usb_launch_config_t& config,std::string& er
 
 #else
 usb_launch_config_t usb_session_t::bundled_configuration(usb_launch_config_t config){return config;}
-struct usb_session_t::impl_t {usb_source_config_t bound;std::string failure="Managed USB requires Windows";explicit impl_t(usb_launch_config_t){}bool start(atmos_format_t,const std::function<bool()>&){return false;}bool stop()noexcept{return true;}};
+struct usb_session_t::impl_t {usb_source_config_t bound;std::string failure="Managed USB requires Windows";explicit impl_t(usb_launch_config_t){}bool start(usb_format_t,const std::function<bool()>&){return false;}bool stop()noexcept{return true;}};
 bool usb_session_t::configured(const usb_launch_config_t&,std::string& error){error="Managed USB requires Windows";return false;}
 #endif
 #ifndef VIBE_SESSION_TESTING
@@ -629,7 +629,7 @@ namespace {
 std::mutex managed_session_mutex;
 std::weak_ptr<usb_session_t> prepared_session;
 }
-std::shared_ptr<usb_session_t> usb_session_t::acquire(usb_launch_config_t config,atmos_format_t format,
+std::shared_ptr<usb_session_t> usb_session_t::acquire(usb_launch_config_t config,usb_format_t format,
     std::string& error,const std::function<bool()>& cancelled){
   std::lock_guard lock(managed_session_mutex);
   if(auto existing=prepared_session.lock()){
@@ -646,7 +646,7 @@ std::shared_ptr<usb_session_t> usb_session_t::acquire(usb_launch_config_t config
 }
 usb_session_t::usb_session_t(usb_launch_config_t config):impl_(std::make_unique<impl_t>(std::move(config))){}
 usb_session_t::~usb_session_t()=default;
-bool usb_session_t::start(atmos_format_t format,const std::function<bool()>& cancelled){return impl_->start(format,cancelled);}
+bool usb_session_t::start(usb_format_t format,const std::function<bool()>& cancelled){return impl_->start(format,cancelled);}
 bool usb_session_t::stop()noexcept{std::lock_guard lock(managed_session_mutex);return impl_->stop();}
 const usb_source_config_t& usb_session_t::source()const{return impl_->bound;}
 const std::string& usb_session_t::error()const{return impl_->failure;}
