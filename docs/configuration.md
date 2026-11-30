@@ -1608,18 +1608,19 @@ relative monitor arrangement. Per-client directions can be saved under
 **Devices → Arrange client displays**. The editor supports left, right, above, below,
 alignment and gap, plus **Preserve / manual**. A saved direction or explicit
 manual rule takes precedence over isolated positioning for that client.
-`dd_configuration_option = verify_only` verifies the existing extended target
-and preserves topology and positions; use an automatic preparation option to
-apply a saved direction. Shared displays use the application layout.
+A virtual-display override on an app or paired client applies its layout and
+saved placement even when display automation is disabled. An inherited virtual
+display uses the host layout when display automation is enabled. Shared
+displays use the application layout.
 
 ### virtual_display_max_clients
 
-Maximum paired-client identities that may own virtual displays at once, from
-`1` to `8`. The default is `4`; set `virtual_display_max_clients = 6` to allow
-six clients. Normal game streams and Remote Monitor share one slot when they
-belong to the same paired client. Retained or retryable displays still own a
-slot until explicitly released. Lowering the setting does not unplug existing
-owners; it prevents new identities until usage falls below the limit.
+Maximum managed virtual screens at once, from `1` to `8`. The default is `4`.
+Normal game streams and the first Remote Monitor screen share a slot when they
+belong to the same paired client. Each extra Remote Monitor screen uses another
+slot. Retained or retryable displays still use a slot until released. When the
+limit is lowered, existing screens keep their slots and new screens wait for
+capacity.
 
 The Windows driver supports eight temporary per-client displays, independently
 of the permanent-display setting. Linux also clamps this limit to configured
@@ -1631,12 +1632,18 @@ limit. Arbitrarily many displays are not supported.
 
 ### Remote Monitor display policy
 
-Remote Monitor uses one stable private virtual display per paired client on
-Windows and Linux. Its display extends the current desktop through the topology
-coordinator. A normal per-client game and Remote Monitor from the same paired
-client share that display identity and release their ownership independently.
-The Remote Monitor disconnect settings below determine whether its display is
-retained for Resume after the stream ends.
+On Windows and Linux, the built-in **Remote Monitor** extends the current
+desktop with a private virtual display. To stream another screen on the same
+workstation, open a second Moonlight window, choose the same paired host, and
+launch **Remote Monitor** again. Vibeshine resumes an available retained screen
+first, or adds a display when the existing screens are already streaming. Each
+window shows a separate host display. Running several windows at once requires
+client support for unique streaming session IDs. **Disconnect Monitor** ends all
+Remote Monitor screens for that pairing.
+
+A normal per-client game and the first Remote Monitor screen share their display
+identity and release their ownership independently. The disconnect settings
+below determine whether each screen is retained when its stream ends.
 
 Set placement, gap, alignment, and primary status under **Devices → Arrange client
 displays** in the v2 interface. Selecting a physical display as a layout anchor
@@ -1800,11 +1807,11 @@ this option to replace the running app immediately. The default is `true`.
     <tr>
         <td rowspan="5">Choices</td>
         <td>disabled</td>
-        <td>Perform no additional configuration (disables all `dd_` configuration options).</td>
+        <td>Turn off display automation. Explicit virtual-display overrides on Windows still apply their layout.</td>
     </tr>
     <tr>
         <td>verify_only</td>
-        <td>Verify that display is active only (this is a mandatory step without any extra steps to verify display state).</td>
+        <td>Verify that a physical display is active. On Windows, virtual displays still follow the selected layout.</td>
     </tr>
     <tr>
         <td>ensure_active</td>
@@ -1822,11 +1829,11 @@ this option to replace the running app immediately. The default is `true`.
 
 Display preparation follows Client → Application → Global precedence. A client's
 `dd_configuration_option` override wins over the application's dedicated or generic
-preparation setting. A virtual-display selection or layout at a higher level can
-use its normal virtual layout preparation despite inherited `verify_only`.
-An explicit `verify_only` at the same or a higher level remains authoritative.
-These overrides are temporary for the session. If virtual-display creation falls
-back to a physical output, the virtual-only promotion is not applied.
+preparation setting. On Windows, an app or client that explicitly selects a
+virtual display or its layout applies that layout regardless of the preparation
+setting. An inherited virtual display applies its layout for every enabled
+action, including `verify_only`. A physical fallback uses the resolved physical
+display preparation setting.
 
 ### dd_resolution_option
 
@@ -2102,8 +2109,7 @@ dd_remove_virtual_display_after_restore = disabled
         <td>Description</td>
         <td colspan="2">
             Engine used to apply and restore display settings.
-            In automatic mode the new v2 state-machine engine runs on pre-release builds only;
-            stable releases keep the legacy engine unless you opt in with @code{}v2@endcode.
+            Automatic mode uses v2 on all builds. Select @code{}legacy@endcode to opt into the legacy engine.
             @note{Applies to Windows only.}
         </td>
     </tr>
@@ -2118,7 +2124,7 @@ dd_remove_virtual_display_after_restore = disabled
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            dd_display_helper_engine = v2
+            dd_display_helper_engine = legacy
             @endcode</td>
     </tr>
 </table>
@@ -5184,6 +5190,16 @@ cannot accidentally exclude a different app. Example:
 Steam compatibility/runtime/tool manifests are also excluded by default based
 on their manifest type and known runtime IDs. Set `steam_include_tools = true`
 to import those records intentionally.
+
+### steam_big_picture_on_stream
+
+On Windows and Linux desktop hosts, open Steam Big Picture before launching
+a synchronized game through Steam. Ending the app session exits Big Picture
+even if it was already open. A resumable disconnect leaves Big Picture open.
+This setting applies to Steam-mediated launches. Linux direct launches and
+SteamOS Gaming Mode keep their normal behavior.
+
+Default: disabled.
 
 ### steam_include_tools
 
