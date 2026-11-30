@@ -18,6 +18,7 @@ namespace audio::policy {
   };
 
   int stream_index(int channels, bool high_quality);
+  void normalize_capture_source_for_build(std::string &source);
   stream_layout_t apply_custom_layout(stream_layout_t base, const std::optional<stream_layout_t> &custom);
 
   struct sink_catalog_t {

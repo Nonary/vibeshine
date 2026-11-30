@@ -1183,6 +1183,8 @@ Windows native capture selection: `off` (Default) or `vibe_usb` (Vibe Speakers).
 The normal Windows installer includes the optional source and prepares its
 owned controller in the background. Changes take effect at the next session; existing
 device selections are retained for Default capture.
+Builds without Vibe Speakers use the default capture source when loading a
+configuration that selects `vibe_usb`.
 See [Vibe Speakers](vibe-speakers.md) for setup, profiles and restore.
 
 ### audio_usb_sample_format
@@ -1193,7 +1195,9 @@ corresponding owned USB profile; no implicit height generation or downmix.
 
 ### audio_714_bitrate
 
-Native12 total Opus bitrate: `600000` (default), `1536000` or `2048000` bit/s.
+Release builds use a fixed total Opus bitrate of 600,000 bit/s for native 7.1.4.
+Only builds with `VIBE_AUDIO_TEST_INSTRUMENTATION` enabled read this option.
+Those builds accept `600000`, `1536000` or `2048000` bit/s.
 The fixed normal profile is 12 channels / 8 streams / 4 coupled, identity-mapped,
 48 kHz, 240 frames. Excess packet sizes and unsupported HQ native12 are rejected.
 Legacy encoder quality settings are preserved.

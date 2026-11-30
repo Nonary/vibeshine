@@ -5,6 +5,14 @@
 #include "audio_policy.h"
 
 namespace audio::policy {
+  void normalize_capture_source_for_build([[maybe_unused]] std::string &source) {
+#if !SUNSHINE_ENABLE_VIBE_SPEAKERS
+    if (source == "vibe_usb") {
+      source = "off";
+    }
+#endif
+  }
+
   int stream_index(int channels, bool high_quality) {
     const int quality_offset = high_quality ? 1 : 0;
     switch (channels) {

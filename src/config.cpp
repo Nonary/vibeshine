@@ -2083,6 +2083,7 @@ namespace config {
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
     string_f(vars, "audio_714_source", audio.discrete_714_source);
+    ::audio::policy::normalize_capture_source_for_build(audio.discrete_714_source);
 #ifdef VIBE_AUDIO_TEST_INSTRUMENTATION
     string_f(vars,"audio_usb_pipe",audio.usb.pipe);
     string_f(vars,"audio_usb_bridge_executable",audio.usb.bridge_executable);

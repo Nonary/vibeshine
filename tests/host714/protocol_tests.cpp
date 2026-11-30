@@ -214,9 +214,26 @@ int main() {
   CHECK(!audio::startup::snapshot_callback({}, 12, capture));
   CHECK(audio::startup::snapshot_callback({}, 8, capture));
 
+  // A configuration can be moved between a host with the optional USB
+  // source and one without it. Check the settings used by launch and resume.
+  audio::startup::settings_t migrated;
+  migrated.source = "vibe_usb";
+  audio::policy::normalize_capture_source_for_build(migrated.source);
+#if SUNSHINE_ENABLE_VIBE_SPEAKERS
+  CHECK(migrated.source == "vibe_usb");
+#else
+  CHECK(migrated.source == "off");
+  for (const int channels : {2, 6, 8}) {
+    CHECK(audio::startup::shared_context_allowed(migrated, channels));
+  }
+#endif
+  CHECK(!audio::startup::shared_context_allowed(migrated, 12));
+
   // Removed private/kernel source values never get a shared Default context.
   for(const auto *source:{"project_atmos","synthetic","endpoint","unknown"}) {
     audio::startup::settings_t removed;removed.source=source;
+    audio::policy::normalize_capture_source_for_build(removed.source);
+    CHECK(removed.source == source);
     for(int channels:{2,6,8,12})CHECK(!audio::startup::shared_context_allowed(removed,channels));
   }
 
