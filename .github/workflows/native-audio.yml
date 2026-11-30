@@ -20,8 +20,8 @@ jobs:
         run: git submodule update --init --recursive --depth 1 third-party/nanors
       - uses: actions/checkout@v5
         with:
-          repository: Nonary/moonlight-common-c
-          ref: 662def61a99d365d9cf7a6413d66eba01bfa6c33
+          repository: fidiiioo/moonlight-common-c
+          ref: bed9236da4c8f1ed78aded06e9bea613da5e58a2
           path: native-common
           submodules: recursive
       - uses: msys2/setup-msys2@v2
