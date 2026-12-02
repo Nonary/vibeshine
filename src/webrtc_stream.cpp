@@ -3380,6 +3380,11 @@ namespace webrtc_stream {
 
       webrtc_capture.stream_start_params = std::move(stream_start_params);
       auto launch_session = build_launch_session(options, effective_app_id, audio_channels, prefer_10bit_sdr);
+#ifdef __linux__
+      if (current_app_id > 0 && effective_app_id == current_app_id) {
+        launch_session->linux_game_output = proc::proc.active_session_guard().linux_game_output;
+      }
+#endif
 
 #ifdef _WIN32
       request_audio_hold.capture_if_empty_and_attach(launch_session->audio_context_guard);
@@ -3417,13 +3422,7 @@ namespace webrtc_stream {
           pending_output_override_lease =
             config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
         }
-#elif defined(__linux__)
-        // An explicit primary output shadows the host's configured connector.
-        // Named outputs are published after Linux resolves the session policy.
-        if (proc::display_policy::trimmed_output_name(*launch_session->output_name_override).empty()) {
-          pending_output_override_lease = config::set_runtime_output_name_override_with_lease(std::string {});
-        }
-#else
+#elif !defined(__linux__)
         pending_output_override_lease =
           config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
 #endif
@@ -3479,9 +3478,9 @@ namespace webrtc_stream {
           !capture_already_active,
           allow_display_changes
         );
-        if (!prepared_display.output_name.empty()) {
+        if (prepared_display.output_name) {
           pending_output_override_lease =
-            config::set_runtime_output_name_override_with_lease(prepared_display.output_name);
+            config::set_runtime_output_name_override_with_lease(*prepared_display.output_name);
         }
         if (prepared_display.owns_output) {
           linux_private_display_prepared = true;

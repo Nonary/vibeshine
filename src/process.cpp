@@ -1003,6 +1003,9 @@ namespace proc {
       _app_launch_time(other._app_launch_time),
       _active_client_uuid(std::move(other._active_client_uuid)),
       _active_client_vdd_identity_token(other._active_client_vdd_identity_token),
+#ifdef __linux__
+      _linux_game_output(std::move(other._linux_game_output)),
+#endif
       placebo(other.placebo),
       _app_focus(std::move(other._app_focus)),
       _steam_big_picture(std::move(other._steam_big_picture)),
@@ -1050,6 +1053,9 @@ namespace proc {
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
       _active_client_vdd_identity_token = other._active_client_vdd_identity_token;
+#ifdef __linux__
+      _linux_game_output = std::move(other._linux_game_output);
+#endif
       placebo = other.placebo;
       _app_focus = std::move(other._app_focus);
       _steam_big_picture = std::move(other._steam_big_picture);
@@ -1385,6 +1391,12 @@ namespace proc {
 #endif
     _active_client_uuid = launch_session ? launch_session->client_uuid : std::string();
     _active_client_vdd_identity_token = launch_session ? launch_session->normal_vdd_identity_token : 0;
+#ifdef __linux__
+    {
+      std::scoped_lock lk(_apps_mutex);
+      _linux_game_output = launch_session->linux_game_output;
+    }
+#endif
     launch_session->gen1_framegen_fix = _app.gen1_framegen_fix;
     launch_session->gen2_framegen_fix = _app.gen2_framegen_fix;
     launch_session->frame_generation_enabled = _app.frame_generation_enabled;
@@ -2972,6 +2984,12 @@ namespace proc {
       BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
     }
 
+#ifdef __linux__
+    {
+      std::scoped_lock lk(_apps_mutex);
+      _linux_game_output.reset();
+    }
+#endif
     _active_client_uuid.clear();
     _active_client_vdd_identity_token = 0;
     _app_launch_time = {};
@@ -3009,6 +3027,9 @@ namespace proc {
     guard.uses_playnite = guard.has_active_app && !_app.playnite_id.empty();
     guard.client_uuid = guard.has_active_app ? _active_client_uuid : std::string();
     guard.normal_vdd_identity_token = guard.has_active_app ? _active_client_vdd_identity_token : 0;
+#ifdef __linux__
+    if (guard.has_active_app) guard.linux_game_output = _linux_game_output;
+#endif
     guard.launch_started_at = _app_launch_time;
     return guard;
   }

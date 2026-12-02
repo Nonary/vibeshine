@@ -17,7 +17,7 @@ namespace platf::linux_display {
   struct prepared_display_t {
     // Ownership controls connector cleanup; existing scenes return false.
     bool owns_output {false};
-    std::string output_name;
+    std::optional<std::string> output_name;
     std::string error;
   };
 

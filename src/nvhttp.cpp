@@ -5509,7 +5509,7 @@ launch_session->exact_target_hold.reset();
       tree.put("root.gamesession", 0);
       return;
     }
-    if (!prepared_display.output_name.empty()) {
+    if (prepared_display.output_name) {
       config::set_runtime_output_name_override(prepared_display.output_name);
       pending_output_override = prepared_display.output_name;
     }
@@ -6014,7 +6014,8 @@ launch_session->exact_target_hold.reset();
 #ifdef __linux__
     // The application retains its normal display lease while paused. A new
     // TLS client resuming it must not create a second normal-game identity.
-    const auto display_owner = proc::proc.active_session_guard();
+    const auto &display_owner = active_game;
+    launch_session->linux_game_output = display_owner.linux_game_output;
     launch_session->normal_vdd_owner_uuid = platf::linux_private_display::resume_policy::reservation_owner(
       launch_session->client_uuid, display_owner.client_uuid, display_owner.normal_vdd_identity_token
     );
@@ -6153,7 +6154,7 @@ launch_session->exact_target_hold.reset();
       tree.put("root.<xmlattr>.status_message", "Failed to compose the Linux private streaming displays");
       return;
     }
-    if (!prepared_display.output_name.empty()) {
+    if (prepared_display.output_name) {
       config::set_runtime_output_name_override(prepared_display.output_name);
       pending_output_override = prepared_display.output_name;
     }

@@ -21,7 +21,7 @@ namespace platf::linux_private_display {
   struct prepare_result_t {
     bool requested {false};
     bool active {false};
-    std::string output_name;
+    std::optional<std::string> output_name;
     std::string error;
   };
 
