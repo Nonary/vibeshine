@@ -1320,7 +1320,9 @@ namespace platf::linux_private_display {
     const bool app_requests_virtual = session.virtual_display;
     result.requested = app_requests_virtual || client_requests_virtual || (config_requests_virtual && !explicit_physical);
     if (session.output_name_override && !session.output_name_override->empty() && !app_requests_virtual && !client_requests_virtual) {
-      result.requested = false;
+      // A saved output can name a virtual selector as well as a physical connector.
+      // Use the same classification as display preparation, including the wire opt-out.
+      result.requested = proc::display_policy::has_virtual_display_override(session);
     }
 
     session.virtual_display = false;

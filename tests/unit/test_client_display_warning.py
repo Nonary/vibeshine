@@ -154,6 +154,24 @@ int main(int argc, char **argv) {
    assert(config::video.dd.configuration_option == Prep::verify_only);
    ++checks;
  };
+ // Launch and resume both resolve application and paired-client output into this field.
+ for (const auto mode : {Mode::per_client, Mode::shared, Mode::disabled}) {
+   config::video.virtual_display_mode = mode;
+   rtsp_stream::launch_session_t routed;
+   assert(linux_requests_virtual(routed) == (mode != Mode::disabled));
+   for (const auto *alias : {"sunshine:virtual_display", "  SUNSHINE:sudovda_virtual_display  "}) {
+     routed.output_name_override = alias;
+     assert(linux_requests_virtual(routed));
+     routed.client_virtual_display_override = false;
+     assert(!linux_requests_virtual(routed));
+     routed.client_virtual_display_override.reset();
+   }
+   routed.output_name_override = "HDMI-A-1";
+   assert(!linux_requests_virtual(routed));
+   routed.client_requests_virtual_display = true;
+   assert(linux_requests_virtual(routed));
+ }
+ config::video.virtual_display_mode = Mode::per_client;
  rtsp_stream::launch_session_t physical;
  physical.client_virtual_display_override = false;
  physical.virtual_display_mode_override = Mode::disabled;
