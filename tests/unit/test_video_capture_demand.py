@@ -90,6 +90,7 @@ struct config_t {
   int framerateX100 = 0;
   int encodingFramerate = 30000;
   int width = 1920;
+  std::optional<std::string> capture_output;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
 };
 namespace platf {

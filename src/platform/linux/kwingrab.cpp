@@ -396,8 +396,9 @@ namespace kwin {
           }
         }
       }
-      // Fall back to first element from the map in case of error
+      // The connector can disappear between enumeration and capture open.
       if (!output || !out_params) {
+        if (!output_name.empty()) return -1;
         const auto output_ = outputs.begin();
         output = output_->first;
         out_params = output_->second;

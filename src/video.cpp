@@ -3004,7 +3004,6 @@ namespace video {
       if (exact == display_names.end()) {
         // This is a topology-owned target. Do not reuse a previous list or
         // index zero because that can silently capture a physical display.
-        display_names.clear();
         current_display_index = -1;
         return;
       }
@@ -3111,6 +3110,21 @@ namespace video {
     }
   }
 
+  bool capture_display_ready(
+    std::vector<std::string> &names, int &index, bool pinned, policy::capture_selection_e selection,
+    std::optional<std::string> &manual_output
+  ) {
+    if (!pinned && !ensure_virtual_display_ready(names, index, policy::may_apply_process_display_preference(selection))) {
+      return false;
+    }
+    if (manual_output) {
+      auto chosen = policy::resolve_display_output(*manual_output, names);
+      if (chosen) index = *chosen;
+      if (!pinned || !chosen) manual_output.reset();
+    }
+    return index >= 0 && static_cast<std::size_t>(index) < names.size();
+  }
+
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
@@ -3188,28 +3202,12 @@ namespace video {
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
       refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, log_display_retry);
 
-      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-        capture_config.capture_source == capture_source_e::active_output ?
-          video::policy::capture_selection_e::process_preferred :
-          video::policy::capture_selection_e::exact_output
-      );
-      if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+        video::policy::record_display_switch(manual_switch_selection, *requested, display_names, required_output.has_value(), pending_switch_output);
+      }
+      if (!capture_display_ready(display_names, display_p, required_output.has_value(), manual_switch_selection, pending_switch_output)) {
         wait_before_display_retry(display_retry_failures);
         continue;
-      }
-
-      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
-        );
-      }
-      if (pending_switch_output) {
-        if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
-          display_p = *requested_index;
-        }
-        pending_switch_output.reset();
       }
 
       if (log_display_retry) {
@@ -3448,12 +3446,10 @@ namespace video {
         }
 
         if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-          pending_switch_output = video::policy::select_manual_display_output(
-            manual_switch_selection,
-            *requested,
-            display_names
+          const bool switched = video::policy::record_display_switch(
+            manual_switch_selection, *requested, display_names, producer_config.capture_output.has_value(), pending_switch_output
           );
-          if (*requested < 0 || pending_switch_output) {
+          if (*requested < 0 || switched) {
             artificial_reinit = true;
             return false;
           }
@@ -3595,30 +3591,12 @@ namespace video {
                 policy::should_log_display_retry(display_retry_failures)
               );
 
-              const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-                capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
-                  video::policy::capture_selection_e::process_preferred :
-                  video::policy::capture_selection_e::exact_output
-              );
-              if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+              if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+                video::policy::record_display_switch(manual_switch_selection, *requested, display_names, required_output.has_value(), pending_switch_output);
+              }
+              if (!capture_display_ready(display_names, display_p, required_output.has_value(), manual_switch_selection, pending_switch_output)) {
                 wait_before_display_retry(display_retry_failures);
                 continue;
-              }
-
-              // Process any pending display switch with the new list of displays.
-              // Negative values mean "reinit only; keep display selection logic intact".
-              if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-                pending_switch_output = video::policy::select_manual_display_output(
-                  manual_switch_selection,
-                  *requested,
-                  display_names
-                );
-              }
-              if (pending_switch_output) {
-                if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
-                  display_p = *requested_index;
-                }
-                pending_switch_output.reset();
               }
 
               // reset_display() will sleep between retries
@@ -5981,30 +5959,12 @@ namespace video {
         policy::should_log_display_retry(display_retry_failures)
       );
 
-      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-        synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
-          video::policy::capture_selection_e::process_preferred :
-          video::policy::capture_selection_e::exact_output
-      );
-      if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
+      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
+        video::policy::record_display_switch(manual_switch_selection, *requested, display_names, required_output.has_value(), pending_switch_output);
+      }
+      if (!capture_display_ready(display_names, display_p, required_output.has_value(), manual_switch_selection, pending_switch_output)) {
         wait_before_display_retry(display_retry_failures);
         continue;
-      }
-
-      // Process any pending display switch with the new list of displays.
-      // Negative values mean "reinit only; keep display selection logic intact".
-      if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-        pending_switch_output = video::policy::select_manual_display_output(
-          manual_switch_selection,
-          *requested,
-          display_names
-        );
-      }
-      if (pending_switch_output) {
-        if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
-          display_p = *requested_index;
-        }
-        pending_switch_output.reset();
       }
 
       // reset_display() will sleep between retries
@@ -6196,12 +6156,10 @@ namespace video {
         })
 
         if (auto requested = switch_display_event->view_if_newer(switch_display_generation)) {
-          pending_switch_output = video::policy::select_manual_display_output(
-            manual_switch_selection,
-            *requested,
-            display_names
+          const bool switched = video::policy::record_display_switch(
+            manual_switch_selection, *requested, display_names, synced_session_ctxs.front()->config.capture_output.has_value(), pending_switch_output
           );
-          if (*requested < 0 || pending_switch_output) {
+          if (*requested < 0 || switched) {
             ec = platf::capture_e::reinit;
             return false;
           }

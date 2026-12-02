@@ -123,7 +123,7 @@ void observe(pt::ptree &tree, const args_t &args, const rtsp_stream::launch_sess
 ''' + observe_call + r'''
 }
 struct LinuxSelection { bool requested = false; std::string output_name; };
-LinuxSelection linux_selection(const rtsp_stream::launch_session_t &session) {
+LinuxSelection linux_selection(const rtsp_stream::launch_session_t &session, bool allow_display_changes = true) {
  LinuxSelection result;
 ''' + selection + r'''
  return result;
@@ -175,6 +175,7 @@ int main(int argc, char **argv) {
    }
    routed.output_name_override = " HDMI-A-1 ";
    assert(linux_selection(routed).output_name == "HDMI-A-1");
+   assert(linux_selection(routed, false).output_name.empty());
    assert(!linux_requests_virtual(routed));
    routed.client_requests_virtual_display = true;
    assert(linux_requests_virtual(routed));

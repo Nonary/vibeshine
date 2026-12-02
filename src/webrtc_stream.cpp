@@ -3417,7 +3417,13 @@ namespace webrtc_stream {
           pending_output_override_lease =
             config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
         }
-#elif !defined(__linux__)
+#elif defined(__linux__)
+        // An explicit primary output shadows the host's configured connector.
+        // Named outputs are published after Linux resolves the session policy.
+        if (proc::display_policy::trimmed_output_name(*launch_session->output_name_override).empty()) {
+          pending_output_override_lease = config::set_runtime_output_name_override_with_lease(std::string {});
+        }
+#else
         pending_output_override_lease =
           config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
 #endif

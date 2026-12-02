@@ -2079,7 +2079,7 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX AND
     add_test(NAME regression_display_policy_adapter
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_policy_adapter.py")
     add_library(sunshine_test_session_display_precedence_dependencies INTERFACE)
-    target_link_libraries(sunshine_test_session_display_precedence_dependencies INTERFACE Boost::algorithm)
+    target_link_libraries(sunshine_test_session_display_precedence_dependencies INTERFACE Boost::algorithm Boost::property_tree)
     add_test(NAME regression_session_display_precedence
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_session_display_precedence.py"
             --compiler "${CMAKE_CXX_COMPILER}"

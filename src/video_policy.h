@@ -88,6 +88,13 @@ namespace video::policy {
     std::span<const std::string> display_names
   );
 
+  // Keep an explicit switch by connector identity across re-enumeration. A
+  // transient absence of the reserved output alone never authorizes a switch.
+  bool record_display_switch(
+    capture_selection_e selection, int requested, std::span<const std::string> names,
+    bool pinned, std::optional<std::string> &manual_output
+  );
+
   std::optional<int> resolve_display_output(
     std::string_view output_identity,
     std::span<const std::string> display_names

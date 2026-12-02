@@ -1323,7 +1323,7 @@ namespace platf::linux_private_display {
       const auto output = proc::display_policy::trimmed_output_name(*session.output_name_override);
       const bool virtual_selector = VDISPLAY::policy::is_virtual_display_selection(output, true);
       result.requested = virtual_selector && !explicit_physical;
-      if (!virtual_selector) result.output_name = output;
+      if (!virtual_selector && allow_display_changes) result.output_name = output;
     }
 
     session.virtual_display = false;
