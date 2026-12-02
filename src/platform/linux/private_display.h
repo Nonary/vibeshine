@@ -80,6 +80,8 @@ namespace platf::linux_private_display {
   bool is_private_output(const std::string &output_name);
   /** Identify an output backed by the managed kernel driver. */
   bool is_kernel_output(const std::string &output_name);
+  /** Snapshot the reserved game connector for capture and subsequent reinitialization. */
+  std::optional<std::string> game_capture_output(const rtsp_stream::launch_session_t &session);
   std::optional<std::string> output_for_client(const std::string &client_uuid);
 
   /** Queue topology restoration through the session helper; true means accepted. */

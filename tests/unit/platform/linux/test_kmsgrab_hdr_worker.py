@@ -273,7 +273,11 @@ namespace video {
   auto capture_config_for_consumers(auto&,auto) { return std::optional<config_t>(test_config); }
   bool same_capture_pacing(auto&,auto&,auto) { return true; }
   bool same_capture_demand(auto&,auto&,auto) { return true; }
-  void refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>&, bool) { names={"Virtual-1"}; index=0; }
+  void refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>& required, bool) {
+    // A connector leased by an ordinary game must stay pinned across capture reinitialization.
+    assert(required == test_config.capture_output);
+    names={"Virtual-1"}; index=0;
+  }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
   auto make_black_display(const config_t&) { return std::shared_ptr<platf::display_t>{}; }
@@ -343,6 +347,7 @@ int main(int argc,char **argv) {
   probe::forced_restarts=0;
   unsigned expected_generations=1, expected_hdr=1, expected_sdr=0;
   if (probe::scenario == "initial-faults") {
+    video::test_config.capture_output = "Virtual-1";
     probe::fail_initial=true;
     probe::forced_restarts=2;
     expected_generations=expected_hdr=3;

@@ -3417,7 +3417,7 @@ namespace webrtc_stream {
           pending_output_override_lease =
             config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
         }
-#else
+#elif !defined(__linux__)
         pending_output_override_lease =
           config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
 #endif
@@ -3537,6 +3537,7 @@ namespace webrtc_stream {
       apply_rtsp_video_overrides(video_config, rtsp_config);
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
+      video_config.capture_output = platf::linux_private_display::game_capture_output(*launch_session);
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
         video_config.dynamicRange = 0;
         video_config.force_sdr = true;

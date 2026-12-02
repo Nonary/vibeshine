@@ -12,6 +12,8 @@ root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source-dir', type=Path, default=root / 'src')
 parser.add_argument('--xml-output', type=Path)
+parser.add_argument('--compiler', default='g++')
+parser.add_argument('--include-dir', action='append', default=[])
 args = parser.parse_args()
 source = args.source_dir
 nvhttp = (source / 'nvhttp.cpp').read_text()
@@ -120,10 +122,14 @@ void observe(pt::ptree &tree, const args_t &args, const rtsp_stream::launch_sess
  (void) args; (void) client;
 ''' + observe_call + r'''
 }
-bool linux_requests_virtual(const rtsp_stream::launch_session_t &session) {
- struct { bool requested = false; } result;
+struct LinuxSelection { bool requested = false; std::string output_name; };
+LinuxSelection linux_selection(const rtsp_stream::launch_session_t &session) {
+ LinuxSelection result;
 ''' + selection + r'''
- return result.requested;
+ return result;
+}
+bool linux_requests_virtual(const rtsp_stream::launch_session_t &session) {
+ return linux_selection(session).requested;
 }
 int main(int argc, char **argv) {
  using Mode = config::video_t::virtual_display_mode_e;
@@ -164,9 +170,11 @@ int main(int argc, char **argv) {
      assert(linux_requests_virtual(routed));
      routed.client_virtual_display_override = false;
      assert(!linux_requests_virtual(routed));
+     assert(linux_selection(routed).output_name.empty());
      routed.client_virtual_display_override.reset();
    }
-   routed.output_name_override = "HDMI-A-1";
+   routed.output_name_override = " HDMI-A-1 ";
+   assert(linux_selection(routed).output_name == "HDMI-A-1");
    assert(!linux_requests_virtual(routed));
    routed.client_requests_virtual_display = true;
    assert(linux_requests_virtual(routed));
@@ -265,5 +273,6 @@ with tempfile.TemporaryDirectory(prefix='client-display-warning-') as temporary:
     cpp = directory / 'test.cpp'
     cpp.write_text(program)
     binary = directory / 'test'
-    subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), str(cpp), '-o', str(binary)], check=True)
+    includes = ['-I' + path for entry in args.include_dir for path in entry.split(';') if path]
+    subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), *includes, str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)] + ([str(args.xml_output)] if args.xml_output else []), check=True)

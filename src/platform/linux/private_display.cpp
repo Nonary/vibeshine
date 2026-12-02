@@ -1320,9 +1320,10 @@ namespace platf::linux_private_display {
     const bool app_requests_virtual = session.virtual_display;
     result.requested = app_requests_virtual || client_requests_virtual || (config_requests_virtual && !explicit_physical);
     if (session.output_name_override && !session.output_name_override->empty() && !app_requests_virtual && !client_requests_virtual) {
-      // A saved output can name a virtual selector as well as a physical connector.
-      // Use the same classification as display preparation, including the wire opt-out.
-      result.requested = proc::display_policy::has_virtual_display_override(session);
+      const auto output = proc::display_policy::trimmed_output_name(*session.output_name_override);
+      const bool virtual_selector = VDISPLAY::policy::is_virtual_display_selection(output, true);
+      result.requested = virtual_selector && !explicit_physical;
+      if (!virtual_selector) result.output_name = output;
     }
 
     session.virtual_display = false;
@@ -2458,6 +2459,22 @@ namespace platf::linux_private_display {
 
   bool is_private_output(const std::string &output_name) {
     return private_output_set().contains(output_name);
+  }
+
+  std::optional<std::string> game_capture_output(const rtsp_stream::launch_session_t &session) {
+    if (session.virtual_display && !session.virtual_display_device_id.empty()) {
+      return session.virtual_display_device_id;
+    }
+    // A second transport or retained resume joins the game's existing display
+    // without preparing its own. Reservations outlive connector hotplug.
+    const auto output = config::runtime_output_name_override();
+    if (!output || output->empty()) return std::nullopt;
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    for (const auto &[identity, reserved] : manager.reservations) {
+      if (reserved == *output) return output;
+    }
+    return std::nullopt;
   }
 
   std::optional<std::string> output_for_client(const std::string &client_uuid) {

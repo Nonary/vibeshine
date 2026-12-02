@@ -2085,6 +2085,10 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX AND
             --compiler "${CMAKE_CXX_COMPILER}"
             --include-dir "$<TARGET_PROPERTY:sunshine_test_session_display_precedence_dependencies,INTERFACE_INCLUDE_DIRECTORIES>")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME regression_linux_client_display_selection
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_display_warning.py"
+                --compiler "${CMAKE_CXX_COMPILER}"
+                --include-dir "$<TARGET_PROPERTY:sunshine_test_session_display_precedence_dependencies,INTERFACE_INCLUDE_DIRECTORIES>")
         add_test(NAME regression_install_root_guard
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_install_root_guard.py"
                 --compiler "${CMAKE_CXX_COMPILER}")
