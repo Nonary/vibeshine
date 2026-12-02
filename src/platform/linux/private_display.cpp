@@ -1082,30 +1082,62 @@ namespace platf::linux_private_display {
       if (delay) schedule_revert(*delay, "failed display preparation");
     }
 
+    restore_policy::connection_result_e connect_private_output(state_t &manager, const std::string &name) {
+      const auto configuration = query_configuration();
+      // Refresh idle preferences and persist ownership before hotplug.
+      if (!configuration || !snapshot_configuration_if_needed(manager, *configuration)) {
+        BOOST_LOG(error) << "Linux private display: cannot save the desktop before connecting " << name << '.';
+        return restore_policy::connection_result_e::failed;
+      }
+      return restore_policy::connect_with_snapshot_and_publication(manager.snapshot, [&]() {
+        return manager.snapshot;
+      }, [&] {
+        return connect_managed_output(name);
+      }, [&] {
+        if (wait_for_output_publication(name)) return true;
+        BOOST_LOG(error) << "Linux private display: " << name
+                         << " did not publish in KScreen after broker connection; preserving the admitted connector and saved topology for guarded restoration.";
+        return false;
+      });
+    }
+
+    bool recover_borrowed_output(const rtsp_stream::launch_session_t::game_output_t &target) {
+      if (!target.name) return false;
+      const auto &name = *target.name;
+      const auto capture_outputs = capture_output_names();
+      if (std::ranges::find(capture_outputs, name) != capture_outputs.end()) return true;
+
+      auto &manager = state();
+      std::lock_guard lock {manager.mutex};
+      const auto reserved = manager.reservations.find(target.reservation_key);
+      if (reserved == manager.reservations.end() || reserved->second != name) return false;
+      // Restore only this exact connector. Another session may own the rest
+      // of the desktop, so its modes, positions and enabled outputs stay intact.
+      auto configuration = query_configuration();
+      if (!configuration) return false;
+      auto *output = find_output(*configuration, name);
+      if (!output || !connected(*output)) {
+        if (!is_managed_output(name)) return false;
+        const auto connection = connect_private_output(manager, name);
+        if (connection == restore_policy::connection_result_e::failed) return false;
+        manager.newly_connected_reservations.insert(target.reservation_key);
+        if (connection != restore_policy::connection_result_e::published) return false;
+        configuration = query_configuration();
+        output = configuration ? find_output(*configuration, name) : nullptr;
+        if (!output || !connected(*output)) return false;
+      }
+      if (!enabled(*output) && !execute_configuration({"output." + name + ".enable"}, "enable retained game output")) {
+        return false;
+      }
+      return wait_for_capture_publication(name);
+    }
+
     std::optional<std::string> reserve_output(
       state_t &manager,
       const std::string &identity,
       const bool no_active_sessions,
       const bool reuse_active_reservation = true
     ) {
-      const auto connect = [&](const std::string &name) {
-        const auto configuration = query_configuration();
-        // Refresh idle preferences and persist ownership before hotplug.
-        if (!configuration || !snapshot_configuration_if_needed(manager, *configuration)) {
-          BOOST_LOG(error) << "Linux private display: cannot save the desktop before connecting " << name << '.';
-          return restore_policy::connection_result_e::failed;
-        }
-        return restore_policy::connect_with_snapshot_and_publication(manager.snapshot, [&]() {
-          return manager.snapshot;
-        }, [&] {
-          return connect_managed_output(name);
-        }, [&] {
-          if (wait_for_output_publication(name)) return true;
-          BOOST_LOG(error) << "Linux private display: " << name
-                           << " did not publish in KScreen after broker connection; preserving the admitted connector and saved topology for guarded restoration.";
-          return false;
-        });
-      };
       if (const auto existing = manager.reservations.find(identity); existing != manager.reservations.end()) {
         if (const auto configuration = query_configuration()) {
           if (const auto *output = find_output(*configuration, existing->second); output && connected(*output)) {
@@ -1113,7 +1145,7 @@ namespace platf::linux_private_display {
           }
         }
         if (is_managed_output(existing->second)) {
-          const auto connection = connect(existing->second);
+          const auto connection = connect_private_output(manager, existing->second);
           if (connection != restore_policy::connection_result_e::failed) {
             manager.newly_connected_reservations.insert(identity);
             if (connection == restore_policy::connection_result_e::published) return existing->second;
@@ -1147,7 +1179,7 @@ namespace platf::linux_private_display {
           continue;
         }
         if (is_managed_output(candidate)) {
-          const auto connection = connect(candidate);
+          const auto connection = connect_private_output(manager, candidate);
           if (connection != restore_policy::connection_result_e::failed) {
             manager.reservations.emplace(identity, candidate);
             manager.newly_connected_reservations.insert(identity);
@@ -1320,6 +1352,13 @@ namespace platf::linux_private_display {
       if (!no_active_sessions) {
         if (retained->mode != mode_e::disabled) {
           session.linux_game_output->name = game_capture_output(session);
+          if (!session.linux_game_output->name) {
+            result.error = "The retained game connector belongs to another display session.";
+            return result;
+          }
+          if (!recover_borrowed_output(*session.linux_game_output)) {
+            BOOST_LOG(warning) << "Linux private display: retained game connector is unavailable; capture will retry.";
+          }
         }
         return result;
       }
@@ -2492,7 +2531,11 @@ namespace platf::linux_private_display {
     auto &manager = state();
     std::lock_guard lock {manager.mutex};
     const auto reserved = manager.reservations.find(target->reservation_key);
-    return reserved != manager.reservations.end() ? std::optional {reserved->second} : target->name;
+    if (reserved != manager.reservations.end()) return reserved->second;
+    if (target->name && std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+          return entry.second == *target->name;
+        })) return std::nullopt;
+    return target->name;
   }
 
   std::optional<std::string> output_for_client(const std::string &client_uuid) {

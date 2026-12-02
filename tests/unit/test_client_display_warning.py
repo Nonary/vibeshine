@@ -131,10 +131,16 @@ void observe(pt::ptree &tree, const args_t &args, const rtsp_stream::launch_sess
 struct FakePool { std::mutex mutex; std::unordered_map<std::string, std::string> reservations; };
 FakePool &state() { static FakePool pool; return pool; }
 ''' + lookup + r'''
-struct LinuxSelection { bool requested = false; std::optional<std::string> output_name; };
+int recovery_attempts = 0;
+bool recover_borrowed_output(const rtsp_stream::launch_session_t::game_output_t &target) {
+ assert(target.name == "Virtual-2");
+ ++recovery_attempts;
+ return true;
+}
+struct LinuxSelection { bool requested = false; std::optional<std::string> output_name; std::string error; };
 LinuxSelection linux_selection(rtsp_stream::launch_session_t session, [[maybe_unused]] bool no_active_sessions = true) {
  LinuxSelection result;
-''' + selection + r'''
+''' + selection.replace('BOOST_LOG(warning)', 'std::cerr') + r'''
  return result;
 }
 bool linux_requests_virtual(const rtsp_stream::launch_session_t &session) {
@@ -191,10 +197,15 @@ int main(int argc, char **argv) {
    routed.linux_game_output = rtsp_stream::launch_session_t::game_output_t {"Virtual-1", mode == Mode::shared ? Mode::shared : Mode::per_client, reservation};
    state().reservations = {{"client:other", "Virtual-3"}};
    assert(game_capture_output(routed) == "Virtual-1");
+   state().reservations["client:other"] = "Virtual-1";
+   assert(!game_capture_output(routed));
+   assert(!linux_selection(routed, false).error.empty());
    state().reservations[reservation] = "Virtual-2";
    assert(game_capture_output(routed) == "Virtual-2");
    assert(linux_requests_virtual(routed));
+   const auto before_recovery = recovery_attempts;
    assert(!linux_selection(routed, false).requested);
+   assert(recovery_attempts == before_recovery + 1);
    routed.linux_game_output = rtsp_stream::launch_session_t::game_output_t {"DP-1", Mode::disabled, {}};
    routed.output_name_override = "sunshine:virtual_display";
    assert(linux_selection(routed).output_name == "DP-1");

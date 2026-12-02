@@ -3543,6 +3543,9 @@ namespace webrtc_stream {
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
       video_config.capture_output = platf::linux_private_display::game_capture_output(*launch_session);
+      if (launch_session->private_game_capture_output() && !video_config.capture_output) {
+        return std::string {"The retained game connector belongs to another display session."};
+      }
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
         video_config.dynamicRange = 0;
         video_config.force_sdr = true;
