@@ -620,9 +620,7 @@ namespace portal {
   };
 
   class portal_t: public pipewire::pipewire_display_t {
-    bool require_named_output;
   public:
-    explicit portal_t(bool require_named_output): require_named_output(require_named_output) {}
     int configure_stream(const std::string &display_name, int &out_pipewire_fd, uint32_t &out_pipewire_node, uint64_t &out_pipewire_object_serial [[maybe_unused]]) override {
       // Connect DBus portal session
       if (dbus.init() < 0) {
@@ -651,7 +649,6 @@ namespace portal {
       }
       // Fall back to first stream if we cannot match the given display_name to a stream in currently available streams.
       if (use_fallback) {
-        if (require_named_output) return -1;
         BOOST_LOG(info) << "[portalgrab] Using first available stream as no matching stream was found for: '"sv << display_name << "'";
         stream = dbus.pipewire_streams.at(0);
       }
@@ -716,7 +713,7 @@ namespace platf {
       }
     }
 
-    auto portal = std::make_shared<portal::portal_t>(config.capture_output.has_value());
+    auto portal = std::make_shared<portal::portal_t>();
     if (portal->init(hwdevice_type, display_name, config)) {
       return nullptr;
     }

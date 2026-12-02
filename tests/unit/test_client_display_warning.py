@@ -41,10 +41,8 @@ capture_call = '(void) args; (void) session; (void) client;' if legacy_observer 
 mode_parser = function('  std::optional<config::video_t::virtual_display_mode_e> parse_virtual_display_mode_override(')
 layout_parser = function('  std::optional<config::video_t::virtual_display_layout_e> parse_virtual_display_layout_override(')
 linux = (source / 'platform/linux/private_display.cpp').read_text()
-start = linux.index('    using mode_e = ' if '    if (const auto &retained = session.linux_game_output)' in linux else '    const auto mode = session.virtual_display_mode_override', linux.index('  prepare_result_t prepare_session('))
+start = linux.index('    const auto mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);', linux.index('  prepare_result_t prepare_session('))
 selection = linux[start:linux.index('\n    session.virtual_display = false;', start)]
-lookup_start = linux.find('  std::optional<std::string> game_capture_output(')
-lookup = linux[lookup_start:linux.index('\n  }', lookup_start) + 4] if lookup_start >= 0 else ''
 precedence = r'''
  {
    // The first warning wins, and a refused stream never carries one.
@@ -76,7 +74,6 @@ program = (f'constexpr bool host_message = {"true" if host_message else "false"}
 #include <fstream>
 #include <iostream>
 #include <optional>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 namespace pt = boost::property_tree;
@@ -86,9 +83,6 @@ namespace rtsp_stream {
 struct launch_session_t {
  bool virtual_display = false, client_requests_virtual_display = false, virtual_display_failed = false, client_display_warning_requested = false;
  remote_session::role_e role = remote_session::role_e::game;
- struct game_output_t { std::optional<std::string> name; config::video_t::virtual_display_mode_e mode; std::string reservation_key; };
- std::optional<game_output_t> linux_game_output;
- std::string normal_vdd_owner_uuid;
  int appid = 42;
  std::optional<bool> client_virtual_display_override;
  std::optional<std::string> output_name_override;
@@ -128,23 +122,10 @@ void observe(pt::ptree &tree, const args_t &args, const rtsp_stream::launch_sess
  (void) args; (void) client;
 ''' + observe_call + r'''
 }
-struct FakePool { std::mutex mutex; std::unordered_map<std::string, std::string> reservations; };
-FakePool &state() { static FakePool pool; return pool; }
-''' + lookup + r'''
-int recovery_attempts = 0;
-bool recover_borrowed_output(const rtsp_stream::launch_session_t::game_output_t &target) {
- assert(target.name == "Virtual-2");
- ++recovery_attempts;
- return true;
-}
-struct LinuxSelection { bool requested = false; std::optional<std::string> output_name; std::string error; };
-LinuxSelection linux_selection(rtsp_stream::launch_session_t session, [[maybe_unused]] bool no_active_sessions = true) {
- LinuxSelection result;
-''' + selection.replace('BOOST_LOG(warning)', 'std::cerr') + r'''
- return result;
-}
 bool linux_requests_virtual(const rtsp_stream::launch_session_t &session) {
- return linux_selection(session).requested;
+ struct { bool requested = false; } result;
+''' + selection + r'''
+ return result.requested;
 }
 int main(int argc, char **argv) {
  using Mode = config::video_t::virtual_display_mode_e;
@@ -175,45 +156,20 @@ int main(int argc, char **argv) {
    assert(config::video.dd.configuration_option == Prep::verify_only);
    ++checks;
  };
- // Launch and resume both resolve application and paired-client output into this field.
- for (const auto mode : {Mode::per_client, Mode::shared, Mode::disabled}) {
+ for (const auto mode : {Mode::shared, Mode::per_client, Mode::disabled}) {
    config::video.virtual_display_mode = mode;
    rtsp_stream::launch_session_t routed;
-   assert(linux_requests_virtual(routed) == (mode != Mode::disabled));
    for (const auto *alias : {"sunshine:virtual_display", "  SUNSHINE:sudovda_virtual_display  "}) {
      routed.output_name_override = alias;
      assert(linux_requests_virtual(routed));
      routed.client_virtual_display_override = false;
      assert(!linux_requests_virtual(routed));
-     assert(!linux_selection(routed).output_name);
      routed.client_virtual_display_override.reset();
    }
-   routed.output_name_override = " HDMI-A-1 ";
-   assert(linux_selection(routed).output_name == "HDMI-A-1");
-   routed.output_name_override = "";
+   routed.output_name_override = "HDMI-A-1";
    assert(!linux_requests_virtual(routed));
-   assert(linux_selection(routed).output_name == std::optional<std::string>{""});
-   const std::string reservation = mode == Mode::shared ? "shared" : "client:original";
-   routed.linux_game_output = rtsp_stream::launch_session_t::game_output_t {"Virtual-1", mode == Mode::shared ? Mode::shared : Mode::per_client, reservation};
-   state().reservations = {{"client:other", "Virtual-3"}};
-   assert(game_capture_output(routed) == "Virtual-1");
-   state().reservations["client:other"] = "Virtual-1";
-   assert(!game_capture_output(routed));
-   assert(!linux_selection(routed, false).error.empty());
-   state().reservations[reservation] = "Virtual-2";
-   assert(game_capture_output(routed) == "Virtual-2");
-   assert(linux_requests_virtual(routed));
-   const auto before_recovery = recovery_attempts;
-   assert(!linux_selection(routed, false).requested);
-   assert(recovery_attempts == before_recovery + 1);
-   routed.linux_game_output = rtsp_stream::launch_session_t::game_output_t {"DP-1", Mode::disabled, {}};
-   routed.output_name_override = "sunshine:virtual_display";
-   assert(linux_selection(routed).output_name == "DP-1");
-   routed.linux_game_output.reset();
-   routed.output_name_override = " HDMI-A-1 ";
-   assert(!linux_requests_virtual(routed));
-   routed.client_requests_virtual_display = true;
-   assert(linux_requests_virtual(routed));
+   routed.output_name_override.reset();
+   assert(linux_requests_virtual(routed) == (mode != Mode::disabled));
  }
  config::video.virtual_display_mode = Mode::per_client;
  rtsp_stream::launch_session_t physical;

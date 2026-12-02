@@ -71,7 +71,6 @@ namespace video {
     // Exact remote outputs bypass mutable process-wide output selection.
     // Input-only sessions use an in-memory black producer without desktop capture.
     capture_source_e capture_source {capture_source_e::active_output};
-    // A Linux game can also pin its reserved connector while sharing the normal producer.
     std::optional<std::string> capture_output;
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.

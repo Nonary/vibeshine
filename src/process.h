@@ -71,9 +71,6 @@ namespace proc {
     std::string playnite_id;
     std::string client_uuid;
     std::uint64_t normal_vdd_identity_token {0};
-#ifdef __linux__
-    std::optional<rtsp_stream::launch_session_t::game_output_t> linux_game_output;
-#endif
     std::chrono::steady_clock::time_point launch_started_at {};
   };
 
@@ -189,9 +186,6 @@ namespace proc {
     std::chrono::steady_clock::time_point _app_launch_time;
     std::string _active_client_uuid;
     std::uint64_t _active_client_vdd_identity_token {0};
-#ifdef __linux__
-    std::optional<rtsp_stream::launch_session_t::game_output_t> _linux_game_output;
-#endif
 
     mutable std::mutex _apps_mutex;
 

@@ -27,7 +27,6 @@ PRELUDE = r'''
 #include "src/platform/linux/kmsgrab_hdr.h"
 #include "src/platform/linux/session_backend.h"
 #include "src/capture_recovery.h"
-#include "src/video_policy.h"
 #include "src/input_geometry_policy.h"
 #include <algorithm>
 #include <cassert>
@@ -263,15 +262,18 @@ namespace video {
     if (hdr) { ++probe::selected_hdr; assert(device->hdr_metadata_valid); }
     else ++probe::selected_sdr;
   }
+  namespace policy {
+    enum class capture_selection_e { process_preferred, exact_output };
+    bool should_log_display_retry(size_t) { return false; }
+    bool may_apply_process_display_preference(capture_selection_e) { return false; }
+    std::optional<std::string> select_manual_display_output(capture_selection_e,int,const std::vector<std::string>&) { return {}; }
+    std::optional<int> resolve_display_output(const std::string&, const std::vector<std::string>&) { return {}; }
+  }
   auto await_capture_config(auto&,auto&,auto) { return std::optional<config_t>(test_config); }
   auto capture_config_for_consumers(auto&,auto) { return std::optional<config_t>(test_config); }
   bool same_capture_pacing(auto&,auto&,auto) { return true; }
   bool same_capture_demand(auto&,auto&,auto) { return true; }
-  void refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>& required, bool) {
-    // A connector leased by an ordinary game must stay pinned across capture reinitialization.
-    assert(required == test_config.capture_output);
-    names={"Virtual-1"}; index=0;
-  }
+  void refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>&, bool) { names={"Virtual-1"}; index=0; }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
   auto make_black_display(const config_t&) { return std::shared_ptr<platf::display_t>{}; }
@@ -330,8 +332,6 @@ namespace video {
   }
 }
 int main(int argc,char **argv) {
-  // A missing private connector permits only a switch the user actually made.
-  @@DISPLAY_SWITCH_CASES@@
   probe::scenario = argc > 1 ? argv[1] : "initial-faults";
   unsetenv("VIBESHINE_MACHINE_HOST");
   if(probe::scenario.starts_with("hyprland-")) {
@@ -343,7 +343,6 @@ int main(int argc,char **argv) {
   probe::forced_restarts=0;
   unsigned expected_generations=1, expected_hdr=1, expected_sdr=0;
   if (probe::scenario == "initial-faults") {
-    video::test_config.capture_output = "Virtual-1";
     probe::fail_initial=true;
     probe::forced_restarts=2;
     expected_generations=expected_hdr=3;
@@ -489,26 +488,7 @@ def main():
         '@@KMS_FIXED_CAPTURE@@': function(kms, '      capture_e capture_fixed_rate('),
         '@@MAKE_ENCODE_DEVICE@@': function(video, '  std::unique_ptr<platf::encode_device_t> make_encode_device(', last=True),
         '@@RESET_DISPLAY@@': function(video, '  void reset_display('),
-        '@@DISPLAY_SWITCH_CASES@@': r'''
-  {
-    using namespace video::policy;
-    const auto game = capture_selection_e::process_preferred;
-    std::vector<std::string> visible {"HDMI-A-1"};
-    std::optional<std::string> manual;
-    int index = -1;
-    assert(!video::capture_display_ready(visible, index, true, game, manual));
-    assert(!record_display_switch(game, 1, visible, true, manual));
-    assert(!record_display_switch(capture_selection_e::exact_output, 0, visible, true, manual));
-    assert(record_display_switch(game, 0, visible, true, manual));
-    assert(video::capture_display_ready(visible, index, true, game, manual) && index == 0);
-    visible = {"Virtual-1", "HDMI-A-1"}; index = 0;
-    assert(!record_display_switch(game, -1, visible, true, manual));
-    assert(video::capture_display_ready(visible, index, true, game, manual) && index == 1);
-    visible = {"Virtual-1"}; index = 0;
-    assert(video::capture_display_ready(visible, index, true, game, manual) && index == 0 && !manual);
-  }
-''' if '  bool capture_display_ready(' in video else '',
-        '@@CAPTURE_THREAD@@': '\n'.join(function(video, marker) for marker in ('  bool capture_display_ready(', '  void captureThread(') if marker in video),
+        '@@CAPTURE_THREAD@@': function(video, '  void captureThread('),
         '@@SYNC_RECOVERY@@': sync_recovery,
     }
     program = PRELUDE
@@ -520,7 +500,7 @@ def main():
         cpp, binary = output / 'worker.cpp', output / 'worker'
         cpp.write_text(program)
         flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libdrm'], text=True))
-        command = [args.compiler, '-std=c++23', '-pthread', '-I', str(root), str(cpp), str(root / 'src/video_policy.cpp'), *flags, '-o', str(binary)]
+        command = [args.compiler, '-std=c++23', '-pthread', '-I', str(root), str(cpp), *flags, '-o', str(binary)]
         if args.sanitizers:
             command[1:1] = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         compiled = subprocess.run(command, capture_output=True, text=True)

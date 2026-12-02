@@ -50,19 +50,6 @@ namespace video::policy {
     return display_names[static_cast<std::size_t>(index)];
   }
 
-  // Keep an explicit switch by connector identity across re-enumeration. A
-  // transient absence of the reserved output alone never authorizes a switch.
-  bool record_display_switch(
-    capture_selection_e selection, int requested, std::span<const std::string> names,
-    bool pinned, std::optional<std::string> &manual_output
-  ) {
-    if (pinned && (requested < 0 || static_cast<std::size_t>(requested) >= names.size())) return false;
-    auto chosen = select_manual_display_output(selection, requested, names);
-    if (!chosen) return false;
-    manual_output = std::move(chosen);
-    return true;
-  }
-
   std::optional<int> resolve_display_output(
     const std::string_view output_identity,
     const std::span<const std::string> display_names

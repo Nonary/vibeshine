@@ -4546,11 +4546,7 @@ namespace stream {
           throw std::runtime_error("Remote Monitor launch is missing its exact capture output");
         case remote_session::capture_source_e::active_output:
           session->config.monitor.capture_source = video::capture_source_e::active_output;
-#ifdef __linux__
-          session->config.monitor.capture_output = launch_session.private_game_capture_output();
-#else
           session->config.monitor.capture_output.reset();
-#endif
           break;
       }
       BOOST_LOG(info) << "Session capture source: role=" << static_cast<int>(launch_session.role)

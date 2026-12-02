@@ -3380,11 +3380,6 @@ namespace webrtc_stream {
 
       webrtc_capture.stream_start_params = std::move(stream_start_params);
       auto launch_session = build_launch_session(options, effective_app_id, audio_channels, prefer_10bit_sdr);
-#ifdef __linux__
-      if (current_app_id > 0 && effective_app_id == current_app_id) {
-        launch_session->linux_game_output = proc::proc.active_session_guard().linux_game_output;
-      }
-#endif
 
 #ifdef _WIN32
       request_audio_hold.capture_if_empty_and_attach(launch_session->audio_context_guard);
@@ -3422,7 +3417,7 @@ namespace webrtc_stream {
           pending_output_override_lease =
             config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
         }
-#elif !defined(__linux__)
+#else
         pending_output_override_lease =
           config::set_runtime_output_name_override_with_lease(*launch_session->output_name_override);
 #endif
@@ -3478,9 +3473,9 @@ namespace webrtc_stream {
           !capture_already_active,
           allow_display_changes
         );
-        if (prepared_display.output_name) {
+        if (!prepared_display.output_name.empty()) {
           pending_output_override_lease =
-            config::set_runtime_output_name_override_with_lease(*prepared_display.output_name);
+            config::set_runtime_output_name_override_with_lease(prepared_display.output_name);
         }
         if (prepared_display.owns_output) {
           linux_private_display_prepared = true;
@@ -3542,10 +3537,6 @@ namespace webrtc_stream {
       apply_rtsp_video_overrides(video_config, rtsp_config);
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
-      video_config.capture_output = platf::linux_private_display::game_capture_output(*launch_session);
-      if (launch_session->private_game_capture_output() && !video_config.capture_output) {
-        return std::string {"The retained game connector belongs to another display session."};
-      }
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
         video_config.dynamicRange = 0;
         video_config.force_sdr = true;

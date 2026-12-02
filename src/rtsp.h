@@ -133,21 +133,6 @@ namespace rtsp_stream {
     // Linux resumes retain the running app's display owner across TLS clients.
     // client_uuid remains the authenticated transport identity.
     std::string normal_vdd_owner_uuid;
-#ifdef __linux__
-    // A value snapshot, independent of transport resources and runtime override leases.
-    struct game_output_t {
-      std::optional<std::string> name;
-      config::video_t::virtual_display_mode_e mode;
-      std::string reservation_key;
-    };
-    std::optional<game_output_t> linux_game_output;
-    std::optional<std::string> private_game_capture_output() const {
-      if (linux_game_output && linux_game_output->mode != config::video_t::virtual_display_mode_e::disabled) {
-        return linux_game_output->name;
-      }
-      return std::nullopt;
-    }
-#endif
     // Host/display resolution derived from a launch-time client override. The RTSP
     // negotiated viewport remains in width/height.
     std::optional<resolution_override_t> resolution_override;

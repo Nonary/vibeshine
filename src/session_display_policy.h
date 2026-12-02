@@ -28,12 +28,6 @@ namespace proc::display_policy {
     return preparation_e::disabled;
   }
 
-  inline std::string_view trimmed_output_name(std::string_view output) {
-    const auto first = output.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos) return {};
-    return output.substr(first, output.find_last_not_of(" \t\r\n") - first + 1);
-  }
-
   // Capture this after merging app and client settings, before output
   // fallback or recovery populates the virtual-display fields.
   template <class Session>
@@ -45,7 +39,11 @@ namespace proc::display_policy {
       return true;
     }
     if (session.output_name_override) {
-      return VDISPLAY::policy::is_virtual_display_selection(trimmed_output_name(*session.output_name_override), true);
+      std::string_view output {*session.output_name_override};
+      const auto first = output.find_first_not_of(" \t\r\n");
+      if (first == std::string_view::npos) return false;
+      output = output.substr(first, output.find_last_not_of(" \t\r\n") - first + 1);
+      return VDISPLAY::policy::is_virtual_display_selection(output, true);
     }
     if (session.virtual_display_mode_override == config::video_t::virtual_display_mode_e::disabled) {
       return false;

@@ -230,10 +230,6 @@ namespace rtsp_stream {
     snapshot->force_sdr = source.force_sdr;
     snapshot->client_vrr_requested = source.client_vrr_requested;
     snapshot->virtual_display = source.virtual_display;
-#ifdef __linux__
-    snapshot->linux_game_output = source.linux_game_output;
-    snapshot->virtual_display_device_id = source.virtual_display_device_id;
-#endif
     snapshot->normal_vdd_identity_token = source.normal_vdd_identity_token;
     snapshot->normal_vdd_owner_uuid = source.normal_vdd_owner_uuid;
     snapshot->virtual_display_guid_bytes = source.virtual_display_guid_bytes;
