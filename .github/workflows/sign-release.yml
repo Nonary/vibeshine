@@ -968,5 +968,9 @@ jobs:
           TAG_NAME: ${{ needs.resolve_release.outputs.tag_name }}
         run: |
           set -euo pipefail
-          gh workflow run publish-arch-repository.yml --ref master \
-            -f release_tag="${TAG_NAME}" -f require_latest=true
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          if [[ "$latest_tag" != "$TAG_NAME" ]]; then
+            echo "Skipping Arch publication because ${TAG_NAME} is no longer the latest stable release."
+            exit 0
+          fi
+          gh workflow run publish-arch-repository.yml --ref master -f release_tag="${TAG_NAME}"
