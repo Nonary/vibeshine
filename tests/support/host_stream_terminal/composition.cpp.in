@@ -71,6 +71,7 @@ struct qualification_probe_t final: platf::capture_qualification_t {
  void cancel() noexcept override { ++cancellations; }
 };
 namespace rtsp_stream {
+// Keep the RTSP audio policy composition aligned with the production transport helpers.
 @RTSP_AUDIO_POLICY@
 @RTSP_AUDIO_QUALITY_POLICY@
 }
