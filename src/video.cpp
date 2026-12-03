@@ -59,6 +59,7 @@ extern "C" {
   #include "platform/linux/cuda.h"
 #endif
 #ifdef __linux__
+  #include "platform/linux/private_display.h"
   #include "platform/linux/rtx_hdr_runtime.h"
 #endif
 
@@ -1208,6 +1209,7 @@ namespace video {
       device = std::move(other.device);
       avcodec_ctx = std::move(other.avcodec_ctx);
       replacements = std::move(other.replacements);
+      submitted_qualifications = std::move(other.submitted_qualifications);
       sps = std::move(other.sps);
       vps = std::move(other.vps);
 
@@ -1294,6 +1296,7 @@ namespace video {
     std::unique_ptr<platf::avcodec_encode_device_t> device;
 
     std::vector<packet_raw_t::replace_t> replacements;
+    submitted_qualifications_t submitted_qualifications;
 
     cbs::nal_t sps;
     cbs::nal_t vps;
@@ -2989,30 +2992,55 @@ namespace video {
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
    */
-  void refresh_displays(
+  bool refresh_displays(
     platf::mem_type_e dev_type,
     std::vector<std::string> &display_names,
     int &current_display_index,
-    const std::optional<std::string> &required_output = std::nullopt,
-    const bool log_failure = true
+    std::optional<std::string> required_output = std::nullopt,
+    const std::size_t consecutive_failures = 0,
+    [[maybe_unused]] const config_t *capture_config = nullptr
   ) {
+    const auto runtime_output_override = config::runtime_output_name_override();
+    const bool log_failure = policy::should_log_display_retry(consecutive_failures);
+#ifdef __linux__
+    // Normal game/WebRTC clients share a producer but still own a specific
+    // private connector. Its reservation survives a transient empty DRM list.
+    const auto &target = required_output ? required_output : runtime_output_override;
+    if (target && !target->empty() && platf::linux_private_display::is_reserved_output(*target)) {
+      required_output = target;
+      // Seven failed opens already span five seconds of exponential backoff.
+      // End this producer so normal session teardown can restore the desktop.
+      if (consecutive_failures >= 7) {
+        BOOST_LOG(error) << "Linux capture could not reopen the reserved output [" << *required_output
+                         << "] after " << consecutive_failures << " attempts.";
+        return false;
+      }
+    }
+#endif
     if (required_output && !required_output->empty()) {
       display_names = platf::display_names(dev_type);
       const auto exact = std::find_if(display_names.begin(), display_names.end(), [&](const auto &candidate) {
         return boost::iequals(candidate, *required_output);
       });
       if (exact == display_names.end()) {
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+        if (capture_config && platf::session_kwin_capture::supports(dev_type, *capture_config) &&
+            platf::linux_private_display::session_sdr_frame_published(*required_output, capture_config->framerate)) {
+          display_names = {*required_output};
+          current_display_index = 0;
+          return true;
+        }
+#endif
         // This is a topology-owned target. Do not reuse a previous list or
         // index zero because that can silently capture a physical display.
         display_names.clear();
         current_display_index = -1;
-        return;
+        return true;
       }
       current_display_index = static_cast<int>(std::distance(display_names.begin(), exact));
-      return;
+      return true;
     }
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
-    const auto runtime_output_override = config::runtime_output_name_override();
     const bool has_runtime_output_override = runtime_output_override.has_value();
     const auto output_name = display_device::map_output_name(config::get_active_output_name());
     std::string current_display_name;
@@ -3050,14 +3078,14 @@ namespace video {
           BOOST_LOG(error) << "No displays were found after reenumeration; retrying with backoff."sv;
         }
         display_names = std::move(old_display_names);
-        return;
+        return true;
       }
 #else
       if (log_failure) {
         BOOST_LOG(error) << "No displays were found after reenumeration; retrying with backoff."sv;
       }
       display_names = std::move(old_display_names);
-      return;
+      return true;
 #endif
     } else if (display_names.empty()) {
       display_names.emplace_back(output_name);
@@ -3070,7 +3098,7 @@ namespace video {
       for (int x = 0; x < display_names.size(); ++x) {
         if (names_match(display_names[x], output_name)) {
           current_display_index = x;
-          return;
+          return true;
         }
       }
 
@@ -3084,7 +3112,7 @@ namespace video {
       for (int x = 0; x < display_names.size(); ++x) {
         if (names_match(display_names[x], current_display_name)) {
           current_display_index = x;
-          return;
+          return true;
         }
       }
 
@@ -3097,7 +3125,7 @@ namespace video {
         for (int x = 0; x < display_names.size(); ++x) {
           if (names_match(display_names[x], output_name)) {
             current_display_index = x;
-            return;
+            return true;
           }
         }
       }
@@ -3105,10 +3133,11 @@ namespace video {
       for (int x = 0; x < display_names.size(); ++x) {
         if (names_match(display_names[x], output_name)) {
           current_display_index = x;
-          return;
+          return true;
         }
       }
     }
+    return true;
   }
 
   void captureThread(
@@ -3186,7 +3215,7 @@ namespace video {
       if (capture_config.capture_target_valid && !capture_config.capture_target_valid()) return;
       const auto required_output = capture_config.capture_source == capture_source_e::exact_output ? capture_config.capture_output : std::nullopt;
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, log_display_retry);
+      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, display_retry_failures, &capture_config)) return;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         capture_config.capture_source == capture_source_e::active_output ?
@@ -3372,6 +3401,7 @@ namespace video {
           img_out->frame_timestamp.reset();
           img_out->host_processing_timestamp.reset();
           img_out->capture_pacing_timestamp.reset();
+          img_out->capture_qualification.reset();
           return true;
         } else {
           if (!wait_start) {
@@ -3587,13 +3617,13 @@ namespace video {
               // Refresh display names since a display removal might have caused the reinitialization
               if (capture_ctxs.front().config.capture_target_valid && !capture_ctxs.front().config.capture_target_valid()) return;
               const auto required_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
-              refresh_displays(
+              if (!refresh_displays(
                 encoder.platform_formats->dev_type,
                 display_names,
                 display_p,
                 required_output,
-                policy::should_log_display_retry(display_retry_failures)
-              );
+                display_retry_failures, &producer_config
+              )) return;
 
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
                 capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
@@ -3649,7 +3679,7 @@ namespace video {
     }
   }
 
-  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp) {
+  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp, const frame_qualification_t &qualification) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
@@ -3666,6 +3696,8 @@ namespace video {
 
       return -1;
     }
+
+    session.submitted_qualifications.submitted(frame_nr, qualification);
 
     while (ret >= 0) {
       auto packet = std::make_unique<packet_raw_avcodec>();
@@ -3722,13 +3754,16 @@ namespace video {
         webrtc_stream::submit_video_packet(*packet);
       }
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
+      const auto packet_pts = packet->frame_index();
+      const bool has_payload = packet->data_size() != 0;
       packets->raise(std::move(packet));
+      session.submitted_qualifications.emitted(packet_pts, has_payload);
     }
 
     return 0;
   }
 
-  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp) {
+  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp, const frame_qualification_t &qualification) {
     auto encoded_frame = session.encode_frame(frame_nr);
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";
@@ -3745,6 +3780,7 @@ namespace video {
     }
     packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
     packets->raise(std::move(packet));
+    if (qualification && encoded_frame.frame_index == frame_nr) qualification.encoded();
 
     return 0;
   }
@@ -3832,15 +3868,16 @@ namespace video {
     safe::mail_raw_t::queue_t<packet_t> &packets,
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    const frame_qualification_t &qualification = {}
   ) {
     thread_local logging::min_max_avg_periodic_logger<double> encode_duration_logger(debug, "Video encode call duration", "ms");
     const auto encode_start = std::chrono::steady_clock::now();
     int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, host_processing_timestamp);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, host_processing_timestamp, qualification);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, host_processing_timestamp);
+      result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, host_processing_timestamp, qualification);
     } else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
       result = encode_amf(frame_nr, *amf_session, packets, channel_data, frame_timestamp, host_processing_timestamp);
     }
@@ -5474,6 +5511,7 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+      frame_qualification_t qualification;
       bool placeholder_input = bootstrap_state.current_input_placeholder;
 
       // Also service ready output on zero-wait bootstrap and requested-IDR
@@ -5598,6 +5636,7 @@ namespace video {
 
           if (!placeholder_input) {
             bootstrap_state.real_frame_seen = true;
+            qualification = matching_qualification(config.capture_qualification, img->capture_qualification, img->capture_route);
             frame_timestamp = converted.frame_timestamp;
             host_processing_timestamp = converted.host_processing_timestamp;
           } else {
@@ -5617,7 +5656,7 @@ namespace video {
         continue;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, host_processing_timestamp)) {
+      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, host_processing_timestamp, qualification)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         native_amf_runtime_failed = native_amf_session;
         break;
@@ -5712,7 +5751,15 @@ namespace video {
 
     if (auto geometry = display->input_geometry_snapshot()) {
       input::geometry::apply_snapshot_to_port(result, *geometry);
+      if (geometry->valid && geometry->output_logical_width > 0 && geometry->output_logical_height > 0) {
+        result.scalar_tpcoords = std::fminf(wd / geometry->output_logical_width, hd / geometry->output_logical_height);
+      }
     }
+#ifdef __linux__
+    // A reopened display supersedes all geometry from its previous capture,
+    // including a snapshot published by a late encoder on that display.
+    result.capture_generation = display->recovery_capture_instance;
+#endif
     return result;
   }
 
@@ -5973,13 +6020,13 @@ namespace video {
       // Refresh display names since a display removal might have caused the reinitialization
       if (synced_session_ctxs.front()->config.capture_target_valid && !synced_session_ctxs.front()->config.capture_target_valid()) return encode_e::error;
       const auto required_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
-      refresh_displays(
+      if (!refresh_displays(
         encoder.platform_formats->dev_type,
         display_names,
         display_p,
         required_output,
-        policy::should_log_display_retry(display_retry_failures)
-      );
+        display_retry_failures, &synced_session_ctxs.front()->config
+      )) return encode_e::error;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
         synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
@@ -6125,6 +6172,7 @@ namespace video {
 
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
           std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+          frame_qualification_t qualification;
           bool placeholder_input = pos->bootstrap.current_input_placeholder;
 
           if (frame_captured) {
@@ -6166,6 +6214,7 @@ namespace video {
 
             if (!placeholder_input) {
               pos->bootstrap.real_frame_seen = true;
+              if (converted.encode) qualification = matching_qualification(ctx->config.capture_qualification, img->capture_qualification, img->capture_route);
               frame_timestamp = converted.frame_timestamp;
               host_processing_timestamp = converted.host_processing_timestamp;
             }
@@ -6178,7 +6227,7 @@ namespace video {
             continue;
           }
 
-          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, host_processing_timestamp)) {
+          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, host_processing_timestamp, qualification)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
 
@@ -6219,6 +6268,7 @@ namespace video {
         img_out->frame_timestamp.reset();
         img_out->host_processing_timestamp.reset();
         img_out->capture_pacing_timestamp.reset();
+        img_out->capture_qualification.reset();
         return true;
       };
 
@@ -6440,8 +6490,10 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+      frame_qualification_t qualification;
       if (auto img = images->pop(max_frametime)) {
         if (!is_placeholder_capture_image(*img)) {
+          qualification = matching_qualification(config.capture_qualification, img->capture_qualification, img->capture_route);
           frame_timestamp = img->frame_timestamp;
           host_processing_timestamp = img->host_processing_timestamp;
         }
@@ -6471,6 +6523,7 @@ namespace video {
       const auto detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
                                 detail_fec_controller.observe(frame, submitted_at, config.bitrate) :
                                 pyrowave::policy::detail_fec_t {};
+      const bool has_payload = !frame.empty();
       auto packet = std::make_unique<packet_raw_generic>(std::move(frame), frame_nr++, true);
       frame = {};
       packet->channel_data = channel_data;
@@ -6485,6 +6538,7 @@ namespace video {
       packets->raise_latest(std::move(packet), [channel_data](const packet_t &pending) {
         return pending->channel_data == channel_data;
       });
+      if (qualification && has_payload) qualification.encoded();
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
@@ -6807,6 +6861,11 @@ namespace video {
     config_t config,
     void *channel_data
   ) {
+    // This is the lifetime of the requesting media worker, including encoder
+    // reinitializations. Its transaction cannot outlive it on a shared capture.
+    const auto cancel_qualification = util::fail_guard([ticket = config.capture_qualification]() {
+      if (ticket) ticket->cancel();
+    });
     // Snapshot the encoder pointer to avoid races with concurrent probe_encoders() calls
     auto *encoder = chosen_encoder;
     if (!encoder) {

@@ -1,3 +1,4 @@
+#include "src/video_capture_qualification.h"
 #include "src/video_policy.h"
 #include "src/host_stream_control.h"
 #include "src/display_target_lease.h"
@@ -63,8 +64,15 @@ bool eac3_available(){return eac3_encoder;}
 @DOLBY_BITRATE@
 @DOLBY_NAME@
 }
+struct qualification_probe_t final: platf::capture_qualification_t {
+ unsigned cancellations = 0;
+ std::uint32_t submitted(platf::capture_route_e) noexcept override { return 1; }
+ void encoded(std::uint32_t) noexcept override {}
+ void cancel() noexcept override { ++cancellations; }
+};
 namespace stream {
 struct monitor_t {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int height=0,width=0,framerate=0,encodingFramerate=0,framerateX100=0,bitrate=0,client_requested_bitrate=0,slicesPerFrame=0,numRefFrames=0,encoderCscMode=0,videoFormat=0,dynamicRange=0,chromaSamplingType=0,enableIntraRefresh=0,packetsize=0,pyrowave_min_parity_shards=0;
  bool vrr_low_latency=false,force_sdr=false,prefer_sdr_10bit=false; std::uint64_t pyrowave_peer_link_bps=0,pyrowave_peer_pace_bps=0; int pyrowave_framing=0,pyrowave_link_bitrate_limit_kbps=0;
  std::size_t pyrowave_frame_header_bytes=8;
@@ -132,6 +140,7 @@ auto expired_remote_input_owners(const std::vector<pending_owner_t> &v) {return 
 struct rates {int capture_framerate=60,encoding_framerate=60;};std::optional<rates> parse_requested_framerate(std::string_view){return rates{};}
 }
 struct launch_session_t {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int guide_button=0;
  unsigned id=1;int unique_id=1;remote_session::role_e role=remote_session::role_e::input;std::uint64_t role_generation=1;std::string client_uuid="one",surround_params,monitor_profile_uuid;
  std::optional<display_target::descriptor_t> exact_monitor_target;
@@ -289,6 +298,8 @@ int main() {
  // Pacing rejection follows the actual worker's error response and monitor
  // retirement path, never publishing an active session or retaining its holds.
  reset();pending=std::make_shared<launch_session_t>();pending->role=remote_session::role_e::monitor;
+ auto rejected_qualification=std::make_shared<qualification_probe_t>();
+ pending->capture_qualification=rejected_qualification;
  pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
  server.pending_launches.emplace(1,rtsp_server_t::Pending{pending,std::chrono::steady_clock::now()+1s});
  stream::session::start_result=stream::session::START_PACING_REJECTED;
@@ -296,6 +307,7 @@ int main() {
  check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(rejected_request)),"pacing rejection reaches the admitted startup worker");
  server.startup_pool.run();server.io_context.run();
  check(response_status==400 && running==0 && server._session_state->sessions.empty(),"pacing rejection returns bad request without publishing capture");
+ check(!pending->capture_qualification && rejected_qualification->cancellations==1,"failed admitted startup claims and cancels its layout qualification once");
  check(resource.expired() && server.pending_launches.empty() && remote_session::monitor_transport_losses==1,"pacing rejection retires monitor resources and makes it retryable");
  terminal();
  // The real parser may lower, but never raise, a client packet size. Invalid

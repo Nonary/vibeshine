@@ -1,5 +1,6 @@
 // Production bodies are inserted unchanged. Only platform/runtime edges are fake.
 #include "src/host_stream_control.h"
+#include "src/video_capture_qualification.h"
 #include "src/crypto.h"
 #include "src/remote_session.h"
 #include "src/rtsp_pending_policy.h"
@@ -198,6 +199,7 @@ namespace stream {
 
 namespace rtsp_stream {
   struct launch_session_t {
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
     std::uint32_t id;
     std::string unique_id, client_uuid, rtsp_source_address;
     role_e role;
@@ -285,7 +287,10 @@ namespace rtsp_stream {
   }
 }  // namespace rtsp_stream
 
-bool activates_vulkan_hdr_layer_for_stream(int) { return false; }
+struct monitor_t {
+  std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+};
+bool activates_vulkan_hdr_layer_for_stream(const monitor_t &) { return false; }
 constexpr int ML_FF_SESSION_ID_V1 = 1;
 
 // Execute the unchanged production startup result gate using fake stream
@@ -296,7 +301,7 @@ void exercise_startup_gate(const std::shared_ptr<rtsp_stream::launch_session_t> 
   const auto pending_launch = launch_session;
   const auto client_uuid = launch_session->client_uuid;
   const std::string remote_address = "fake";
-  struct { int monitor = 0; int mlFeatureFlags = 1; } config;
+  struct { monitor_t monitor; int mlFeatureFlags = 1; } config;
   // Model the real worker's two gates around the unchanged startup body.
   // The body must release them before a rejected session is destroyed.
   std::unique_lock lifecycle_lock {nvhttp::stream_lifecycle_mutex()};

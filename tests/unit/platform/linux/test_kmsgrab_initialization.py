@@ -29,6 +29,7 @@ query = function(kms, "  std::vector<std::string> kms_display_names(")
 route = function(misc, "  std::shared_ptr<display_t> display(\n")
 initialize = function(misc, "  std::unique_ptr<deinit_t> init()")
 verify = function(misc, "  bool verify_kms()")
+refresh = function((root / "src/video.cpp").read_text(), "  bool refresh_displays(")
 policy = (root / "src/platform/linux/private_display_capture_policy.h").read_text()
 
 program = policy.replace("#pragma once", "") + r'''
@@ -36,6 +37,7 @@ program = policy.replace("#pragma once", "") + r'''
 #include <atomic>
 #include <cassert>
 #include <bitset>
+#include <boost/algorithm/string/predicate.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -50,9 +52,10 @@ using namespace std::literals;
 #define SUNSHINE_BUILD_DRM
 #define SUNSHINE_BUILD_WAYLAND
 #define SUNSHINE_BUILD_KWIN
+#define SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
 struct NullLog { template<class T> NullLog& operator<<(const T&) { return *this; } };
 #define BOOST_LOG(level) NullLog{}
-namespace video { struct config_t { int dynamicRange=0; bool force_sdr=false; bool prefer_sdr_10bit=false; }; }
+namespace video { struct config_t { int dynamicRange=0; bool force_sdr=false; bool prefer_sdr_10bit=false; int framerate=60; }; }
 namespace config {
 struct video_t {
   enum class virtual_display_mode_e { disabled, enabled };
@@ -60,6 +63,9 @@ struct video_t {
   virtual_display_mode_e virtual_display_mode=virtual_display_mode_e::enabled;
 };
 inline video_t video;
+std::optional<std::string> runtime_output;
+auto runtime_output_name_override() { return runtime_output; }
+auto get_active_output_name() { return runtime_output.value_or(""); }
 }
 namespace platf {
 enum class mem_type_e { unknown, cuda, vaapi, system, vulkan };
@@ -77,10 +83,20 @@ namespace fake {
   std::vector<std::string> cards;
   int desktop_width=0, enumerations=0, ram_attempts=0;
   std::atomic_bool pause_init=false, init_started=false, release_init=false;
+  bool session_frame=false;
 }
 namespace linux_private_display {
 bool kernel_pool_available() { return fake::pool; }
 bool is_private_output(const std::string& name) { return name=="Virtual-1"; }
+bool is_reserved_output(const std::string& name) { return name=="Virtual-1"; }
+bool session_sdr_frame_published(const std::string& name, int) { return is_reserved_output(name) && fake::session_frame; }
+}
+namespace session_kwin_capture {
+bool supports(mem_type_e, const video::config_t& cfg) { return !cfg.dynamicRange; }
+std::shared_ptr<display_t> open(mem_type_e type, const std::string& name, const video::config_t& cfg) {
+  if (!supports(type,cfg) || !linux_private_display::session_sdr_frame_published(name,cfg.framerate)) return {};
+  auto result=std::make_shared<display_t>(); result->selected_card="session:"+name; return result;
+}
 }
 namespace linux_display {
 struct backend_t { std::string capture_target(const std::string& name) { return name; } };
@@ -146,9 +162,43 @@ namespace gbm { void init() {} }
 namespace egl { bool ensure_loader() { return true; } }
 '''
 program += route + "\n" + initialize + r'''
+std::vector<std::string> current_outputs;
+auto display_names(mem_type_e) { return current_outputs; }
+}
+namespace display_device {
+std::string map_output_name(const std::string& name) { return name; }
+}
+namespace video {
+namespace policy { bool should_log_display_retry(size_t) { return false; } }
+''' + refresh + r'''
 }
 int main() {
   using namespace platf;
+  config::runtime_output="Virtual-1";
+  current_outputs={"DP-1"};
+  std::vector<std::string> discovered={"Virtual-1", "DP-1"};
+  int selected=0;
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 0));
+  assert(selected==-1 && discovered.empty());
+  current_outputs={"DP-1", "Virtual-1"};
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 1));
+  assert(discovered.at(selected)=="Virtual-1");
+  current_outputs={"DP-1"};
+  fake::session_frame=true;
+  video::config_t negotiated;
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 0, &negotiated));
+  assert(discovered.size()==1 && discovered.at(selected)=="Virtual-1");
+  negotiated.dynamicRange=1;
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 0, &negotiated));
+  assert(discovered.empty() && selected==-1);
+  fake::session_frame=false;
+  assert(!video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 7));
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, std::string("DP-1"), 7));
+  assert(discovered.at(selected)=="DP-1");
+  config::runtime_output.reset();
+  assert(video::refresh_displays(mem_type_e::cuda, discovered, selected, {}, 7));
+  assert(discovered.at(selected)=="DP-1");
+
   setenv("WAYLAND_DISPLAY", "wayland-test", 1);
   const video::config_t config;
   const auto capture = [&](const std::string& name="") {
@@ -202,7 +252,12 @@ int main() {
   fake::direct_fails=false;
   fake::all_fail=true;
   assert(!capture());
+  fake::session_frame=true;
+  assert(capture("Virtual-1")->selected_card=="session:Virtual-1");
+  assert(!capture("DP-1"));
   fake::all_fail=false;
+  assert(capture("Virtual-1")->selected_card==fake::virtual_card);
+  fake::session_frame=false;
   assert(capture());
   fake::enumeration_throws=true;
   try { (void)capture(); assert(false); } catch (int) {}

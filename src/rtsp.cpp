@@ -2446,6 +2446,10 @@ namespace rtsp_stream {
             nvhttp::end_remote_monitor_transport(client_uuid, pending_launch->role_generation, "Remote Monitor transport is incompatible");
           }
         } else {
+          // A second ANNOUNCE may still refer to the same HTTP launch. Claim
+          // this layout once, under the admission/lifecycle lock, so only one
+          // negotiated media generation can commit it or cancel it on exit.
+          config.monitor.capture_qualification = std::move(pending_launch->capture_qualification);
           try {
             stream_session = stream::session::alloc(config, *launch_session);
             const int start_result = stream::session::start(*stream_session, remote_address);
@@ -2475,6 +2479,7 @@ namespace rtsp_stream {
             nvhttp::notify_remote_monitor_started(pending_launch->client_uuid, pending_launch->role_generation, session_ids);
           }
         }
+        if (startup_failed && config.monitor.capture_qualification) config.monitor.capture_qualification->cancel();
         if (failed_before_control_registration) server->retire_failed_monitor_start_locked(launch_session);
         if (startup_failed) server->set_pending_vulkan_hdr_layer_stream(false);
         // A rejected start can hold the last broadcast reference. Release the
