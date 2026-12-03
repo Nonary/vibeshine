@@ -328,7 +328,7 @@ int main() {
  server.startup_pool.run();server.io_context.run();
  check(response_status==400 && running==0 && server._session_state->sessions.empty(),"pacing rejection returns bad request without publishing capture");
  check(!pending->capture_qualification && rejected_qualification->cancellations==1,"failed admitted startup claims and cancels its layout qualification once");
-  check(resource.expired() && server.pending_launches.empty() && remote_session::monitor_transport_losses==1,"pacing rejection retires monitor resources and makes it retryable");
+ check(resource.expired() && server.pending_launches.empty() && remote_session::monitor_transport_losses==1,"pacing rejection retires monitor resources and makes it retryable");
  terminal();
  // The real parser may lower, but never raise, a client packet size. Invalid
  // overrides are ignored rather than changing an otherwise valid request.
