@@ -70,11 +70,6 @@ struct qualification_probe_t final: platf::capture_qualification_t {
  void encoded(std::uint32_t) noexcept override {}
  void cancel() noexcept override { ++cancellations; }
 };
-namespace rtsp_stream {
-// Keep the RTSP audio policy composition aligned with the production transport helpers.
-@RTSP_AUDIO_POLICY@
-@RTSP_AUDIO_QUALITY_POLICY@
-}
 namespace stream {
 struct monitor_t {
  std::shared_ptr<platf::capture_qualification_t> capture_qualification;
@@ -222,6 +217,9 @@ struct rtsp_server_t {
 };
 rtsp_server_t server;
 namespace rtsp_stream {
+// Keep the RTSP audio policy composition aligned with the production transport helpers.
+@RTSP_AUDIO_POLICY@
+@RTSP_AUDIO_QUALITY_POLICY@
 @CSEQ_HEADER@
 @ANNOUNCE_ATTRIBUTES@
 @ANNOUNCE_PYROWAVE@
