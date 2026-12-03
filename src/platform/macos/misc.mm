@@ -9,6 +9,8 @@
 #endif
 
 // standard includes
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -681,10 +683,12 @@ namespace platf {
       return;
     }
 
-    // ASIO doesn't use O_CLOEXEC, so we have to close all fds ourselves
+    // ASIO doesn't use O_CLOEXEC, so every descriptor is marked to close when the new image
+    // starts. They aren't closed here: system frameworks guard some of their descriptors, and
+    // closing a guarded one ends the process with EXC_GUARD before it can restart.
     int openmax = (int) sysconf(_SC_OPEN_MAX);
     for (int fd = STDERR_FILENO + 1; fd < openmax; fd++) {
-      close(fd);
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
 
     // Re-exec ourselves with the same arguments
@@ -752,6 +756,11 @@ namespace platf {
     send_info.socket_error = 0;
     return false;
   }
+
+  /// How long one packet waits for room in the socket's send buffer before it is dropped.
+  constexpr std::chrono::milliseconds send_wait_limit {50};
+  /// How often that wait checks whether the send was cancelled.
+  constexpr std::chrono::milliseconds send_poll_interval {10};
 
   bool send(send_info_t &send_info) {
     send_info.socket_error = 0;
@@ -830,17 +839,41 @@ namespace platf {
 
     auto bytes_sent = sendmsg(sockfd, &msg, 0);
 
-    // If there's no send buffer space, wait for some to be available
+    // If there's no send buffer space, wait for some to be available, but not without limit.
+    // When a client drops off the network, macOS keeps the socket flow-controlled and never
+    // reports it writable again, so an endless wait here holds the broadcast thread for good:
+    // the session that owns it can't end, and no later stream can start. A packet that can't go
+    // out within the limit is late for a live stream anyway, so it is dropped.
+    const auto give_up_at = std::chrono::steady_clock::now() + send_wait_limit;
     while (bytes_sent < 0 && errno == EAGAIN) {
-      struct pollfd pfd;
+      if (send_info.send_cancelled && send_info.send_cancelled()) {
+        return false;
+      }
 
-      pfd.fd = sockfd;
-      pfd.events = POLLOUT;
+      const auto remaining = give_up_at - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        // Once every few seconds at most: every packet to a client that has gone gets here.
+        static std::atomic<std::int64_t> last_logged {0};
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto last = last_logged.load();
+        if (now - last >= 5 && last_logged.compare_exchange_strong(last, now)) {
+          BOOST_LOG(warning) << "Dropping packets the network won't take; the client may have gone"sv;
+        }
+        send_info.socket_error = EAGAIN;
+        return false;
+      }
 
-      if (poll(&pfd, 1, -1) != 1) {
+      struct pollfd pfd {sockfd, POLLOUT, 0};
+      const auto wait = std::min(send_poll_interval, std::chrono::ceil<std::chrono::milliseconds>(remaining));
+      const auto ready = poll(&pfd, 1, static_cast<int>(wait.count()));
+      if (ready < 0 && errno != EINTR) {
         send_info.socket_error = errno;
         BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
         return false;
+      }
+      if (ready <= 0) {
+        errno = EAGAIN;
+        continue;
       }
 
       // Try to send again
