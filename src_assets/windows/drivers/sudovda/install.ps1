@@ -69,7 +69,7 @@ function ConvertFrom-DriverInstallSafetyInventoryResult {
     if ($markerLines.Count -ne 1) { throw 'Driver safety inventory returned a missing or ambiguous result. Driver unchanged.' }
 
     $encodedJson = $markerLines[0].Substring($markerPrefix.Length)
-    if ($encodedJson -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Driver safety inventory returned malformed data. Driver unchanged.' }
+    if ($encodedJson -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Driver safety inventory returned malformed data. Driver unchanged.' }
 
     try {
         $json = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encodedJson))
@@ -97,6 +97,9 @@ function Get-DriverInstallSafetyInventory {
         [int]$TimeoutSeconds = 15
     )
 
+    if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
+        return Get-SharedDriverInventory -InfName $InfName -HardwareId $HardwareId
+    }
     $requestJson = ConvertTo-Json -InputObject ([pscustomobject]@{ InfName = $InfName; HardwareId = $HardwareId }) -Compress
     $requestBase64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($requestJson))
     $queryScript = @'
@@ -498,6 +501,7 @@ function Invoke-Process {
         [switch]$BoundedTimeoutDiagnostics
     )
 
+    if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $FilePath
     $startInfo.Arguments = ConvertTo-ProcessArgumentString -ArgumentList $ArgumentList
@@ -568,6 +572,7 @@ function Invoke-Process {
         }
     }
     finally {
+        if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
         if ($process) {
             $process.Dispose()
         }
@@ -973,6 +978,8 @@ function Invoke-SudoVdaUninstall {
     }
 }
 
+$sharedInventoryPath = Join-Path $PSScriptRoot '../driver-inventory.ps1'
+if (Test-Path -LiteralPath $sharedInventoryPath) { . $sharedInventoryPath }
 if ($Uninstall) {
     Invoke-SudoVdaUninstall
     Write-Host '[SudoVDA] Driver uninstall complete.'

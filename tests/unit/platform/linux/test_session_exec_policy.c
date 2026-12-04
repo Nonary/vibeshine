@@ -1,13 +1,56 @@
 #define _GNU_SOURCE
 
 #include <stdio.h>
+#include <unistd.h>
+
+static int broker_fixture_execv(const char *path, char *const arguments[]);
 
 int vibeshine_session_broker_entrypoint(int argc, char **argv);
 #define main vibeshine_session_broker_entrypoint
+#define execv broker_fixture_execv
 #include "../../../../packaging/linux/vibeshine-session-broker.c"
+#undef execv
 #undef main
 
+static bool user_service_fixture = false;
+
+// Exercise the real exec_user_service()/supervise_user_service() argv path
+// without contacting the host's user manager. The manager fixture applies
+// --setenv literally and executes the requested shell command. Cleanup is an
+// isolated not-found unit fixture; no real application unit is modified.
+static int broker_fixture_execv(const char *path, char *const arguments[]) {
+  if (!user_service_fixture) return execv(path, arguments);
+  if (!strcmp(path, "/usr/bin/systemctl")) {
+    if (arguments[3] && !strcmp(arguments[3], "show")) {
+      static const char state[] = "LoadState=not-found\nMainPID=0\nControlGroup=\n";
+      if (write(STDOUT_FILENO, state, sizeof(state) - 1) != (ssize_t) sizeof(state) - 1) _exit(126);
+    }
+    _exit(0);
+  }
+  if (strcmp(path, "/usr/bin/systemd-run")) return execv(path, arguments);
+  size_t index = 1;
+  for (; arguments[index] && strcmp(arguments[index], "--"); ++index) {
+    if (!strcmp(arguments[index], "--setenv")) {
+      const char *assignment = arguments[++index];
+      const char *separator = assignment ? strchr(assignment, '=') : NULL;
+      if (!separator) _exit(126);
+      char *name = strndup(assignment, (size_t) (separator - assignment));
+      if (!name || setenv(name, separator + 1, 1)) _exit(126);
+      free(name);
+    } else if (!strcmp(arguments[index], "--unit") ||
+               !strcmp(arguments[index], "--working-directory")) {
+      if (!arguments[++index]) _exit(126);
+    }
+  }
+  if (!arguments[index] || !arguments[index + 1] ||
+      strcmp(arguments[index + 1], application_supervisor_path) ||
+      !arguments[index + 2] || strcmp(arguments[index + 2], "--") ||
+      !arguments[index + 3]) _exit(126);
+  return execv(arguments[index + 3], &arguments[index + 3]);
+}
+
 #include "test_session_display_request.h"
+#include "../../../../packaging/linux/vibeshine-session-capture-client.h"
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -15,6 +58,85 @@ int vibeshine_session_broker_entrypoint(int argc, char **argv);
     return 1; \
   } \
 } while (0)
+
+static int check_kwin_capture_channel(void) {
+  CHECK(vibeshine_session_capture_mode_valid(4096, 2160, 120));
+  CHECK(vibeshine_session_capture_mode_valid(2160, 4096, 120));
+  CHECK(!vibeshine_session_capture_mode_valid(4096, 2161, 30));
+  CHECK(!vibeshine_session_capture_mode_valid(UINT32_MAX, UINT32_MAX, 1));
+  struct session_identity identity = {0};
+  strcpy(identity.backend, "kwin");
+  strcpy(identity.role, "desktop");
+  char *argv[] = {"broker", "kwin-capture", "Virtual-8", "3840", "2160", "120", NULL};
+  CHECK(kwin_capture_request(6, argv, &identity));
+  argv[2] = "DP-1";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-01";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-1";
+  argv[3] = "99999";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[3] = "1920";
+  strcpy(identity.role, "greeter");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  strcpy(identity.role, "desktop");
+  strcpy(identity.backend, "hyprland-kms");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+
+  int control[2], frame[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control));
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, frame));
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  CHECK(vibeshine_receive_capture_channel(control[0], 43) < 0);
+  int untyped[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, untyped));
+  CHECK(send_capture_channel(control[1], untyped[0], 42));
+  CHECK(vibeshine_receive_capture_channel(control[0], 42) < 0);
+  close(untyped[0]);
+  close(untyped[1]);
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  int received = vibeshine_receive_capture_channel(control[0], 42);
+  CHECK(received >= 0 && (fcntl(received, F_GETFD) & FD_CLOEXEC));
+  close(frame[1]);
+  char sample;
+  CHECK(write(frame[0], "F", 1) == 1 && read(received, &sample, 1) == 1 && sample == 'F');
+  CHECK(write(received, "A", 1) == 1 && read(frame[0], &sample, 1) == 1 && sample == 'A');
+  close(received);
+  close(frame[0]);
+  close(control[0]);
+  close(control[1]);
+  return 0;
+}
+
+static int check_capture_slot_resolution(void) {
+  char path[] = "/tmp/vibeshine-capture-slots-XXXXXX", slot[24];
+  CHECK(mkdtemp(path));
+  int pool = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  CHECK(pool >= 0 && !mkdirat(pool, "Virtual-1", 0700));
+  int name = openat(pool, "Virtual-1/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(resolve_capture_slot(path, "Virtual-9", slot) && !strcmp(slot, "Virtual-1"));
+  CHECK(!resolve_capture_slot(path, "Virtual-1", slot));
+  CHECK(!mkdirat(pool, "Virtual-2", 0700));
+  name = openat(pool, "Virtual-2/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(!resolve_capture_slot(path, "Virtual-9", slot));
+  int lease = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(lease >= 0 && capture_lease_current(lease));
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  int reassigned = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(reassigned >= 0 && !capture_lease_current(lease) && capture_lease_current(reassigned));
+  close(reassigned);
+  close(lease);
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  CHECK(!unlinkat(pool, "Virtual-1/drm_name", 0) && !unlinkat(pool, "Virtual-1", AT_REMOVEDIR));
+  CHECK(!unlinkat(pool, "Virtual-2/drm_name", 0) && !unlinkat(pool, "Virtual-2", AT_REMOVEDIR));
+  close(pool);
+  CHECK(!rmdir(path));
+  return 0;
+}
 
 static bool signal_test_worker(pid_t target, int signal_number) {
   return !kill(target, signal_number) || errno == ESRCH;
@@ -122,6 +244,8 @@ static int check_display_request_limits(void) {
 }
 
 int main(void) {
+  CHECK(!check_kwin_capture_channel());
+  CHECK(!check_capture_slot_resolution());
   CHECK(!check_display_cancellation());
   char *observe_request[] = {"broker", "display-observe", NULL};
   CHECK(display_observe_arguments_are_safe(2, observe_request));
@@ -171,6 +295,94 @@ int main(void) {
   CHECK(!touch_map_arguments_are_safe("event27", "Virtual-1;rm"));
   CHECK(!touch_map_arguments_are_safe("event27", "../Virtual-1"));
 
+  char *stream_environment[] = {
+    "SUNSHINE_APP_ID=42", "SUNSHINE_APP_NAME=Literal $HOME; $(false) name=ok",
+    "SUNSHINE_CLIENT_NAME=Paired Client = $HOME; $(false)",
+    "SUNSHINE_CLIENT_WIDTH=3840", "SUNSHINE_CLIENT_HEIGHT=2160",
+    "SUNSHINE_CLIENT_FPS=59.940", "SUNSHINE_CLIENT_HDR=true",
+    "SUNSHINE_CLIENT_GCMAP=65535", "SUNSHINE_CLIENT_HOST_AUDIO=false",
+    "SUNSHINE_CLIENT_ENABLE_SOPS=true", "SUNSHINE_CLIENT_AUDIO_CONFIGURATION=7.1",
+    "SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS=85301234567",
+    "PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE=1", "PROTON_SONY_WINDOWS_DEVICE_NAMES=0"
+  };
+  CHECK(sizeof(stream_environment) / sizeof(stream_environment[0]) == VIBESHINE_STREAM_ENVIRONMENT_FIELD_COUNT);
+  CHECK(vibeshine_stream_environment_is_safe(VIBESHINE_STREAM_ENVIRONMENT_FIELD_COUNT, stream_environment));
+  CHECK(vibeshine_stream_environment_is_safe(0, NULL));
+  CHECK(!vibeshine_stream_environment_is_safe(1, NULL));
+  CHECK(!vibeshine_stream_environment_is_safe(VIBESHINE_STREAM_ENVIRONMENT_MAX_ENTRIES + 1, NULL));
+  CHECK(vibeshine_stream_environment_entry_is_safe("SUNSHINE_CLIENT_FPS=60.000000", NULL));
+  CHECK(vibeshine_stream_environment_entry_is_safe("SUNSHINE_CLIENT_FPS=1000.000", NULL));
+  CHECK(!vibeshine_stream_environment_entry_is_safe("APOLLO_APP_ID=42", NULL));
+  const char *invalid_environment[] = {"PATH=/tmp", "HOME=/tmp", "LD_PRELOAD=/tmp/a.so", "ENABLE_HDR_WSI=1",
+    "SUNSHINE_CLIENT_HDR=1", "SUNSHINE_CLIENT_WIDTH=-1", "SUNSHINE_CLIENT_WIDTH=4294967296",
+    "SUNSHINE_CLIENT_GCMAP=2147483648", "SUNSHINE_CLIENT_FPS=NaN", "SUNSHINE_CLIENT_FPS=0.000",
+    "SUNSHINE_CLIENT_FPS=60.0000000", "SUNSHINE_CLIENT_AUDIO_CONFIGURATION=9.1", "SUNSHINE_APP_NAME=bad\nname", "SUNSHINE_CLIENT_NAME=bad\nname"};
+  for (size_t i=0;i<sizeof(invalid_environment)/sizeof(invalid_environment[0]);++i)
+    CHECK(!vibeshine_stream_environment_entry_is_safe(invalid_environment[i], NULL));
+  char *duplicate_environment[] = {"SUNSHINE_CLIENT_WIDTH=1920", "SUNSHINE_CLIENT_WIDTH=3840"};
+  CHECK(!vibeshine_stream_environment_is_safe(2, duplicate_environment));
+  char name[sizeof("SUNSHINE_APP_NAME=") + 4097];
+  strcpy(name, "SUNSHINE_APP_NAME=");
+  const size_t prefix = strlen(name);
+  memset(name + prefix, 'x', 4096); name[prefix + 4096] = 0;
+  CHECK(vibeshine_stream_environment_entry_is_safe(name, NULL));
+  name[prefix + 4096] = 'x'; name[prefix + 4097] = 0;
+  CHECK(!vibeshine_stream_environment_entry_is_safe(name, NULL));
+  char *metadata_app[] = {"broker", "app", "/opt/Game Folder", "/bin/true", "SUNSHINE_CLIENT_WIDTH=1920", NULL};
+  CHECK(application_request_is_safe(5, metadata_app));
+  metadata_app[1] = "app-wayland-hdr";
+  CHECK(application_request_is_safe(5, metadata_app));
+  struct session_identity metadata_greeter = {0};
+  strcpy(metadata_greeter.role, "greeter");
+  CHECK(execute_request(5, metadata_app, &metadata_greeter, getgid()) == 126);
+  metadata_app[1] = "app";
+  CHECK(execute_request(5, metadata_app, &metadata_greeter, getgid()) == 126);
+  metadata_app[1] = "app-elevated";
+  CHECK(!application_request_is_safe(5, metadata_app));
+  CHECK(application_request_is_safe(4, metadata_app));
+  struct session_identity metadata_identity = {0};
+  strcpy(metadata_identity.role, "desktop");
+  char *invalid_metadata_request[] = {"broker", "app", "", "setsid steam steam://open/bigpicture", "LD_PRELOAD=/tmp/untrusted.so", NULL};
+  CHECK(execute_request(5, invalid_metadata_request, &metadata_identity, getgid()) == 126);
+  invalid_metadata_request[1] = "app-wayland-hdr";
+  CHECK(execute_request(5, invalid_metadata_request, &metadata_identity, getgid()) == 126);
+  char *duplicate_metadata_request[] = {"broker", "app", "", "setsid steam steam://open/bigpicture",
+    "SUNSHINE_CLIENT_FPS=59940", "SUNSHINE_CLIENT_FPS=60000", NULL};
+  CHECK(execute_request(6, duplicate_metadata_request, &metadata_identity, getgid()) == 126);
+  char *unexpected_metadata_request[] = {"broker", "audio-get-default", "SUNSHINE_CLIENT_FPS=59940", NULL};
+  CHECK(execute_request(3, unexpected_metadata_request, &metadata_identity, getgid()) == 126);
+  char *unauthorized_metadata_request[] = {"broker", "app-elevated", "", "/bin/true --unapproved-stream-fixture",
+    "SUNSHINE_CLIENT_FPS=59940", NULL};
+  CHECK(execute_request(5, unauthorized_metadata_request, &metadata_identity, getgid()) == 126);
+
+  // Match the broker's cleared session baseline, then exercise actual argv
+  // construction, fork, --setenv delivery and shell execution for prep/undo.
+  strcpy(metadata_identity.home, "/tmp/vibeshine-metadata-fixture-home");
+  strcpy(metadata_identity.user, "metadata-fixture");
+  strcpy(metadata_identity.runtime, "/tmp/vibeshine-metadata-fixture-runtime");
+  strcpy(metadata_identity.wayland_display, "wayland-0");
+  metadata_identity.generation = 7;
+  CHECK(!setenv("LD_PRELOAD", "/tmp/untrusted.so", 1));
+  CHECK(!setenv("SUNSHINE_CLIENT_FPS", "poisoned-host-value", 1));
+  CHECK(install_session_environment(&metadata_identity));
+  CHECK(!getenv("LD_PRELOAD") && !getenv("SUNSHINE_CLIENT_FPS"));
+  char *shell_fixture[] = {"/bin/sh", "-c",
+    "test \"$SUNSHINE_CLIENT_WIDTH/$SUNSHINE_CLIENT_HEIGHT/$SUNSHINE_CLIENT_FPS\" = 3840/2160/59.940 && "
+    "test \"$SUNSHINE_APP_NAME\" = 'Literal $HOME; $(false) name=ok' && "
+    "test \"$SUNSHINE_CLIENT_NAME\" = 'Paired Client = $HOME; $(false)' && "
+    "test \"$SUNSHINE_CLIENT_AUDIO_CONFIGURATION/$SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS\" = 7.1/85301234567 && "
+    "test \"$PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE/$PROTON_SONY_WINDOWS_DEVICE_NAMES\" = 1/0 && "
+    "test -z \"${LD_PRELOAD+x}\" && test \"${ENABLE_HDR_WSI-}\" = \"$1\"",
+    "--", "", NULL};
+  user_service_fixture = true;
+  CHECK(exec_user_service(&metadata_identity, NULL, shell_fixture, false, false,
+                          VIBESHINE_STREAM_ENVIRONMENT_FIELD_COUNT, stream_environment) == 0);
+  shell_fixture[4] = "1";
+  CHECK(exec_user_service(&metadata_identity, NULL, shell_fixture, false, true,
+                          VIBESHINE_STREAM_ENVIRONMENT_FIELD_COUNT, stream_environment) == 0);
+  CHECK(!getenv("SUNSHINE_CLIENT_FPS") && !getenv("ENABLE_HDR_WSI"));
+  user_service_fixture = false;
+
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://open/bigpicture"), "steam://open/bigpicture"));
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://close/bigpicture"), "steam://close/bigpicture"));
   CHECK(!steam_big_picture_uri(NULL));
@@ -186,12 +398,45 @@ int main(void) {
   CHECK(!steam_big_picture_request(NULL, "setsid steam steam://open/bigpicture"));
   struct session_identity greeter_identity = {0};
   strcpy(greeter_identity.role, "greeter");
-  char *big_picture_request[] = {"broker", "app", "setsid steam steam://open/bigpicture", NULL};
-  CHECK(execute_request(3, big_picture_request, &greeter_identity, getgid()) == 126);
-  big_picture_request[2] = "setsid steam steam://close/bigpicture";
-  CHECK(execute_request(3, big_picture_request, &greeter_identity, getgid()) == 126);
-  char *hdr_big_picture_request[] = {"broker", "app-wayland-hdr", "setsid steam steam://open/bigpicture", NULL};
-  CHECK(execute_request(3, hdr_big_picture_request, &greeter_identity, getgid()) == 126);
+  char *big_picture_request[] = {"broker", "app", "", "setsid steam steam://open/bigpicture", NULL};
+  CHECK(execute_request(4, big_picture_request, &greeter_identity, getgid()) == 126);
+  big_picture_request[3] = "setsid steam steam://close/bigpicture";
+  CHECK(execute_request(4, big_picture_request, &greeter_identity, getgid()) == 126);
+  char *hdr_big_picture_request[] = {"broker", "app-wayland-hdr", "", "setsid steam steam://open/bigpicture", NULL};
+  CHECK(execute_request(4, hdr_big_picture_request, &greeter_identity, getgid()) == 126);
+
+  // Application requests carry <working-directory> <command>; no allowlist.
+  char *app_request[] = {"broker", "app", "/opt/Game Folder", "/opt/Game Folder/run.sh --flag", NULL};
+  CHECK(application_request_is_safe(4, app_request));
+  app_request[2] = "";
+  CHECK(application_request_is_safe(4, app_request));
+  app_request[2] = "relative/dir";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "/opt/game\nmore";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "/opt/game\001";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "";
+  app_request[3] = "";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[3] = "/usr/bin/true";
+  CHECK(!application_request_is_safe(3, app_request));
+  // Old two-argument requests and greeter sessions are rejected outright.
+  char *legacy_app_request[] = {"broker", "app", "/usr/bin/true", NULL};
+  CHECK(execute_request(3, legacy_app_request, &greeter_identity, getgid()) == 126);
+  char *elevated_request[] = {"broker", "app-elevated", "", "/usr/bin/true", NULL};
+  CHECK(execute_request(4, elevated_request, &greeter_identity, getgid()) == 126);
+
+  char resolved_directory[PATH_MAX] = {0};
+  resolve_application_directory("/srv/games", "/usr/bin/true", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!strcmp(resolved_directory, "/srv/games"));
+  resolve_application_directory("", "\"/opt/Game Folder/bin/game\" --flag", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!strcmp(resolved_directory, "/opt/Game Folder/bin"));
+  resolve_application_directory("", "https://example.invalid/game", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!resolved_directory[0]);
 
   CHECK(artwork_request_is_safe("provider-steam-artwork:42", "provider-steam-artwork:", UINT32_MAX));
   CHECK(!artwork_request_is_safe("provider-steam-artwork:0", "provider-steam-artwork:", UINT32_MAX));
@@ -385,7 +630,12 @@ int main(void) {
           "LoadState=not-found\nMainPID=1\nControlGroup=\n", "/sys/fs/cgroup"));
   CHECK(!unit_state_is_quiescent(
           "LoadState=loaded\nMainPID=0\nControlGroup=\n", "/sys/fs/cgroup"));
-  CHECK(!stop_user_service_using("/usr/bin/true", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--user", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--system", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--global", "vibeshine-app-7-1.service", 100));
+  CHECK(service_manager_is_valid("--user") && service_manager_is_valid("--system"));
+  CHECK(!service_manager_is_valid("--global") && !service_manager_is_valid(NULL));
+  CHECK(application_cgroup_path_is_safe("/system.slice/vibeshine-app-7-1.service"));
 
   char cgroup_root[] = "/tmp/vibeshine-broker-cgroup.XXXXXX";
   CHECK(mkdtemp(cgroup_root));
@@ -477,6 +727,8 @@ int main(void) {
     "output.Virtual-2.vrrpolicy.always",
     "output.Virtual-2.hdr.enable",
     "output.Virtual-2.hdr.disable",
+    "output.Virtual-2.wcg.enable",
+    "output.Virtual-2.wcg.disable",
     "output.DP-3.rotation.none",
     "output.DP-3.rotation.left",
     "output.DP-3.rotation.inverted",
@@ -503,6 +755,10 @@ int main(void) {
   }
 
   const char *invalid_display_arguments[] = {
+    "output.DP-1.wcg.enable",
+    "output.Virtual-0.wcg.enable",
+    "output.Virtual-2.wcg.toggle",
+    "output.Virtual-2.wcg.enable.extra",
     "output.Virtual-1.enable;touch /tmp/x",
     "output.Virtual-1.scale.-1",
     "output.DP-1.rotation.foo",

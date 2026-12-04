@@ -29,6 +29,7 @@ PRELUDE = r'''
 #include "src/capture_recovery.h"
 #include "src/input_geometry_policy.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <deque>
@@ -103,6 +104,7 @@ namespace safe {
 namespace input { struct touch_port_t {}; }
 namespace platf {
   struct img_t {
+    std::shared_ptr<void> capture_qualification;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp, host_processing_timestamp, capture_pacing_timestamp;
   };
   enum class thread_priority_e { critical };
@@ -132,7 +134,16 @@ namespace platf {
     bool rtx_hdr_active{}, hdr_metadata_valid{};
     SS_HDR_METADATA hdr_metadata{};
   };
+  struct capture_qualification_t {};
+  namespace linux_private_display {
+    auto geometry_gate=std::make_shared<capture_qualification_t>();
+    std::shared_ptr<capture_qualification_t> encoded_frame_gate(const auto &source) {
+      assert(source.name == "Virtual-1" && source.connector_id == probe::connector_id);
+      return geometry_gate;
+    }
+  }
   struct display_t {
+    std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
     std::uint64_t recovery_capture_instance = 0;
     virtual ~display_t() = default;
     virtual bool is_hdr() = 0;
@@ -162,12 +173,26 @@ namespace platf {
       explicit operator bool() const { return p != nullptr; }
       auto operator->() const { return p; }
     };
+    // Simulate the fd identity and the independently discovered broker connector.
+    struct simulated_source_t { std::string sysfs_card, name; unsigned connector_id; };
+    std::optional<simulated_source_t> find_managed_connector(const std::string &name) {
+      if (name != "Virtual-1") return {};
+      return simulated_source_t{"/sys/devices/faux/vibeshine/drm/card4", name,
+                                probe::connector_id + (probe::scenario == "managed-source-wrong-id")};
+    }
     struct card_t {
+      bool requires_presentation_events() const { return !probe::scenario.starts_with("hyprland-"); }
+      bool matches_sysfs_card(const std::string &sysfs_card) const {
+        return sysfs_card == "/sys/devices/faux/vibeshine/drm/card4" && probe::scenario != "managed-source-wrong-card";
+      }
       struct { int el=7; } fd;
       struct connector_t { int crtc_id=1; unsigned connector_id=91; bool connected=true; std::string name="Virtual-1"; int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; };
-      std::vector<connector_t> monitors() { return {{1,probe::connector_id}}; }
+      std::vector<connector_t> monitors() {
+        // Cloned outputs share this CRTC. Only the middle connector was requested.
+        return {{1,80,true,"Virtual-2"}, {1,probe::connector_id}, {1,81,true,"Virtual-3"}};
+      }
       using properties_t=std::vector<std::pair<std::shared_ptr<int>,uint64_t>>;
-      properties_t connector_props(unsigned) { return probe::current_id ? properties_t{{std::make_shared<int>(1),*probe::current_id}} : properties_t{}; }
+      properties_t connector_props(unsigned id) { assert(id==probe::connector_id); return probe::current_id ? properties_t{{std::make_shared<int>(1),*probe::current_id}} : properties_t{}; }
       std::optional<uint64_t> prop_value_by_name(const properties_t& properties, std::string_view) { return properties.empty()? std::nullopt : std::optional<uint64_t>(properties.front().second); }
       std::optional<connector_t> connector(unsigned) { return connector_t{}; }
       struct encoder_t { unsigned crtc_id=1; };
@@ -175,6 +200,8 @@ namespace platf {
     };
     struct display_probe_t: platf::display_t {
       int crtc_id=1; card_t card;
+      std::optional<simulated_source_t> managed_capture_source;
+@@KMS_CURRENT_GATE@@
       struct selected_t { std::string connector_name="Virtual-1"; };
       std::optional<selected_t> selected_monitor=selected_t{};
 @@KMS_MEMBERS@@
@@ -270,7 +297,7 @@ namespace video {
   auto capture_config_for_consumers(auto&,auto) { return std::optional<config_t>(test_config); }
   bool same_capture_pacing(auto&,auto&,auto) { return true; }
   bool same_capture_demand(auto&,auto&,auto) { return true; }
-  void refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>&, bool) { names={"Virtual-1"}; index=0; }
+  bool refresh_displays(int, std::vector<std::string> &names, int &index, const std::optional<std::string>&, size_t, const config_t*) { names={"Virtual-1"}; index=0; return true; }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
   auto make_black_display(const config_t&) { return std::shared_ptr<platf::display_t>{}; }
@@ -281,6 +308,16 @@ namespace platf {
     if (probe::generations == 2 && probe::scenario == "new-identity") { probe::connector_id=92; probe::luminance=1500; }
     if (probe::generations == 2 && probe::scenario == "recycled-identity") { probe::connector_id=91; probe::luminance=1600; }
     auto result=std::make_shared<kms::display_probe_t>();
+    if (probe::scenario.starts_with("managed-source-")) {
+      const bool expected=probe::scenario == "managed-source-match";
+      assert(result->managed_capture_source.has_value() == expected);
+      assert(result->input_geometry_owner.load() == (expected ? linux_private_display::geometry_gate : nullptr));
+      if (expected) {
+        const auto &source=*result->managed_capture_source;
+        assert(source.connector_id == probe::connector_id && source.name == "Virtual-1");
+        assert(source.sysfs_card == "/sys/devices/faux/vibeshine/drm/card4");
+      }
+    }
     if(!result->sdr_capture_allowed(true)) return {};
     return result;
   }
@@ -477,6 +514,7 @@ def main():
         '@@COLOR_TYPES@@': function(types, '  enum class colorspace_e {') + ';\n' + function(types, '  struct sunshine_colorspace_t {') + ';',
         '@@COLOR_FUNCTIONS@@': function(color, '  bool colorspace_is_hdr(') + '\n' + function(color, '  sunshine_colorspace_t colorspace_from_client_config('),
         '@@KMS_MEMBERS@@': members,
+        '@@KMS_CURRENT_GATE@@': function(kms, '      std::shared_ptr<platf::capture_qualification_t> current_encoded_frame_gate() const') if ' current_encoded_frame_gate() const' in kms else '',
         '@@KMS_STRICT@@': function(kms, '      bool sdr_capture_allowed('),
         '@@KMS_INITIALIZE@@': init,
         '@@KMS_GETTERS@@': function(kms, '      bool is_hdr() {') + '\n' + function(kms, '      bool get_hdr_metadata(SS_HDR_METADATA &metadata) {'),
@@ -509,6 +547,8 @@ def main():
         results = []
         nonpq = ['nonpq-churn-0', 'nonpq-churn-1', 'nonpq-churn-3', 'nonpq-hdr-transitions']
         scenarios = nonpq if args.nonpq_controls else ['persistent-selected-faults'] if args.persistent_selected_faults else ['initial-faults', 'selected-recovery', 'persistent-selected-faults', 'unreadable-recovery', 'equivalent-churn', 'replacement-aba', 'initial-aba', 'changed-during-drain', 'new-identity', 'recycled-identity', 'sdr', *nonpq, 'hyprland-sdr', 'hyprland-second-pq', 'hyprland-second-gamma', 'hyprland-second-hlg', 'hyprland-second-unknown']
+        if not args.nonpq_controls and not args.persistent_selected_faults:
+            scenarios += ['managed-source-match', 'managed-source-wrong-card', 'managed-source-wrong-id']
         for scenario in scenarios:
             for mode in [[], ["sync"]]:
                 result = subprocess.run([str(binary), scenario, *mode], capture_output=True, text=True, timeout=10, env=os.environ.copy())

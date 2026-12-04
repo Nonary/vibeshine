@@ -515,7 +515,7 @@ namespace VibeshineInstaller {
       installStack.Children.Add(_installLocationTitleText);
 
       _installLocationHintText = new TextBlock {
-        Text = "Choose a folder beneath Program Files. The default is recommended.",
+        Text = "The default folder is recommended.",
         FontSize = 12.5,
         Foreground = new SolidColorBrush(Color.FromRgb(209, 222, 241)),
         Margin = new Thickness(0, 0, 0, 10),
@@ -1344,7 +1344,7 @@ namespace VibeshineInstaller {
       }
 
       var lines = new List<string> {
-        "The operation completed, but some components failed:"
+        "The installation finished, but needs your attention:"
       };
       foreach (var failure in componentFailures.Where(item => !string.IsNullOrWhiteSpace(item))) {
         lines.Add("- " + failure.Trim());
@@ -1379,7 +1379,8 @@ namespace VibeshineInstaller {
         throw new InvalidOperationException("The drive " + root.TrimEnd('\\') + " does not exist. Choose an install folder on an available local drive.");
       }
 
-      return InstallerRunner.ValidateInstallRootPath(fullPath);
+      // The full filesystem safety scan runs after elevation in the installer runner.
+      return fullPath;
     }
 
     /// <summary>
@@ -1884,7 +1885,7 @@ namespace VibeshineInstaller {
       var warningDetail = BuildComponentFailureDetail(installResult == null ? null : installResult.ComponentFailures);
       var decision = await ShowOverlayAsync(
         "Install completed with warnings",
-        warningDetail + "\n\nSave logs now, then report this issue on GitHub or Discord.",
+        warningDetail + "\n\nIf you need help, save logs and reach out on GitHub or Discord.",
         "Save logs",
         "Not now",
         new SolidColorBrush(Color.FromRgb(99, 102, 241)),
@@ -2408,7 +2409,7 @@ namespace VibeshineInstaller {
       Console.WriteLine("  /?, /h, --help  Show this help message");
       Console.WriteLine();
       Console.WriteLine("Supported MSI properties:");
-      Console.WriteLine("  INSTALL_ROOT=<path>  Install beneath Program Files (default: %ProgramFiles%\\Sunshine)");
+      Console.WriteLine("  INSTALL_ROOT=<path>  Install folder (default: %ProgramFiles%\\Sunshine)");
       Console.WriteLine("  INSTALL_VIRTUAL_DISPLAY_DRIVER=0  Use SudoVDA instead of the default Vibeshine Display Driver");
       Console.WriteLine("  INSTALL_VIRTUAL_GAMEPAD_DRIVER=0  Do not install the bundled Vibeshine virtual gamepad driver");
       Console.WriteLine("  INSTALL_USBIP_TRANSPORT=1  Install the optional signed USB/IP driver for DualSense USB waveform haptics");
@@ -2580,109 +2581,27 @@ namespace VibeshineInstaller {
           || string.Equals(fullPath, pathRoot, StringComparison.OrdinalIgnoreCase)) {
         throw new InvalidOperationException("A filesystem root cannot be used as the Vibeshine install folder.");
       }
-      var programFilesRoots = new[] {
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-        Environment.GetEnvironmentVariable("ProgramW6432")
+      // % expands to a different directory, and ; splits the machine PATH entry.
+      if (fullPath.IndexOfAny(new[] { '%', ';' }) >= 0) {
+        throw new InvalidOperationException("The install folder name cannot contain % or ;.");
       }
-        .Select(NormalizePath)
-        .Where(path => !string.IsNullOrWhiteSpace(path))
-        .Distinct(StringComparer.OrdinalIgnoreCase)
-        .ToList();
-      if (!programFilesRoots.Any(root =>
-        !string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase)
-        && PathIsUnderDirectory(fullPath, root))) {
-        throw new InvalidOperationException(
-          "The Vibeshine install folder must be a child folder beneath Program Files.");
-      }
-
-      var current = fullPath;
-      var aclChecksRemaining = Directory.Exists(fullPath) ? 2 : 1;
-      while (!string.IsNullOrWhiteSpace(current)) {
-        if (Directory.Exists(current)) {
-          var info = new DirectoryInfo(current);
-          info.Refresh();
-          if ((info.Attributes & FileAttributes.ReparsePoint) != 0) {
-            throw new InvalidOperationException(
-              "The install folder or one of its parent folders is a reparse point. "
-              + "Choose a direct local path so the installer can secure it safely.");
-          }
-          if (aclChecksRemaining > 0) {
-            RejectUntrustedWritableInstallAncestor(info);
-            aclChecksRemaining--;
-          }
-        }
-        var parent = Path.GetDirectoryName(current);
-        if (string.IsNullOrWhiteSpace(parent)
-            || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase)) break;
-        current = parent;
-      }
-
       if (!Directory.Exists(fullPath)) return fullPath;
 
-      var pending = new Stack<string>();
-      pending.Push(fullPath);
-      while (pending.Count > 0) {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(pending.Pop())) {
-          var attributes = File.GetAttributes(entry);
-          if ((attributes & FileAttributes.ReparsePoint) != 0) {
-            throw new InvalidOperationException(
-              "The install folder contains a reparse point. Remove it or choose an empty folder.");
-          }
-          if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
+      // Installing replaces same-named files, and migration and factory reset act
+      // on generic names like credentials and covers, so this would damage that app.
+      try {
+        if (Directory.EnumerateFileSystemEntries(fullPath).Any()
+            && !IsRegisteredInstallRoot(fullPath)
+            && !IsProductFolder(fullPath)) {
+          throw new InvalidOperationException(
+            "The selected install folder contains files from another application. "
+            + "Choose a new empty folder so its files are not damaged.");
         }
-      }
-
-      if (Directory.EnumerateFileSystemEntries(fullPath).Any()
-          && !IsRegisteredInstallRoot(fullPath)) {
-        throw new InvalidOperationException(
-          "The selected install folder is not empty and is not the registered Vibeshine or Sunshine install folder. "
-          + "Choose a new empty folder so unrelated files are never modified.");
+      } catch (UnauthorizedAccessException) {
+        // Being unable to list the folder is not evidence that it is someone else's.
+      } catch (IOException) {
       }
       return fullPath;
-    }
-
-    private static void RejectUntrustedWritableInstallAncestor(DirectoryInfo directory) {
-      var security = directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-      var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
-      if (owner != null && !IsTrustedInstallRootPrincipal(owner)) {
-        throw new InvalidOperationException(
-          "The install folder or one of its parent folders is owned by an untrusted account: " + directory.FullName);
-      }
-
-      // Use only primitive mutation bits. Composite Write/Modify/FullControl
-      // include read/synchronize bits, so testing them by overlap rejects a
-      // normal Users RX ACE.
-      const FileSystemRights unsafeRights = FileSystemRights.WriteData
-        | FileSystemRights.AppendData
-        | FileSystemRights.WriteExtendedAttributes
-        | FileSystemRights.WriteAttributes
-        | FileSystemRights.Delete
-        | FileSystemRights.DeleteSubdirectoriesAndFiles
-        | FileSystemRights.ChangePermissions
-        | FileSystemRights.TakeOwnership;
-      foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
-        var sid = rule.IdentityReference as SecurityIdentifier;
-        if (rule.AccessControlType == AccessControlType.Allow
-            && (rule.FileSystemRights & unsafeRights) != 0
-            && sid != null
-            && !IsTrustedInstallRootPrincipal(sid)) {
-          throw new InvalidOperationException(
-            "The install folder or one of its parent folders grants write access to an untrusted account: "
-            + directory.FullName);
-        }
-      }
-    }
-
-    private static bool IsTrustedInstallRootPrincipal(SecurityIdentifier sid) {
-      if (sid == null) return false;
-      return sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
-        || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
-        || sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid)
-        || string.Equals(
-          sid.Value,
-          "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-          StringComparison.Ordinal);
     }
 
     private static bool IsRegisteredInstallRoot(string installRoot) {
@@ -2696,6 +2615,20 @@ namespace VibeshineInstaller {
             && string.Equals(normalized, installRoot, StringComparison.OrdinalIgnoreCase)) return true;
       }
       return false;
+    }
+
+    // Uninstalling keeps config and user files, and a failed upgrade can leave more
+    // behind. Those are this product's own leftovers, not another application's. A
+    // matching name only counts inside Program Files, where nothing else would use it.
+    private static bool IsProductFolder(string installRoot) {
+      if (File.Exists(Path.Combine(installRoot, "sunshine.exe"))
+          || File.Exists(Path.Combine(installRoot, "config", "sunshine.conf"))) return true;
+      if (!new[] { "Sunshine", "Vibeshine", "Apollo", "Vibepollo" }.Contains(Path.GetFileName(installRoot), StringComparer.OrdinalIgnoreCase)) return false;
+      return new[] {
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        Environment.GetEnvironmentVariable("ProgramW6432")
+      }.Any(root => !string.IsNullOrWhiteSpace(root) && PathIsUnderDirectory(installRoot, root));
     }
 
     public static bool IsSunshineVirtualDisplayDriverEnabledInConfiguration(string installDirectory) {
@@ -3001,7 +2934,9 @@ namespace VibeshineInstaller {
           && isLiveMsi(candidate.ProductCode)).ToList();
         if (matches.Select(candidate => NormalizeProductCode(candidate.ProductCode))
             .Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1) {
-          throw new InvalidOperationException("Multiple live MSI products claim the installation at " + root + ". No changes were made.");
+          // Each of those products is handled on its own row, so only this
+          // ambiguous front-end entry and its uninstall command are dropped.
+          continue;
         }
         resolved.Add(matches.Count == 0 ? product : matches[0]);
       }
@@ -3630,6 +3565,15 @@ namespace VibeshineInstaller {
     [DllImport("msi.dll", CharSet = CharSet.Unicode)]
     private static extern uint MsiGetProperty(IntPtr hInstall, string szName, StringBuilder szValueBuf, ref uint pchValueBuf);
 
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiSetProperty(IntPtr hInstall, string name, string value);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiDoAction(IntPtr hInstall, string action);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiSetInternalUI(uint level, IntPtr window);
+
     [DllImport("msi.dll")]
     private static extern uint MsiCloseHandle(IntPtr hAny);
 
@@ -3684,6 +3628,206 @@ namespace VibeshineInstaller {
       }
     }
 
+    // Run only costing and the incoming package's read-only native guard.
+    // Never execute INSTALL or a sequence here: the working host must remain
+    // intact until its replacement has accepted the destination and old roots.
+    private static InstallerResult PreflightIncomingMsi(string msiPath, string installDirectory, string logPhase) {
+      var logPath = BuildLogPath(logPhase);
+      IntPtr package = IntPtr.Zero;
+      uint previousUiLevel = 0;
+      try {
+        ValidateMsiPayloadImmediatelyBeforeExecution(new[] { "/i", msiPath });
+        // Preflight reports through InstallerResult; never leave a hidden MSI
+        // error dialog waiting for input behind the bootstrapper.
+        previousUiLevel = MsiSetInternalUI(2, IntPtr.Zero); // INSTALLUILEVEL_NONE
+        // IGNOREMACHINESTATE prohibits DLL custom actions and would silently
+        // make this preflight unusable. Use an ordinary, state-aware session.
+        var code = MsiOpenPackageEx(msiPath, 0, out package);
+        if (code != MsiErrorSuccess || package == IntPtr.Zero)
+          throw new InvalidOperationException("Opening the incoming MSI failed (Windows Installer " + code + ").");
+        if (!string.IsNullOrWhiteSpace(installDirectory)) {
+          code = MsiSetProperty(package, "INSTALL_ROOT", installDirectory);
+          if (code != MsiErrorSuccess)
+            throw new InvalidOperationException("Setting the install folder failed (Windows Installer " + code + ").");
+        }
+        // Include competing roots even though the later install skips their
+        // removal after our bootstrapper has handled it. Clear uninstall mode.
+        foreach (var property in new[] { "REMOVE", "SKIP_REMOVE_CONFLICTING_PRODUCTS", "SUPPRESSMSGBOXES" }) {
+          code = MsiSetProperty(package, property, property == "REMOVE" ? "" : property == "SUPPRESSMSGBOXES" ? "1" : "0");
+          if (code != MsiErrorSuccess)
+            throw new InvalidOperationException("Setting preflight policy failed (Windows Installer " + code + ").");
+        }
+        foreach (var action in new[] { "CostInitialize", "FileCost", "CostFinalize", "ValidateInstallRootPreview" }) {
+          code = MsiDoAction(package, action);
+          AppendInstallerLogMessage(logPath, "Incoming MSI preflight: " + action + " returned " + code + ".");
+          if (code != MsiErrorSuccess) {
+            var detail = ReadMsiProperty(package, "VIBESHINE_INSTALL_ROOT_ERROR");
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(detail)
+              ? action + " failed (Windows Installer " + code + ")."
+              : detail);
+          }
+        }
+        var warnings = (ReadMsiProperty(package, "VIBESHINE_INSTALL_ROOT_WARNINGS") ?? "")
+          .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
+        foreach (var warning in warnings) AppendInstallerLogMessage(logPath, "INSTALL_ROOT_WARNING: " + warning);
+        return new InstallerResult { Operation = InstallerOperation.Install, ExitCode = 0, LogPath = logPath, ComponentFailures = warnings };
+      } catch (Exception ex) {
+        AppendInstallerLogMessage(logPath, "Replacement stopped before uninstall: " + ex.Message);
+        return new InstallerResult {
+          Operation = InstallerOperation.Install,
+          ExitCode = 1603,
+          LogPath = logPath,
+          Message = "The installer stopped before making any changes. The existing installation has not been removed. " + ex.Message
+        };
+      } finally {
+        if (package != IntPtr.Zero) MsiCloseHandle(package);
+        if (previousUiLevel != 0) MsiSetInternalUI(previousUiLevel, IntPtr.Zero);
+      }
+    }
+
+    // Builds 2.0.2 through the 2.0.5 nightlies run a strict guard during their own
+    // removal, and a cached MSI cannot be changed. It rejects things like a
+    // user-owned image, so fix those first or the upgrade would fail for nothing.
+    private static void ClearPreviousGuardObstacles(string logPath) {
+      try {
+        var roots = GetInstalledProductRegistrations(true)
+          .Where(product => !product.IsPerUser && product.Version != null
+            && product.Version.Major == 2 && product.Version.Minor == 0
+            && product.Version.Build >= 200 && product.Version.Build <= 590)
+          .Select(product => NormalizePath(product.InstallLocation))
+          .Where(root => !string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+          .Distinct(StringComparer.OrdinalIgnoreCase)
+          .ToList();
+        foreach (var root in roots) ClearPreviousGuardObstacles(root, logPath);
+      } catch (Exception ex) {
+        AppendInstallerLogMessage(logPath, "Previous guard cleanup skipped: " + ex.Message);
+      }
+    }
+
+    private static void ClearPreviousGuardObstacles(string root, string logPath) {
+      // A registered folder can itself be a link. Its target is not ours to change.
+      if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) {
+        AppendInstallerLogMessage(logPath, "Previous guard cleanup skipped because the install folder is a link: " + root);
+        return;
+      }
+      var entries = new List<string> { root };
+      var pending = new Stack<string>();
+      pending.Push(root);
+      while (pending.Count > 0) {
+        foreach (var entry in Directory.GetFileSystemEntries(pending.Pop())) {
+          var attributes = File.GetAttributes(entry);
+          // The old guard refuses links anyway, and Windows can carry a folder's
+          // permission change through one, so leave this tree exactly as it is.
+          if ((attributes & FileAttributes.ReparsePoint) != 0) {
+            AppendInstallerLogMessage(logPath, "Previous guard cleanup skipped because of a link: " + entry);
+            return;
+          }
+          // Saving a folder's permissions updates files inside it, and a hardlink's
+          // other names may live outside this tree, so this must be settled up front.
+          if ((attributes & FileAttributes.Directory) == 0 && HasOtherHardLinks(entry)) {
+            AppendInstallerLogMessage(logPath, "Previous guard cleanup skipped because of a hardlink: " + entry);
+            return;
+          }
+          entries.Add(entry);
+          if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
+        }
+      }
+      var cleared = 0;
+      foreach (var entry in entries) {
+        try {
+          const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner;
+          var isDirectory = Directory.Exists(entry);
+          Func<FileSystemSecurity> read;
+          Action<FileSystemSecurity> write;
+          if (isDirectory) {
+            var directory = new DirectoryInfo(entry);
+            read = () => directory.GetAccessControl(sections);
+            write = security => directory.SetAccessControl((DirectorySecurity)security);
+          } else {
+            var file = new FileInfo(entry);
+            read = () => file.GetAccessControl(sections);
+            write = security => file.SetAccessControl((FileSecurity)security);
+          }
+          if (SatisfyPreviousGuard(read, write, isDirectory)) cleared++;
+        } catch (Exception ex) {
+          AppendInstallerLogMessage(logPath, "Previous guard cleanup could not update " + entry + ": " + ex.Message);
+        }
+      }
+      AppendInstallerLogMessage(logPath, "Previous guard cleanup updated " + cleared + " entries under " + root + ".");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation {
+      public uint FileAttributes;
+      public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, LastAccessTime, LastWriteTime;
+      public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out ByHandleFileInformation information);
+
+    // A file that cannot be inspected counts as not linked: skipping the whole tree
+    // over one busy file would bring back the failed upgrade this cleanup prevents.
+    private static bool HasOtherHardLinks(string path) {
+      try {
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+          ByHandleFileInformation information;
+          return GetFileInformationByHandle(stream.SafeFileHandle, out information) && information.NumberOfLinks > 1;
+        }
+      } catch (IOException) {
+        return false;
+      } catch (UnauthorizedAccessException) {
+        return false;
+      }
+    }
+
+    private static bool PreviousGuardTrusts(SecurityIdentifier sid) {
+      return sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+        || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+        || string.Equals(sid.Value, "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", StringComparison.Ordinal);
+    }
+
+    private static bool IsRejectedByPreviousGuard(FileSystemAccessRule rule) {
+      // Delete, write and control rights, including generic all and generic write.
+      const int rejectedRights = 0x10000 | 0x40 | 0x40000 | 0x80000 | 0x2 | 0x4 | 0x10 | 0x100 | 0x10000000 | 0x40000000;
+      var account = (SecurityIdentifier)rule.IdentityReference;
+      return rule.AccessControlType == AccessControlType.Allow
+        && ((int)rule.FileSystemRights & rejectedRights) != 0
+        && !PreviousGuardTrusts(account)
+        && !(rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) && account.IsWellKnown(WellKnownSidType.CreatorOwnerSid));
+    }
+
+    private static bool SatisfyPreviousGuard(Func<FileSystemSecurity> read, Action<FileSystemSecurity> write, bool directory) {
+      var changed = false;
+      var security = read();
+      var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+      if (owner == null || !PreviousGuardTrusts(owner)) {
+        security.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        write(security);
+        changed = true;
+      }
+      if (!security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(IsRejectedByPreviousGuard)) {
+        return changed;
+      }
+      // Inherited entries cannot be edited, and they only become explicit once
+      // protection has been saved and the descriptor read back.
+      security = read();
+      security.SetAccessRuleProtection(true, true);
+      write(security);
+      security = read();
+      foreach (var rule in security.GetAccessRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Where(IsRejectedByPreviousGuard).ToList()) {
+        security.RemoveAccessRuleSpecific(rule);
+        security.AddAccessRule(new FileSystemAccessRule(rule.IdentityReference, FileSystemRights.ReadAndExecute, rule.InheritanceFlags, rule.PropagationFlags, AccessControlType.Allow));
+      }
+      // The service and administrators must keep working if that was all they had.
+      var inherit = directory ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None;
+      foreach (var type in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid }) {
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(type, null), FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+      }
+      write(security);
+      return true;
+    }
+
     public static InstallerResult RunInteractiveInstall(
       InstallerArguments arguments,
       string installDirectory,
@@ -3692,15 +3836,6 @@ namespace VibeshineInstaller {
       bool installUsbIpTransport,
       bool saveInstallLogs,
       bool allowSelfElevation = true) {
-      try {
-        installDirectory = ValidateInstallRootPath(installDirectory);
-      } catch (Exception ex) {
-        return new InstallerResult {
-          Operation = InstallerOperation.Install,
-          ExitCode = 1603,
-          Message = "The install folder is not safe to use: " + ex.Message
-        };
-      }
       if (allowSelfElevation && !IsProcessElevated()) {
         return RunElevatedBootstrapperInstall(
           arguments,
@@ -3709,6 +3844,17 @@ namespace VibeshineInstaller {
           installVirtualGamepadDriver,
           installUsbIpTransport,
           saveInstallLogs);
+      }
+
+      try {
+        installDirectory = ValidateInstallRootPath(installDirectory);
+      } catch (Exception ex) {
+        var validationLog = BuildLogPath("install_path_validation");
+        var detail = "This install folder cannot be used: " + ex.Message + " Path: " + installDirectory;
+        AppendInstallerLogMessage(validationLog, detail);
+        return new InstallerResult {
+          Operation = InstallerOperation.Install, ExitCode = 1603, LogPath = validationLog, Message = detail
+        };
       }
 
       SweepStaleInstallerRecoveryDirectories();
@@ -3723,6 +3869,10 @@ namespace VibeshineInstaller {
           Message = "The installer could not resolve a valid MSI payload: " + ex.Message
         };
       }
+      var preflight = PreflightIncomingMsi(msiPath, installDirectory, "install_preflight");
+      if (!preflight.Succeeded) return preflight;
+      ClearPreviousGuardObstacles(preflight.LogPath);
+
       var recoveryDetails = new List<string>();
       StashedVibeshinePayload stashedPreviousPayload = null;
       StashedVibeshinePayload competingSourceStash;
@@ -3880,6 +4030,7 @@ namespace VibeshineInstaller {
         }
       }
 
+      ApplyPreflightWarnings(installResult, preflight);
       AppendRecoveryDetails(installResult, recoveryDetails);
       return ApplyStashedPayloadRecovery(installResult, stashedPreviousPayload, "install_restore_previous");
     }
@@ -5941,6 +6092,7 @@ namespace VibeshineInstaller {
       }
 
       SweepStaleInstallerRecoveryDirectories();
+      ClearPreviousGuardObstacles(BuildLogPath("uninstall_guard_cleanup"));
 
       var uninstallResult = UninstallInstalledProducts(
         "uninstall",
@@ -6002,21 +6154,37 @@ namespace VibeshineInstaller {
       var isInstallOperation = IsMsiInstallOperation(cliArgs);
       var isUninstallOperation = IsMsiUninstallOperation(cliArgs);
       PreserveCliInstallDirectory(cliArgs);
-      string installRootFailure;
-      if (isInstallOperation && !TryNormalizeAndValidateCliInstallRoot(cliArgs, out installRootFailure)) {
-        return new InstallerResult {
-          Operation = InstallerOperation.Install,
-          ExitCode = 1603,
-          Message = installRootFailure
-        };
-      }
-      var cliUninstallRecoveryProduct = isUninstallOperation
-        ? TryResolveCliMsiUninstallRecoveryProduct(cliArgs)
-        : null;
       if (!IsProcessElevated() && (isInstallOperation || isUninstallOperation)) {
         return RunElevatedBootstrapperCli(arguments, cliArgs);
       }
-
+      string installRootFailure;
+      if (isInstallOperation && !TryNormalizeAndValidateCliInstallRoot(cliArgs, out installRootFailure)) {
+        var validationLog = BuildLogPath("cli_path_validation");
+        installRootFailure += " Path: " + GetPropertyValue(cliArgs, "INSTALL_ROOT");
+        AppendInstallerLogMessage(validationLog, installRootFailure);
+        return new InstallerResult {
+          Operation = InstallerOperation.Install, ExitCode = 1603, LogPath = validationLog, Message = installRootFailure
+        };
+      }
+      InstallerResult preflight = null;
+      if (isInstallOperation) {
+        // MSI transforms/patches can change the directory or guard after a
+        // plain-package preview. Do not remove a working host on that basis.
+        if (HasProperty(cliArgs, "TRANSFORMS") || HasProperty(cliArgs, "PATCH")) {
+          return new InstallerResult {
+            Operation = InstallerOperation.Install, ExitCode = 1603,
+            Message = "Bootstrapper replacement with MSI transforms or patches is not supported. The existing installation has not been removed."
+          };
+        }
+        preflight = PreflightIncomingMsi(GetMsiPathArgument(cliArgs),
+          GetPropertyValue(cliArgs, "INSTALL_ROOT"), "cli_preflight");
+        if (!preflight.Succeeded) return preflight;
+        ClearPreviousGuardObstacles(preflight.LogPath);
+      }
+      if (isUninstallOperation) ClearPreviousGuardObstacles(BuildLogPath("cli_uninstall_guard_cleanup"));
+      var cliUninstallRecoveryProduct = isUninstallOperation
+        ? TryResolveCliMsiUninstallRecoveryProduct(cliArgs)
+        : null;
       if (!HasRestartBehavior(cliArgs)) {
         cliArgs.Add("/norestart");
       }
@@ -6290,8 +6458,20 @@ namespace VibeshineInstaller {
           cliResult.Message += " Component warnings: " + string.Join(" ", componentWarnings);
         }
       }
+      ApplyPreflightWarnings(cliResult, preflight);
       AppendRecoveryDetails(cliResult, recoveryDetails);
       return ApplyStashedPayloadRecovery(cliResult, stashedPreviousPayload, "cli_restore_previous");
+    }
+
+    private static void ApplyPreflightWarnings(InstallerResult result, InstallerResult preflight) {
+      if (result == null || preflight == null || preflight.ComponentFailures == null) return;
+      if (result.ComponentFailures == null) result.ComponentFailures = new List<string>();
+      foreach (var warning in preflight.ComponentFailures) {
+        if (!result.ComponentFailures.Contains(warning)) result.ComponentFailures.Add(warning);
+        AppendInstallerLogMessage(result.LogPath, "INSTALL_ROOT_WARNING: " + warning);
+      }
+      if (preflight.ComponentFailures.Count > 0)
+        result.Message += " Install-folder warnings: " + string.Join(" ", preflight.ComponentFailures);
     }
 
     private static void PreserveCliInstallDirectory(List<string> cliArgs) {
@@ -6317,7 +6497,7 @@ namespace VibeshineInstaller {
         failureMessage = "The INSTALL_ROOT property could not be normalized.";
         return false;
       } catch (Exception ex) {
-        failureMessage = "The INSTALL_ROOT property is not safe to use: " + ex.Message;
+        failureMessage = "The INSTALL_ROOT folder cannot be used: " + ex.Message;
         return false;
       }
     }
@@ -6666,10 +6846,11 @@ namespace VibeshineInstaller {
       }
       foreach (var product in GetInstalledProductRegistrations(false).Where(item => item.Kind == InstalledProductKind.Vibeshine
         || item.Kind == InstalledProductKind.Vibepollo)) {
-        // Keep protection for per-user, genuine generic/legacy, advertised,
-        // other-user and unreadable registrations. Only a definitively absent
-        // Windows Installer product may be treated as a stale ARP row.
-        if (product.IsPerUser) return true;
+        // Keep protection for genuine generic/legacy, advertised, other-user and
+        // unreadable registrations. Only a definitively absent Windows Installer
+        // product may be treated as a stale ARP row. Per-user rows are skipped during
+        // replacement, so one must not also cost the removed product its rollback.
+        if (product.IsPerUser) continue;
         var msiShaped = product.IsWindowsInstaller || FindKnownMsiSourceRelease(product.ProductCode) != null
           || CommandTargetsMsiexec(product.UninstallString) || CommandTargetsMsiexec(product.QuietUninstallString);
         if (!msiShaped || !LooksLikeProductCode(NormalizeProductCode(product.ProductCode))) return true;
@@ -6866,36 +7047,37 @@ namespace VibeshineInstaller {
         };
       }
 
-      // Preflight every known identity before dispatching any competing
-      // uninstaller. Inventory order must not remove another product before
-      // a later catalogued row reveals ambiguous ownership or bad metadata.
+      // This dispatcher runs after self-elevation, so a command from a user-writable
+      // registry hive must never run here. Skip it rather than stop the install.
+      var skippedLog = BuildLogPath(logPhase + "_skipped");
+      foreach (var perUserProduct in installedProducts.Where(product => product.IsPerUser)) {
+        AppendInstallerLogMessage(skippedLog, "Left a per-user installation in place: " + perUserProduct.DisplayName);
+      }
+      installedProducts.RemoveAll(product => product.IsPerUser);
+
       var knownSources = new Dictionary<string, StashedVibeshinePayload>(StringComparer.OrdinalIgnoreCase);
+      var mismatched = new List<InstalledProductInfo>();
       foreach (var product in installedProducts) {
         var commandTarget = FindKnownMsiSourceInCommand(product.QuietUninstallString)
           ?? FindKnownMsiSourceInCommand(product.UninstallString);
         if (commandTarget != null && !string.Equals(NormalizeProductCode(product.ProductCode), commandTarget.Identity.ProductCode, StringComparison.OrdinalIgnoreCase)) {
-          var failureLog = BuildLogPath(logPhase + "_remove");
-          return new InstallerResult {
-            Operation = InstallerOperation.Uninstall, ExitCode = 1612, LogPath = failureLog,
-            Message = "Replacement stopped: a registered uninstall command names the known MSI without a matching product identity.",
-            ProductCode = product.ProductCode, ProductKind = product.Kind, ProductDisplayName = product.DisplayName
-          };
+          AppendInstallerLogMessage(skippedLog, "Skipped an uninstall command that names another product: " + product.DisplayName);
+          mismatched.Add(product);
+          continue;
         }
         var productCode = NormalizeProductCode(product.ProductCode);
         if (FindKnownMsiSourceRelease(productCode) != null && !knownSources.ContainsKey(productCode)) {
           var preservationLog = BuildLogPath(logPhase + "_remove");
           StashedVibeshinePayload fullSourceStash;
           if (!TryPreserveKnownMsiSourceBeforeReplacement(product, preservationLog, out fullSourceStash)) {
-            return new InstallerResult {
-              Operation = InstallerOperation.Uninstall, ExitCode = 1612, LogPath = preservationLog,
-              Message = "Replacement stopped before uninstall because the verified MSI identity, original source or rollback payload was unavailable.",
-              ProductCode = product.ProductCode, ProductKind = product.Kind, ProductDisplayName = product.DisplayName
-            };
+            AppendInstallerLogMessage(preservationLog, "Continuing without a rollback copy of " + product.DisplayName);
+            continue;
           }
           AdoptStashedPayload(ref stashedSource, fullSourceStash);
           knownSources.Add(productCode, fullSourceStash);
         }
       }
+      installedProducts.RemoveAll(mismatched.Contains);
 
       var finalCode = 0;
       var lastLogPath = string.Empty;
@@ -6905,6 +7087,10 @@ namespace VibeshineInstaller {
         StashedVibeshinePayload knownSource;
         if (knownSources.TryGetValue(NormalizeProductCode(product.ProductCode), out knownSource)) {
           product = CreateKnownMsiProductView(product, knownSource.InstallLocation);
+        } else if (FindKnownMsiSourceRelease(product.ProductCode) != null) {
+          // No rollback copy, but its identity still means removal goes through
+          // Windows Installer and never through a command read from the registry.
+          product = CreateKnownMsiProductView(product, product.InstallLocation);
         }
         if (!CanUninstallProduct(product)) {
           // Stale ARP entry with no usable uninstall command — skip rather
@@ -6962,10 +7148,8 @@ namespace VibeshineInstaller {
             ScheduleSelfDeleteAndEmptyInstallRootCleanup(product.InstallLocation, logPath);
           }
         } else {
-          // Never elevate non-MSI uninstall commands sourced from HKCU since
-          // those registry values are user-writable and could be tampered with.
-          var allowElevation = requestElevationIfNeeded && !product.IsPerUser;
-          code = RunUninstallCommand(product, hiddenWindow, allowElevation);
+          // Per-user commands were rejected before any uninstall side effect.
+          code = RunUninstallCommand(product, hiddenWindow, requestElevationIfNeeded);
         }
 
         if (code == 3010) {
@@ -7222,6 +7406,7 @@ namespace VibeshineInstaller {
           "sunshine_state.json",
           "sunshine_state.json.bak",
           "vibeshine_state.json",
+          "vibeshine_state.json.bak",
           "virtual_display_cache.json",
           "nvprefs_undo.json",
           "sunshine_playnite.log",
@@ -7957,6 +8142,17 @@ namespace VibeshineInstaller {
 
       try {
         var lines = File.ReadAllLines(installLogPath);
+        if (lines.Any(line => line.IndexOf("CustomAction InstallBundledDrivers returned actual error code", StringComparison.OrdinalIgnoreCase) >= 0)) {
+          failures.Add("Bundled driver setup did not complete. See the driver action details in the installation log.");
+        }
+        foreach (var line in lines) {
+          const string marker = "INSTALL_ROOT_WARNING: ";
+          var index = line.IndexOf(marker, StringComparison.Ordinal);
+          if (index >= 0) {
+            var warning = line.Substring(index + marker.Length).Trim();
+            if (!failures.Contains(warning)) failures.Add(warning);
+          }
+        }
         foreach (var displayAction in new[] { "InstallVirtualDisplayDriver", "InstallSudovda" }) {
           var displayLines = GetDisplayDriverLogLines(lines, displayAction, installVirtualDisplayDriver);
           var virtualDisplayDriverFailed = displayLines.Any(line =>
@@ -8000,6 +8196,14 @@ namespace VibeshineInstaller {
           if (!string.IsNullOrWhiteSpace(detail)) {
             failures.Add("Gamepad driver detail: " + detail);
           }
+        }
+
+        var mapperWarning = lines.FirstOrDefault(line => !string.IsNullOrWhiteSpace(line)
+          && line.IndexOf("VIRTUAL_MOUSE_MAPPER_WARNING:", StringComparison.OrdinalIgnoreCase) >= 0);
+        if (mapperWarning != null) {
+          var marker = "VIRTUAL_MOUSE_MAPPER_WARNING:";
+          failures.Add("Ordered virtual mouse mapper unavailable. Base gamepad setup was handled independently.");
+          failures.Add("Mouse mapper detail: " + mapperWarning.Substring(mapperWarning.IndexOf(marker, StringComparison.OrdinalIgnoreCase) + marker.Length).Trim());
         }
 
         var usbIpTransportFailed = lines.Any(line =>
@@ -8630,8 +8834,18 @@ namespace VibeshineInstaller {
       }
 
       var message = operationName + " failed (error " + exitCode + ").";
-      if (exitCode == 1603) {
-        message += " A fatal error occurred during installation. Ensure no Vibeshine processes are running and try again.";
+      string guardError = null;
+      try {
+        if (!string.IsNullOrWhiteSpace(logPath) && File.Exists(logPath)) {
+          const string marker = "INSTALL_ROOT_ERROR: ";
+          var line = File.ReadLines(logPath).LastOrDefault(value => value.Contains(marker));
+          if (line != null) guardError = line.Substring(line.IndexOf(marker, StringComparison.Ordinal) + marker.Length).Trim();
+        }
+      } catch { }
+      if (!string.IsNullOrWhiteSpace(guardError)) {
+        message += " " + guardError;
+      } else if (exitCode == 1603) {
+        message += " Windows Installer reported a fatal error. Use Save logs to retain the failed action and error details.";
       } else if (exitCode == 1618) {
         message += " Another installation is already in progress. Wait for it to finish, then try again.";
       } else if (exitCode == 1602) {
