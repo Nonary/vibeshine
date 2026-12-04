@@ -571,15 +571,9 @@ namespace pyrowave::d3d11 {
       // Pin the exact interface before acquiring, including exception unwind.
       capture_mutex_guard_t capture_guard(blank ? nullptr : source.mutex);
 #ifdef SUNSHINE_PYROWAVE_D3D12_CONVERSION
-      d3d12_conversion_t::capture_e capture_preparation = d3d12_conversion_t::capture_e::ready;
-      if (d3d12_conversion) {
-        capture_preparation = d3d12_conversion->prepare_capture(source, capture_guard);
-        if (capture_preparation == d3d12_conversion_t::capture_e::busy) {
-          return result_e::skipped;
-        }
-        if (capture_preparation == d3d12_conversion_t::capture_e::failed) {
-          return result_e::failed;
-        }
+      if (d3d12_conversion &&
+          d3d12_conversion->prepare_capture(source, capture_guard) != d3d12_conversion_t::capture_e::ready) {
+        return result_e::failed;
       }
 #endif
 
@@ -636,8 +630,7 @@ namespace pyrowave::d3d11 {
       ID3D11Buffer *cbs[] = {color_matrix.Get(), sdr_to_pq_params.Get(), params.Get()};
 #ifdef SUNSHINE_PYROWAVE_D3D12_CONVERSION
       bool d3d12_fallback = false;
-      if (d3d12_conversion && capture_preparation == d3d12_conversion_t::capture_e::ready &&
-          d3d12_conversion->using_conversion()) {
+      if (d3d12_conversion && d3d12_conversion->using_conversion()) {
         d3d12_conversion_t::result_e result = d3d12_conversion_t::result_e::failed;
         try {
           result = d3d12_conversion->convert(source, &last_params, convert_value + 1);

@@ -105,8 +105,11 @@ The production PyroWave caller binds original and opened resources through
 `open_image()`'s capture-texture cache key and `encoder_texture_handle`; the
 generic source record does not prove that relationship for arbitrary callers.
 The per-LUID gate serializes same-adapter capture, conversion, and fallback
-release. Contention skips a frame. Unsupported D3D12 preparation keeps the
-acquired lease in the sink through D3D11 dispatch and unbind, then releases it
+release. A competing session waits at the gate before acquiring its capture
+mutex and rechecks quarantine and poison after entering. This can add latency
+while another session waits for its conversion fence. Unsupported D3D12
+preparation keeps the acquired lease in the sink through D3D11 dispatch and
+unbind, then releases it
 before signaling or flushing the output. A failed release is attempted once,
 returns a failed frame before output publication, retains the exact disarmed
 mutex plus all source/fallback owners, and permanently poisons that full LUID.

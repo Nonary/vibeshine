@@ -747,11 +747,12 @@ namespace pyrowave::d3d11 {
       return capture_e::failed;
     }
     try {
-      impl->frame_lock = std::unique_lock<std::mutex>(impl->adapter_state->frame_mutex, std::try_to_lock);
+      // Wait before acquiring the texture's keyed mutex. The current frame
+      // may publish quarantine or poison before handing off this gate.
+      impl->frame_lock = std::unique_lock<std::mutex>(impl->adapter_state->frame_mutex);
     } catch (...) {
       return capture_e::failed;
     }
-    if (!impl->frame_lock.owns_lock()) return capture_e::busy;
     if (impl->adapter_state->poisoned.load(std::memory_order_acquire) ||
         impl->adapter_state->blocked.load(std::memory_order_acquire) ||
         impl->release_unknown.load(std::memory_order_acquire) || impl->capture_staged || !impl->capture_guard.empty()) {

@@ -145,7 +145,7 @@ struct context_leaf_t {
 __ACTUAL_CAPTURE_GUARD__
 static std::shared_ptr<const void> retained_capture_owner;
 struct d3d12_conversion_t {
-  enum class capture_e { ready, busy, failed };
+  enum class capture_e { ready, failed };
   enum class result_e { ok, unsupported, failed };
   capture_mutex_guard_t staged_guard;
   std::shared_ptr<const void> capture_owner;
@@ -385,8 +385,9 @@ def main():
     controls = [
         ('omit-unwind-cleanup', body, guard.replace('~capture_mutex_guard_t() { reset(); }', '~capture_mutex_guard_t() {}'), ['pipeline-alloc']),
         ('omit-disarm', body, guard.replace('if (!std::exchange(acquired_, false)) return S_OK;', 'if (!acquired_) return S_OK;'), ['fallback-ok']),
-        ('omit-preacquire-staging', body.replace('capture_preparation = d3d12_conversion->prepare_capture(source, capture_guard);',
-             'capture_preparation = d3d12_conversion_t::capture_e::ready;').replace(
+        ('omit-preacquire-staging', body.replace(
+             'd3d12_conversion->prepare_capture(source, capture_guard) != d3d12_conversion_t::capture_e::ready',
+             'false').replace(
              'if (d3d12_conversion) acquire_mutex = d3d12_conversion->capture_mutex();',
              'if (d3d12_conversion) acquire_mutex = source.mutex;'), guard, ['unsupported-release-failed']),
         ('arm-before-acquire', body.replace('        const HRESULT status = acquire_mutex->AcquireSync(', '        if (d3d12_conversion) d3d12_conversion->arm_capture();\n        const HRESULT status = acquire_mutex->AcquireSync(', 1), guard, ['timeout']),
