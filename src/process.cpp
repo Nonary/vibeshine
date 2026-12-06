@@ -3792,23 +3792,25 @@ namespace proc {
         file_content = ss.str();
       }
 
-      try {
-        json_tree = nlohmann::json::parse(file_content);
-      } catch (...) {
-        // Ignore JSON parsing failures for the supplemental view; property_tree parse below is authoritative.
-        json_tree = nlohmann::json();
-      }
+      json_tree = nlohmann::json::parse(file_content);
 
       {
         std::istringstream in(file_content);
         pt::read_json(in, tree);
       }
 
+      // Both JSON views must refer to the same array. property_tree keeps
+      // duplicate members while nlohmann selects the last one.
+      if (tree.count("apps") != 1 || !catalog::has_apps_array(json_tree)) {
+        BOOST_LOG(warning) << "The apps.json document must have exactly one apps array."sv;
+        return std::nullopt;
+      }
+
       auto &apps_node = tree.get_child("apps"s);
       auto &env_vars = tree.get_child("env"s);
 
       auto this_env = configured_app_environment(env_vars);
-      const auto configured_uuids = configured_app_uuids(this_env, apps_node, json_tree.is_object() ? json_tree.value("apps", nlohmann::json::array()) : nlohmann::json::array());
+      const auto configured_uuids = configured_app_uuids(this_env, apps_node, json_tree.at("apps"));
       std::vector<std::string_view> configured_uuid_views;
       for (const auto &uuid : configured_uuids) configured_uuid_views.push_back(uuid);
 
