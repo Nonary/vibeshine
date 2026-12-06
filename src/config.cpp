@@ -1130,6 +1130,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1656,21 +1657,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -2290,9 +2291,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2383,6 +2385,7 @@ namespace config {
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2411,7 +2414,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2454,6 +2457,7 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
