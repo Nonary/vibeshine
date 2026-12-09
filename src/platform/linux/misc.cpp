@@ -23,6 +23,7 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
+#include <poll.h>
 #include <pwd.h>
 #include <sys/resource.h>  // For setpriority
 #include <sys/socket.h>
@@ -72,6 +73,7 @@
   #include "src/steam_integration.h"
   #include "src/lutris_integration.h"
 #endif
+#include "udp_batch_retry.h"
 #include "vaapi.h"
 #ifdef SUNSHINE_BUILD_STEAMOS
   #include "private_vaapi_environment.h"
@@ -655,8 +657,23 @@ namespace platf {
   }
 
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.allow_fallback = false;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
+
+    udp_batch_retry::retry_t retry;
+    auto send_with_retry = [&](auto attempt) {
+      return retry.send(
+        attempt,
+        [sockfd](auto remaining) {
+          struct pollfd pfd {sockfd, POLLOUT, 0};
+          const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+          return poll(&pfd, 1, static_cast<int>(timeout.count())) == 1 && (pfd.revents & POLLOUT);
+        },
+        [&] { return send_info.send_cancelled && send_info.send_cancelled(); },
+        [] { return std::chrono::steady_clock::now(); }
+      );
+    };
 
     // Convert the target address into a sockaddr
     struct sockaddr_in taddr_v4 = {};
@@ -785,37 +802,23 @@ namespace platf {
           msg.msg_controllen = cmbuflen;
         }
 
-        // This will fail if GSO is not available, so we will fall back to non-GSO if
-        // it's the first sendmsg() call. On subsequent calls, we will treat errors as
-        // actual failures and return to the caller.
-        auto bytes_sent = sendmsg(sockfd, &msg, 0);
+        const auto bytes_sent = send_with_retry([&] { return sendmsg(sockfd, &msg, MSG_DONTWAIT); });
         if (bytes_sent < 0) {
-          // If there's no send buffer space, wait for some to be available
-          if (errno == EAGAIN) {
-            struct pollfd pfd;
-
-            pfd.fd = sockfd;
-            pfd.events = POLLOUT;
-
-            if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
-              break;
-            }
-
-            // Try to send again
-            continue;
+          const auto error = errno;
+          BOOST_LOG(verbose) << "sendmsg() failed: "sv << error;
+          // An initial GSO rejection can use sendmmsg(). After any packets
+          // were accepted, abort the batch instead of replaying them.
+          if (seg_index == 0 && segs_in_batch > 1 && udp_batch_retry::offload_rejected(error)) {
+            break;
           }
-
-          BOOST_LOG(verbose) << "sendmsg() failed: "sv << errno;
-          break;
+          return false;
         }
 
-        seg_index += bytes_sent / msg_size;
+        seg_index += segs_in_batch;
       }
 
-      // If we sent something, return the status and don't fall back to the non-GSO path.
-      if (seg_index != 0) {
-        return seg_index >= send_info.block_count;
+      if (seg_index == send_info.block_count) {
+        return true;
       }
     }
 #endif
@@ -850,25 +853,11 @@ namespace platf {
       // Call sendmmsg() until all messages are sent
       size_t blocks_sent = 0;
       while (blocks_sent < send_info.block_count) {
-        int msgs_sent = sendmmsg(sockfd, &msgs[blocks_sent], send_info.block_count - blocks_sent, 0);
+        const auto msgs_sent = send_with_retry([&] {
+          return sendmmsg(sockfd, &msgs[blocks_sent], send_info.block_count - blocks_sent, MSG_DONTWAIT);
+        });
         if (msgs_sent < 0) {
-          // If there's no send buffer space, wait for some to be available
-          if (errno == EAGAIN) {
-            struct pollfd pfd;
-
-            pfd.fd = sockfd;
-            pfd.events = POLLOUT;
-
-            if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
-              break;
-            }
-
-            // Try to send again
-            continue;
-          }
-
-          BOOST_LOG(warning) << "sendmmsg() failed: "sv << errno;
+          BOOST_LOG(verbose) << "sendmmsg() failed: "sv << errno;
           return false;
         }
 

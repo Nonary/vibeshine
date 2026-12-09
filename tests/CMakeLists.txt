@@ -1155,6 +1155,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(test_component_linux_steamos_pairing_migration PROPERTIES LABELS "component")
     endif()
     sunshine_register_component(NAME test_component_linux_pipewire_cuda_policy TEST_SOURCE unit/platform/linux/test_pipewire_cuda_policy.cpp)
+    sunshine_register_component(NAME test_component_linux_udp_batch_retry TEST_SOURCE unit/platform/linux/test_udp_batch_retry.cpp)
     pkg_check_modules(TEST_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
     if(TEST_PIPEWIRE_FOUND)
         sunshine_register_component(NAME test_component_linux_pipewire_format
