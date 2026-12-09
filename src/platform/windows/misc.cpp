@@ -1847,8 +1847,8 @@ namespace platf {
   }
 
   namespace {
-    int send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled) {
-      const auto result = udp_send_retry::send(
+    udp_send_retry::result_t send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled) {
+      return udp_send_retry::send(
         [&]() {
           DWORD bytes_sent;
           return WSASendMsg(socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR ? WSAGetLastError() : 0;
@@ -1884,7 +1884,6 @@ namespace platf {
         [&]() { return send_cancelled && send_cancelled(); },
         []() { return std::chrono::steady_clock::now(); }
       );
-      return result.error;
     }
   }  // namespace
 
@@ -1990,20 +1989,19 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto winerr = result.error;
     if (winerr == 0) {
       return true;
+    }
+    if (result.cancelled) {
+      return false;
     }
 
     send_info.allow_fallback = udp_send_retry::offload_fallback_error(
       winerr, send_info.block_count > 1, send_info.header_size + send_info.payload_size, send_info.target_address.is_v6()
     );
-    if (winerr == WSAEINTR) {
-      return false;
-    }
-    // A rejected batch otherwise turns into dozens of individual sends with
-    // no explanation at normal log levels. Bound reporting so an unsupported
-    // offload path cannot spend its send budget flooding the log.
+    // Bound reporting when the segmented send path repeatedly fails.
     thread_local std::chrono::steady_clock::time_point next_failure_log {};
     thread_local std::uint64_t failed_batches = 0;
     ++failed_batches;
@@ -2090,10 +2088,11 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
-    if (winerr == WSAEINTR) {
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    if (result.cancelled) {
       return false;
     }
+    const auto winerr = result.error;
     if (winerr != 0) {
       // A session stuck in a bad state fails every FEC shard of every frame,
       // which used to flood the log with thousands of identical lines and
