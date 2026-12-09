@@ -34,7 +34,8 @@ $boundaryNames = @(
     'Start-Process', 'Get-Service', 'Start-Service', 'Stop-Service', 'Get-Process',
     'Stop-Process', 'Get-CimInstance', 'Test-Path', 'Start-Sleep', 'Invoke-DriverHealthProcess',
     'Install-ExpectedDisplayTrust', 'Undo-DisplayTrustProvisioning', 'Register-VulkanLayer',
-    'Test-DriverPackageRefreshNeeded', 'Test-DeviceNodePresent', 'Wait-DriverStoreMatchesPackagedPayload',
+    'Get-SunshineDeviceHealth', 'Get-InfComponentVersion', 'Test-DeviceNodePresent',
+    'Wait-DriverStoreMatchesPackagedPayload',
     'Write-DriverStorePayloadDiagnostics', 'Initialize-DriverStateRegistryAccess',
     'Get-SunshineDeviceInstanceId', 'Get-SunshineDriverPublishedNames'
 )
@@ -106,7 +107,14 @@ function Start-Sleep { param($Milliseconds) Record 'settle' }
 function Install-ExpectedDisplayTrust { Record 'trust' }
 function Undo-DisplayTrustProvisioning { Record 'undo-trust' }
 function Register-VulkanLayer { Record 'vulkan' }
-function Test-DriverPackageRefreshNeeded { Record 'refresh-query'; return $config.Refresh }
+function Get-InfComponentVersion { param($Path) return [version]'1.6.5.0' }
+function Get-SunshineDeviceHealth {
+    Record 'binding-query'
+    return [pscustomobject]@{
+        Node = if ($config.ActiveVersion) { [pscustomobject]@{ ConfigManagerErrorCode = $config.ProblemCode } } else { $null }
+        Version = if ($config.ActiveVersion) { [version]$config.ActiveVersion } else { $null }
+    }
+}
 function Test-DeviceNodePresent { Record 'node-query'; return $config.Node }
 function Wait-DriverStoreMatchesPackagedPayload {
     param($TimeoutSeconds)
@@ -170,7 +178,8 @@ switch ($config.Entry) {
         param([string]$Name, [hashtable]$Options = @{})
         $config = @{
             RebootAt = ''; FaultAt = ''; TimeoutAt = ''; Pending = $false; BestEffort = $false; Uninstall = $false; Entry = 'install'
-            Probes = @($true); Refresh = $true; Node = $true; StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
+            Probes = @($true); Node = $true; StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
+            ActiveVersion = '1.6.5.0'; ProblemCode = 0
         }
         foreach ($key in $Options.Keys) { $config[$key] = $Options[$key] }
         $configPath = Join-Path $scratch 'case.json'; $resultPath = Join-Path $scratch 'result.json'
@@ -204,42 +213,47 @@ switch ($config.Entry) {
     Check $normal ([Array]::IndexOf($normal.Events, 'stage:1') -lt [Array]::IndexOf($normal.Events, ('stop/' + $serviceBrand + 'Service'))) 'Services stopped before package staging'
     Check $normal ($normal.HostStatus -eq 'Running' -and $normal.BrokerStatus -eq 'Running') 'Normal install did not restore services'
     Check $normal (!$normal.Output.Contains('VIRTUAL_DISPLAY_RESTART_REQUIRED')) 'Healthy install produced a reboot marker'
+    $mixed = Run-Case 'mixed Driver Store with the bundled version bound' @{ StaleQueries = 1 }
+    Check $mixed ($mixed.Code -eq 0 -and $mixed.Events -contains 'binding-query' -and $mixed.Events -contains 'probe:1') 'A mixed store with the expected binding must reach the probe'
+    Check $mixed (!($mixed.Events -match '^(remove|delete|create):')) 'A mixed store triggered device or package replacement'
+    $fresh = Run-Case 'fresh device' @{ Node = $false }
+    Check $fresh ($fresh.Code -eq 0 -and $fresh.Events -contains 'create:1' -and $fresh.Events -contains 'install:2' -and $fresh.Events -contains 'probe:1') 'A fresh device must be created, bound and probed'
+    foreach ($activeVersion in @('', '1.6.4.0', '1.6.6.0')) {
+        $unverified = Run-Case "unverified binding/$activeVersion" @{ ActiveVersion = $activeVersion; BestEffort = $true; StaleQueries = 1 }
+        Check $unverified ($unverified.Code -eq 0 -and !$unverified.Reboot -and $unverified.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'An unverified binding must report optional setup failure'
+        Check $unverified (!($unverified.Events -match '^(probe|remove|delete|create):|^stop/umdf$')) 'An unverified binding triggered runtime recovery'
+        Check $unverified ($unverified.HostStatus -eq 'Running' -and $unverified.BrokerStatus -eq 'Running') 'An unverified binding must restore services'
+    }
+    $disabled = Run-Case 'bound device is disabled' @{ ProblemCode = 22; BestEffort = $true }
+    Check $disabled ($disabled.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING') -and !($disabled.Events -match '^(probe|enable|remove|delete):')) 'A disabled device must be reported and preserved'
+    Check-Reboot (Run-Case 'bound device requires reboot' @{ ProblemCode = 14 }) 'scan:1'
     foreach ($entry in @('health', 'reset', 'runtime', 'packages')) {
         $pending = Run-Case "sticky entry/$entry" @{ Entry = $entry; Pending = $true }
         Check $pending ($pending.Code -eq 0 -and $pending.Reboot -and $pending.Events.Count -eq 0) 'A pending reboot allowed repair or was cleared by an old-driver probe'
     }
     $uninstall = Run-Case 'explicit uninstall package removal preserved' @{ Entry = 'packages'; Pending = $true; Uninstall = $true }
     Check $uninstall (@($uninstall.Events | Where-Object { $_ -match '^delete:' }).Count -eq 4) 'Install deferral changed explicit uninstall package cleanup'
-    # A stage-only 3010 and an install 3010 both take precedence over a healthy
-    # old driver and over an unchanged/mixed on-disk DriverStore observation.
-    foreach ($refresh in @($false, $true)) {
-        foreach ($point in @('stage:1', 'install:1')) {
-            if (!$refresh -and $point -eq 'install:1') { continue }
-            Check-Reboot (Run-Case "old-driver/$refresh/$point" @{ RebootAt = $point; Refresh = $refresh; StaleQueries = 9 }) $point
-        }
+    foreach ($point in @('stage:1', 'install:1', 'scan:1', 'scan:2')) {
+        Check-Reboot (Run-Case "bundled install/$point" @{ RebootAt = $point }) $point
     }
     Check-Reboot (Run-Case 'create requires reboot' @{ Node = $false; RebootAt = 'create:1' }) 'create:1'
     Check-Reboot (Run-Case 'bind new node requires reboot' @{ Node = $false; RebootAt = 'install:2' }) 'install:2'
-    foreach ($point in @('remove:1', 'delete:1', 'delete:2', 'delete:3', 'install:2', 'scan:1', 'scan:2')) {
-        Check-Reboot (Run-Case "restage/$point" @{ RebootAt = $point; StaleQueries = 1 }) $point
+    foreach ($point in @('restart:1', 'scan:3', 'disable:1', 'enable:1', 'scan:4', 'scan:5', 'remove:1', 'delete:1', 'delete:2', 'delete:3', 'create:1', 'install:2', 'install:3', 'scan:6')) {
+        Check-Reboot (Run-Case "health/$point" @{ RebootAt = $point; Probes = @($false) }) $point
     }
-    $restage = Run-Case 'non-reboot removal retry' @{ StaleQueries = 1 }
+    $restage = Run-Case 'non-reboot removal retry' @{ Probes = @($false, $false, $false, $false, $true) }
     Check $restage ($restage.Code -eq 0 -and !$restage.Reboot -and @($restage.Events | Where-Object { $_ -match '^delete:' }).Count -eq 4) 'Non-reboot package removal retry changed'
-    # The equal payload/device route reaches the real health recovery sequence.
-    foreach ($point in @('restart:1', 'scan:1', 'disable:1', 'enable:1', 'scan:2', 'scan:3', 'remove:1', 'delete:1', 'create:1', 'install:1', 'install:2', 'scan:4')) {
-        Check-Reboot (Run-Case "health/$point" @{ Refresh = $false; RebootAt = $point; Probes = @($false) }) $point
-    }
     foreach ($probes in @(@($false, $true), @($false, $false, $true), @($false, $false, $false, $true), @($false, $false, $false, $false, $true))) {
-        $result = Run-Case "recovery stage $($probes.Count)" @{ Refresh = $false; Probes = $probes }
+        $result = Run-Case "recovery stage $($probes.Count)" @{ Probes = $probes }
         Check $result ($result.Code -eq 0 -and !$result.Reboot) 'Non-reboot recovery should still succeed'
     }
-    $unknown = Run-Case 'missing instance recovery' @{ Refresh = $false; Instance = ''; Probes = @($false, $true) }
+    $unknown = Run-Case 'missing instance recovery' @{ Instance = ''; Probes = @($false, $true) }
     Check $unknown ($unknown.Code -eq 0 -and !$unknown.Reboot -and $unknown.Events -contains 'create:1') 'Missing instance should still allow non-reboot clean restaging'
-    foreach ($point in @('restart:1', 'scan:1')) {
-        $recovered = Run-Case "recoverable boundary failure/$point" @{ Refresh = $false; FaultAt = $point; Probes = @($false, $true) }
+    foreach ($point in @('restart:1', 'scan:3')) {
+        $recovered = Run-Case "recoverable boundary failure/$point" @{ FaultAt = $point; Probes = @($false, $true) }
         Check $recovered ($recovered.Code -eq 0 -and !$recovered.Reboot) 'A failed revive step incorrectly blocked a later successful non-reboot probe'
     }
-    $failedRecovery = Run-Case 'exhausted recovery' @{ Refresh = $false; Probes = @($false) }
+    $failedRecovery = Run-Case 'exhausted recovery' @{ Probes = @($false) }
     Check $failedRecovery ($failedRecovery.Code -eq 0 -and $failedRecovery.Reboot -and $failedRecovery.Output.Contains('VIRTUAL_DISPLAY_RESTART_REQUIRED')) 'Failed recovery must report restart required'
     foreach ($bestEffort in @($false, $true)) {
         foreach ($point in @('stage:1', 'install:1')) {

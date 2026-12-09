@@ -1527,35 +1527,6 @@ function Write-DriverStorePayloadDiagnostics {
     }
 }
 
-function Test-DriverPackageRefreshNeeded {
-    $publishedNames = @(Get-SunshineDriverPublishedNames)
-    if ($publishedNames.Count -eq 0) {
-        Write-Host '[SunshineVirtualDisplay] No installed Sunshine virtual display driver package was found; driver install is required.'
-        return $true
-    }
-
-    $currentDllPaths = @(Get-CurrentDriverStoreDllPaths)
-    if ($currentDllPaths.Count -eq 0) {
-        Write-Host '[SunshineVirtualDisplay] No DriverStore Sunshine virtual display DLL was found; driver install is required.'
-        return $true
-    }
-
-    $packagedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash
-    $currentHashes = @(
-        $currentDllPaths |
-            ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash } |
-            Select-Object -Unique
-    )
-
-    if ($currentHashes.Count -eq 1 -and [string]::Equals($currentHashes[0], $packagedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Write-Host '[SunshineVirtualDisplay] Installed driver package already matches packaged driver payload; skipping driver replacement.'
-        return $false
-    }
-
-    Write-Host '[SunshineVirtualDisplay] Packaged driver payload differs from the installed driver package; driver replacement is required.'
-    return $true
-}
-
 function Remove-DriverPackage {
     if ((-not $Uninstall) -and $script:rebootRequired) { return }
     $publishedNames = @(Get-SunshineDriverPublishedNames)
@@ -1772,35 +1743,11 @@ function Install-SunshineVirtualDisplayDriver {
     # Once Windows requests a reboot, only the common completion/service restore
     # path may run. Do not diagnose an old active payload as a failed replacement.
     if ($script:rebootRequired) { return }
-    $driverPackageRefreshNeeded = Test-DriverPackageRefreshNeeded
-    $deviceNodePresent = Test-DeviceNodePresent
     Stop-SunshineForDriverInstall
     Stop-VirtualDisplayBrokerForDriverInstall
 
-    if ((-not $driverPackageRefreshNeeded) -and $deviceNodePresent) {
-        Initialize-DriverStateRegistryAccess
-        Invoke-InstallerHealthCheck
-        return
-    }
-
     Install-DriverPackage
     if ($script:rebootRequired) { return }
-
-    if (-not (Wait-DriverStoreMatchesPackagedPayload)) {
-        Write-Warning '[SunshineVirtualDisplay] Windows retained stale or mixed Sunshine DriverStore payloads; removing Sunshine driver packages before restaging.'
-        Write-DriverStorePayloadDiagnostics
-        Remove-DeviceNode
-        if ($script:rebootRequired) { return }
-        Remove-DriverPackage
-        if ($script:rebootRequired) { return }
-        Install-DriverPackage
-        if ($script:rebootRequired) { return }
-        if (-not (Wait-DriverStoreMatchesPackagedPayload -TimeoutSeconds 10)) {
-            Write-DriverStorePayloadDiagnostics
-            throw '[SunshineVirtualDisplay] DriverStore payload still does not match the packaged driver after clean restaging.'
-        }
-        Write-Host '[SunshineVirtualDisplay] Clean DriverStore restaging replaced the stale driver payload.'
-    }
 
     if (-not (Test-DeviceNodePresent)) {
         Write-Host '[SunshineVirtualDisplay] Creating device node.'
@@ -1812,6 +1759,22 @@ function Install-SunshineVirtualDisplayDriver {
 
     Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
     if ($script:rebootRequired) { return }
+
+    # Old Driver Store packages can coexist with the newly staged package.
+    # Verify the device binding before probing or attempting runtime recovery.
+    $health = Get-SunshineDeviceHealth
+    if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 14) {
+        $script:rebootRequired = $true
+        return
+    }
+    if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 22) {
+        throw '[SunshineVirtualDisplay] The virtual display device is disabled. Enable it explicitly in Device Manager before retrying.'
+    }
+    $target = Get-InfComponentVersion $infPath
+    if (-not $health.Node -or $health.Version -ne $target) {
+        throw "[SunshineVirtualDisplay] Windows did not report a present device bound to component $target. Automatic recovery deferred."
+    }
+
     Restart-SunshineVirtualDisplayRuntime
     if ($script:rebootRequired) { return }
     Initialize-DriverStateRegistryAccess
