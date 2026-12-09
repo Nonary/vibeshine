@@ -1253,8 +1253,12 @@ namespace {
     // Load snapshot from file with compatibility metadata.
     std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(
       const std::filesystem::path &path,
-      display_device::ActiveTopology *raw_topology = nullptr
+      display_device::ActiveTopology *raw_topology = nullptr,
+      bool *missing_baseline_device = nullptr
     ) const {
+      if (missing_baseline_device) {
+        *missing_baseline_device = false;
+      }
       std::error_code ec;
       if (!std::filesystem::exists(path, ec)) {
         return std::nullopt;
@@ -1300,6 +1304,20 @@ namespace {
         *raw_topology = snap.m_topology;
       }
 
+      return filter_loaded_snapshot(
+        {std::move(snap), snapshot_version, has_layout_data, std::move(layout_rotations)},
+        path,
+        missing_baseline_device);
+    }
+
+    std::optional<LoadedSnapshot> filter_loaded_snapshot(
+      LoadedSnapshot loaded,
+      const std::filesystem::path &path,
+      bool *missing_baseline_device
+    ) const {
+      auto &snap = loaded.snapshot;
+      auto &layout_rotations = loaded.layout_rotations;
+
       // Filter snapshot using current exclusion list and currently enumerated devices.
       // Note: `m_display_name` is only populated for active displays in libdisplaydevice, so
       // using it here would incorrectly treat inactive-but-connected monitors as missing.
@@ -1317,6 +1335,7 @@ namespace {
         return out;
       };
       std::set<std::string> valid_devices_norm;
+      std::set<std::string> present_devices_norm;
       std::set<std::string> virtual_devices_norm;
       std::vector<std::string> filtered_out_excluded;
       std::vector<std::string> enumerated_devices;
@@ -1333,6 +1352,7 @@ namespace {
         }
         enumerated_devices.push_back(id);
         auto norm = normalize_device_id(id);
+        present_devices_norm.insert(norm);
         if (is_virtual_display_device(d)) {
           if (is_active_display_device(d)) {
             virtual_devices_norm.insert(std::move(norm));
@@ -1360,13 +1380,6 @@ namespace {
         }
       }
 
-      if (valid_devices_norm.empty()) {
-        BOOST_LOG(warning) << "Snapshot load rejected: no valid devices available for path=" << path.string();
-        BOOST_LOG(debug) << "Snapshot load rejected details: enumerated_devices=[" << join(enumerated_devices)
-                         << "], exclusions=[" << join(exclusions_norm) << "]";
-        return std::nullopt;
-      }
-
       auto is_allowed = [&](const std::string &device_id) {
         const auto norm = normalize_device_id(device_id);
         if (!valid_devices_norm.count(norm)) {
@@ -1379,15 +1392,32 @@ namespace {
       for (const auto &grp : snap.m_topology) {
         std::vector<std::string> filtered_grp;
         for (const auto &device_id : grp) {
-          if (is_allowed(device_id)) {
-            filtered_grp.push_back(device_id);
-          } else if (!exclusions_norm.empty() && exclusions_norm.count(normalize_device_id(device_id))) {
+          const auto norm = normalize_device_id(device_id);
+          if (exclusions_norm.contains(norm)) {
             filtered_out_excluded.push_back(device_id);
+          } else if (valid_devices_norm.contains(norm)) {
+            filtered_grp.push_back(device_id);
+          } else if (!present_devices_norm.contains(norm)) {
+            // An unavailable saved path must not turn a complete desktop
+            // baseline into a different, narrower one.
+            if (missing_baseline_device) {
+              *missing_baseline_device = !snap.m_modes.empty();
+            }
+            BOOST_LOG(warning) << "Snapshot load rejected: baseline device is no longer available: "
+                               << device_id << " for path=" << path.string();
+            return std::nullopt;
           }
         }
         if (!filtered_grp.empty()) {
           filtered_topology.push_back(std::move(filtered_grp));
         }
+      }
+
+      if (valid_devices_norm.empty()) {
+        BOOST_LOG(warning) << "Snapshot load rejected: no valid devices available for path=" << path.string();
+        BOOST_LOG(debug) << "Snapshot load rejected details: enumerated_devices=[" << join(enumerated_devices)
+                         << "], exclusions=[" << join(exclusions_norm) << "]";
+        return std::nullopt;
       }
 
       if (filtered_topology.empty()) {
@@ -1435,7 +1465,7 @@ namespace {
         }
       }
       if (layout_rotations.empty()) {
-        has_layout_data = false;
+        loaded.has_layout_data = false;
       }
       if (!snap.m_primary_device.empty() && !is_allowed(snap.m_primary_device)) {
         snap.m_primary_device.clear();
@@ -1454,11 +1484,6 @@ namespace {
         BOOST_LOG(info) << "Snapshot load: excluded devices filtered from " << path.string() << ": [" << joined << "]";
       }
 
-      LoadedSnapshot loaded;
-      loaded.snapshot = std::move(snap);
-      loaded.snapshot_version = snapshot_version;
-      loaded.has_layout_data = has_layout_data;
-      loaded.layout_rotations = std::move(layout_rotations);
       return loaded;
     }
 
@@ -4100,7 +4125,10 @@ namespace {
           return false;
         }
 
-        if (controller.load_display_settings_snapshot(golden_path)) {
+        bool missing_golden_device = false;
+        const auto golden = controller.load_display_settings_snapshot_with_metadata(
+          golden_path, nullptr, &missing_golden_device);
+        if (golden || missing_golden_device) {
           const auto fallback_count = note_pending_golden_session_fallback();
           BOOST_LOG(info) << "Restore: session fallback applied while golden snapshot remains pending; continuing polling (attempt "
                           << fallback_count << ").";
