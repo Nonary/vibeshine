@@ -52,6 +52,9 @@
   #include "src/platform/windows/frame_limiter_nvcp.h"
   #include "src/platform/windows/misc.h"
   #include "src/platform/windows/playnite_integration.h"
+  #ifdef SUNSHINE_ENABLE_PYROWAVE
+    #include "src/platform/windows/pyrowave_d3d11_core.h"
+  #endif
   #include "src/platform/windows/rtss_integration.h"
   #include "src/platform/windows/startup_encoder_probe_policy.h"
   #include "src/platform/windows/virtual_display.h"
@@ -336,6 +339,12 @@ int main(int argc, char *argv[]) {
   // Avoid searching the PATH in case a user has configured their system insecurely
   // by placing a user-writable directory in the system-wide PATH variable.
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+  #ifdef SUNSHINE_ENABLE_PYROWAVE
+  if (const auto result = pyrowave::d3d11::dispatch_probe_child(argc, argv)) {
+    return *result;
+  }
+  #endif
 
   setlocale(LC_ALL, "C");
 #endif

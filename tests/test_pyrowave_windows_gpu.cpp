@@ -31,7 +31,26 @@ namespace {
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && argv[1] == pyrowave::d3d11::probe_child_option) {
+    if (argc == 2) {
+      return 1;
+    }
+    if (argc == 4 && std::string_view(argv[2]) == "-123" && std::string_view(argv[3]) == "4294967295") {
+      return 0;
+    }
+    ExitProcess(EXCEPTION_ACCESS_VIOLATION);
+  }
+
   try {
+    std::string probe_detail;
+    const LUID supported {4294967295u, -123};
+    const LUID crashed {};
+    require(pyrowave::d3d11::probe_in_child(&supported, probe_detail), "probe lost the adapter LUID or child success");
+    require(!pyrowave::d3d11::probe_in_child(nullptr, probe_detail), "unsupported child reported capability");
+    require(!pyrowave::d3d11::probe_in_child(&crashed, probe_detail) &&
+              probe_detail.find("0xC0000005") != std::string::npos,
+            "abnormal child exit did not report PyroWave unavailable");
+
     ComPtr<IDXGIFactory1> factory;
     require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory failed");
     unsigned cases = 0;

@@ -403,8 +403,8 @@ namespace pyrowave::host {
       LUID luid {};
       luid.HighPart = adapter->high_part;
       luid.LowPart = adapter->low_part;
-      return d3d11::probe(&luid, detail);
+      return d3d11::probe_in_child(&luid, detail);
     }
-    return d3d11::probe(nullptr, detail);
+    return d3d11::probe_in_child(nullptr, detail);
   }
 }  // namespace pyrowave::host

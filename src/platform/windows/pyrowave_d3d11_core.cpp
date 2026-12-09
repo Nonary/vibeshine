@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -935,5 +936,77 @@ namespace pyrowave::d3d11 {
 
     pyrowave_device_destroy(device);
     return ok;
+  }
+
+  bool probe_in_child(const LUID *luid, std::string &detail) {
+    std::array<wchar_t, 32768> executable;
+    const auto capacity = static_cast<DWORD>(executable.size());
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), capacity);
+    if (length == 0 || length >= capacity) {
+      detail = "cannot locate the Windows probe executable";
+      return false;
+    }
+
+    std::wstring command = L"\"" + std::wstring(executable.data(), length) + L"\" ";
+    command.append(probe_child_option.begin(), probe_child_option.end());
+    if (luid) {
+      command += L" " + std::to_wstring(luid->HighPart) + L" " + std::to_wstring(luid->LowPart);
+    }
+
+    // A Vulkan loader or driver fault must only take down the probe.
+    STARTUPINFOW startup {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child {};
+    if (!CreateProcessW(executable.data(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &child)) {
+      detail = "cannot start the Windows probe (error " + std::to_string(GetLastError()) + ")";
+      return false;
+    }
+    CloseHandle(child.hThread);
+    const std::unique_ptr<void, decltype(&CloseHandle)> process {child.hProcess, CloseHandle};
+
+    constexpr DWORD probe_timeout_ms = 5000;
+    const auto wait = WaitForSingleObject(process.get(), probe_timeout_ms);
+    if (wait != WAIT_OBJECT_0) {
+      TerminateProcess(process.get(), ERROR_TIMEOUT);
+      detail = wait == WAIT_TIMEOUT ? "Windows probe timed out" : "cannot wait for the Windows probe";
+      return false;
+    }
+
+    DWORD exit_code = 0;
+    if (!GetExitCodeProcess(process.get(), &exit_code)) {
+      detail = "cannot read the Windows probe exit code";
+      return false;
+    }
+    if (exit_code == 0) {
+      return true;
+    }
+    detail = exit_code == 1 ? "no compatible Vulkan device or encoder" :
+                              "Windows probe exited with code " + hresult_string(static_cast<HRESULT>(exit_code));
+    return false;
+  }
+
+  std::optional<int> dispatch_probe_child(int argc, char **argv) {
+    if (argc < 2 || argv[1] != probe_child_option) {
+      return std::nullopt;
+    }
+
+    LUID luid {};
+    if (argc == 4) {
+      const auto parse_part = [](std::string_view text, auto &part) {
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, part);
+        return parsed.ec == std::errc {} && parsed.ptr == end;
+      };
+      if (!parse_part(argv[2], luid.HighPart) || !parse_part(argv[3], luid.LowPart)) {
+        return 2;
+      }
+    } else if (argc != 2) {
+      return 2;
+    }
+
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    std::string detail;
+    return probe(argc == 4 ? &luid : nullptr, detail) ? 0 : 1;
   }
 }  // namespace pyrowave::d3d11
