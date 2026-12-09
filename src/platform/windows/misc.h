@@ -244,6 +244,7 @@ namespace platf {
 
   std::vector<gpu_info_t> enumerate_gpus();
   bool has_nvidia_gpu();
+  bool may_have_amd_gpu();
 
   /**
    * Resolve a configured capture-adapter pair to the current DXGI LUID.

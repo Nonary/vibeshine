@@ -925,6 +925,10 @@ namespace nvhttp {
         return publish(std::move(caps), false, "active-or-stopping-session");
       }
 
+      if (video::should_defer_unattended_amf_probe()) {
+        return publish(std::move(caps), false, "cold-boot-amf-deferred");
+      }
+
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
       auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
         VDISPLAY::cleanup_ensure_display(ensure_result);

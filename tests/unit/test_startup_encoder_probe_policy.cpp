@@ -7,10 +7,32 @@
 #include <src/platform/windows/startup_encoder_probe_policy.h>
 
 namespace {
+  using video::startup_encoder_probe_policy::should_defer_unattended_amf;
   using video::startup_encoder_probe_policy::should_probe;
   using video::startup_encoder_probe_policy::state;
   using video::startup_encoder_probe_policy::terminal_failure;
 }  // namespace
+
+TEST(StartupEncoderProbePolicy, ColdWindowsServiceDefersNativeAmf) {
+  using namespace std::chrono_literals;
+  const auto no_adapter_lookup = [] {
+    ADD_FAILURE() << "Explicit encoder selection should not require adapter enumeration";
+    return false;
+  };
+
+  EXPECT_TRUE(should_defer_unattended_amf(true, 21s, "amdvce_experimental", no_adapter_lookup));
+  EXPECT_TRUE(should_defer_unattended_amf(true, 21s, "amdvce", no_adapter_lookup));
+  EXPECT_FALSE(should_defer_unattended_amf(false, 21s, "amdvce_experimental", no_adapter_lookup));
+  EXPECT_FALSE(should_defer_unattended_amf(true, 60s, "amdvce_experimental", no_adapter_lookup));
+  EXPECT_FALSE(should_defer_unattended_amf(true, 21s, "amdvce_ffmpeg", no_adapter_lookup));
+  EXPECT_FALSE(should_defer_unattended_amf(true, 21s, "software", no_adapter_lookup));
+}
+
+TEST(StartupEncoderProbePolicy, ColdAutomaticSelectionDefersWhenAmdMayBePresent) {
+  using namespace std::chrono_literals;
+  EXPECT_TRUE(should_defer_unattended_amf(true, 21s, "", [] { return true; }));
+  EXPECT_FALSE(should_defer_unattended_amf(true, 21s, "", [] { return false; }));
+}
 
 TEST(StartupEncoderProbePolicy, RunsWithoutInteractiveDesktopState) {
   const state value {

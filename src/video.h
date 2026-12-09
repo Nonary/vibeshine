@@ -483,6 +483,8 @@ namespace video {
   );
 
 #ifdef _WIN32
+  bool should_defer_unattended_amf_probe();
+
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.

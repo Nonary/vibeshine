@@ -818,14 +818,21 @@ int main(int argc, char *argv[]) {
 
 #ifdef _WIN32
   bool startup_probe_succeeded = false;
+  bool startup_probe_deferred = false;
 #endif
   auto startup_probe = [&shutdown_event
 #ifdef _WIN32
                         , &startup_probe_succeeded
+                        , &startup_probe_deferred
                         , &has_startup_stream_activity
 #endif
   ]() {
 #ifdef _WIN32
+    if (video::should_defer_unattended_amf_probe()) {
+      startup_probe_deferred = true;
+      BOOST_LOG(info) << "Deferring unattended native AMF validation during Windows boot.";
+      return;
+    }
     constexpr unsigned int max_startup_probe_attempts = 2;
     unsigned int attempts = 0;
     std::optional<LUID> required_adapter_luid;
@@ -1009,9 +1016,8 @@ int main(int argc, char *argv[]) {
 
   std::thread configThread {confighttp::start};
 
-  // Produce the capability cache before discovery can advertise the service
-  // or GameStream discovery/launch can observe it. The config UI remains
-  // available while the bounded synthetic probe runs.
+  // Warm the capability cache before discovery when startup probing is allowed.
+  // The config UI remains available while the bounded synthetic probe runs.
   startup_probe();
   if (shutdown_event->peek()) {
     configThread.join();
@@ -1042,7 +1048,7 @@ int main(int argc, char *argv[]) {
   // runs only after the network listeners are available.
   if (startup_probe_succeeded) {
     startup_display_recovery();
-  } else {
+  } else if (!startup_probe_deferred) {
     BOOST_LOG(warning) << "Startup stale-display cleanup skipped because encoder validation did not produce a successful cache.";
   }
 #endif
