@@ -1126,7 +1126,8 @@ function Initialize-DriverStateRegistryAccess {
 function Get-RetainedSunshineInventory {
     param(
         [ValidateSet('Health', 'Packages')][string]$Kind,
-        [int]$TimeoutSeconds = 15
+        [int]$TimeoutSeconds = 15,
+        [switch]$RetryOnTimeout
     )
     # Retained-device checks run after the initial safety gate, including after
     # repair. Keep every CIM/DISM inventory behind the same bounded child edge.
@@ -1164,8 +1165,16 @@ try {
     exit 1
 }
 '@
+    $query = $query.Replace('__REQUEST__', $encodedRequest)
     try {
-        $output = Invoke-DriverInstallSafetyQuery -ScriptText $query.Replace('__REQUEST__', $encodedRequest) -TimeoutSeconds $TimeoutSeconds
+        try {
+            $output = Invoke-DriverInstallSafetyQuery -ScriptText $query -TimeoutSeconds $TimeoutSeconds
+        } catch [TimeoutException] {
+            if (-not $RetryOnTimeout) { throw }
+            # Retry the complete read-only snapshot once PnP has had more time.
+            Write-Host '[SunshineVirtualDisplay] Post-scan inventory exceeded its initial deadline; retrying once with a 60-second budget.'
+            $output = Invoke-DriverInstallSafetyQuery -ScriptText $query -TimeoutSeconds 60
+        }
     } catch {
         # The same query also runs after repair. Do not reuse the safety gate's
         # pre-mutation claim that the driver is unchanged at that point.
@@ -1190,9 +1199,10 @@ try {
 }
 
 function Get-SunshineDeviceHealth {
+    param([switch]$RetryOnTimeout)
     # A signed/staged package is not evidence that a present device can start.
     # Use numeric PnP properties, not localized pnputil labels or registry ghosts.
-    $inventory = Get-RetainedSunshineInventory -Kind Health
+    $inventory = Get-RetainedSunshineInventory -Kind Health -RetryOnTimeout:$RetryOnTimeout
     $nodes = @($inventory.Nodes)
     foreach ($node in $nodes) {
         if ($null -eq $node.Present -or $null -eq $node.ConfigManagerErrorCode) {
@@ -1737,7 +1747,7 @@ function Install-SunshineVirtualDisplayDriver {
     if ($script:rebootRequired) { return }
 
     # A registry entry can outlive the device node. Check PnP presence after scanning.
-    $health = Get-SunshineDeviceHealth
+    $health = Get-SunshineDeviceHealth -RetryOnTimeout
     if (-not $health.Node) {
         Write-Host '[SunshineVirtualDisplay] Creating device node.'
         Invoke-DriverProcess -FilePath $nefConc -ArgumentList @('--create-device-node', '--class-name', 'Display', '--class-guid', $classGuid, '--hardware-id', $hardwareId)
@@ -1746,7 +1756,7 @@ function Install-SunshineVirtualDisplayDriver {
         if ($script:rebootRequired) { return }
         Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
         if ($script:rebootRequired) { return }
-        $health = Get-SunshineDeviceHealth
+        $health = Get-SunshineDeviceHealth -RetryOnTimeout
     }
 
     # Old Driver Store packages can coexist with the newly staged package.
