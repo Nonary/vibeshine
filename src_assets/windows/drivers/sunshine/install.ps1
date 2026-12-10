@@ -1123,22 +1123,6 @@ function Initialize-DriverStateRegistryAccess {
     throw '[SunshineVirtualDisplay] Unable to prepare driver state registry access.'
 }
 
-function Test-DeviceNodePresent {
-    $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
-    if (-not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
-        return $false
-    }
-
-    foreach ($deviceKey in @(Get-ChildItem -LiteralPath $enumRoot -ErrorAction SilentlyContinue)) {
-        $properties = Get-ItemProperty -LiteralPath $deviceKey.PSPath -ErrorAction SilentlyContinue
-        if ($properties -and ($properties.HardwareID -contains $hardwareId)) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Get-RetainedSunshineInventory {
     param(
         [ValidateSet('Health', 'Packages')][string]$Kind,
@@ -1749,20 +1733,24 @@ function Install-SunshineVirtualDisplayDriver {
     Install-DriverPackage
     if ($script:rebootRequired) { return }
 
-    if (-not (Test-DeviceNodePresent)) {
+    Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
+    if ($script:rebootRequired) { return }
+
+    # A registry entry can outlive the device node. Check PnP presence after scanning.
+    $health = Get-SunshineDeviceHealth
+    if (-not $health.Node) {
         Write-Host '[SunshineVirtualDisplay] Creating device node.'
         Invoke-DriverProcess -FilePath $nefConc -ArgumentList @('--create-device-node', '--class-name', 'Display', '--class-guid', $classGuid, '--hardware-id', $hardwareId)
         if ($script:rebootRequired) { return }
         Install-DriverPackage
         if ($script:rebootRequired) { return }
+        Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
+        if ($script:rebootRequired) { return }
+        $health = Get-SunshineDeviceHealth
     }
-
-    Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
-    if ($script:rebootRequired) { return }
 
     # Old Driver Store packages can coexist with the newly staged package.
     # Verify the device binding before probing or attempting runtime recovery.
-    $health = Get-SunshineDeviceHealth
     if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 14) {
         $script:rebootRequired = $true
         return

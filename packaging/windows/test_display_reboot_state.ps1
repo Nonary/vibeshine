@@ -34,7 +34,7 @@ $boundaryNames = @(
     'Start-Process', 'Get-Service', 'Start-Service', 'Stop-Service', 'Get-Process',
     'Stop-Process', 'Get-CimInstance', 'Test-Path', 'Start-Sleep', 'Invoke-DriverHealthProcess',
     'Install-ExpectedDisplayTrust', 'Undo-DisplayTrustProvisioning', 'Register-VulkanLayer',
-    'Get-SunshineDeviceHealth', 'Get-InfComponentVersion', 'Test-DeviceNodePresent',
+    'Get-SunshineDeviceHealth', 'Get-InfComponentVersion',
     'Wait-DriverStoreMatchesPackagedPayload',
     'Write-DriverStorePayloadDiagnostics', 'Initialize-DriverStateRegistryAccess',
     'Get-SunshineDeviceInstanceId', 'Get-SunshineDriverPublishedNames'
@@ -110,12 +110,12 @@ function Register-VulkanLayer { Record 'vulkan' }
 function Get-InfComponentVersion { param($Path) return [version]'1.6.5.0' }
 function Get-SunshineDeviceHealth {
     Record 'binding-query'
+    $present = $config.NodePresent -or ($config.CreatedNodePresent -and $script:counts.create -eq 1 -and $script:counts.scan -ge 2)
     return [pscustomobject]@{
-        Node = if ($config.ActiveVersion) { [pscustomobject]@{ ConfigManagerErrorCode = $config.ProblemCode } } else { $null }
-        Version = if ($config.ActiveVersion) { [version]$config.ActiveVersion } else { $null }
+        Node = if ($present) { [pscustomobject]@{ ConfigManagerErrorCode = $config.ProblemCode } } else { $null }
+        Version = if ($present -and $config.ActiveVersion) { [version]$config.ActiveVersion } else { $null }
     }
 }
-function Test-DeviceNodePresent { Record 'node-query'; return $config.Node }
 function Wait-DriverStoreMatchesPackagedPayload {
     param($TimeoutSeconds)
     [void](Code 'payload-query')
@@ -178,8 +178,8 @@ switch ($config.Entry) {
         param([string]$Name, [hashtable]$Options = @{})
         $config = @{
             RebootAt = ''; FaultAt = ''; TimeoutAt = ''; Pending = $false; BestEffort = $false; Uninstall = $false; Entry = 'install'
-            Probes = @($true); Node = $true; StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
-            ActiveVersion = '1.6.5.0'; ProblemCode = 0
+            Probes = @($true); StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
+            NodePresent = $true; CreatedNodePresent = $true; ActiveVersion = '1.6.5.0'; ProblemCode = 0
         }
         foreach ($key in $Options.Keys) { $config[$key] = $Options[$key] }
         $configPath = Join-Path $scratch 'case.json'; $resultPath = Join-Path $scratch 'result.json'
@@ -216,8 +216,15 @@ switch ($config.Entry) {
     $mixed = Run-Case 'mixed Driver Store with the bundled version bound' @{ StaleQueries = 1 }
     Check $mixed ($mixed.Code -eq 0 -and $mixed.Events -contains 'binding-query' -and $mixed.Events -contains 'probe:1') 'A mixed store with the expected binding must reach the probe'
     Check $mixed (!($mixed.Events -match '^(remove|delete|create):')) 'A mixed store triggered device or package replacement'
-    $fresh = Run-Case 'fresh device' @{ Node = $false }
-    Check $fresh ($fresh.Code -eq 0 -and $fresh.Events -contains 'create:1' -and $fresh.Events -contains 'install:2' -and $fresh.Events -contains 'probe:1') 'A fresh device must be created, bound and probed'
+    $missing = Run-Case 'missing present device with stale Driver Store entries' @{ NodePresent = $false; StaleQueries = 1 }
+    $deviceEvents = $missing.Events -match '^(install|create|scan|probe):|^binding-query$'
+    Check $missing ($missing.Code -eq 0 -and !$missing.Reboot) 'Missing device recovery must complete without a reboot'
+    Check $missing (($deviceEvents -join ' ') -eq 'install:1 scan:1 binding-query create:1 install:2 scan:2 binding-query scan:3 probe:1') 'A missing device must be created and its binding verified before probing'
+    Check $missing (!($missing.Events -match '^(remove|delete|payload-query):')) 'Missing device recovery must preserve packages'
+    $stillMissing = Run-Case 'device still missing after creation' @{ NodePresent = $false; CreatedNodePresent = $false; BestEffort = $true }
+    Check $stillMissing ($stillMissing.Code -eq 0 -and !$stillMissing.Reboot -and $stillMissing.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'A device still missing after creation must report optional setup failure'
+    Check $stillMissing (@($stillMissing.Events -match '^create:').Count -eq 1 -and !($stillMissing.Events -match '^(probe|remove|delete):|^stop/umdf$')) 'Missing device recovery must stop after one creation attempt'
+    Check $stillMissing ($stillMissing.HostStatus -eq 'Running' -and $stillMissing.BrokerStatus -eq 'Running') 'Missing device failure must restore services'
     foreach ($activeVersion in @('', '1.6.4.0', '1.6.6.0')) {
         $unverified = Run-Case "unverified binding/$activeVersion" @{ ActiveVersion = $activeVersion; BestEffort = $true; StaleQueries = 1 }
         Check $unverified ($unverified.Code -eq 0 -and !$unverified.Reboot -and $unverified.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'An unverified binding must report optional setup failure'
@@ -225,7 +232,7 @@ switch ($config.Entry) {
         Check $unverified ($unverified.HostStatus -eq 'Running' -and $unverified.BrokerStatus -eq 'Running') 'An unverified binding must restore services'
     }
     $disabled = Run-Case 'bound device is disabled' @{ ProblemCode = 22; BestEffort = $true }
-    Check $disabled ($disabled.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING') -and !($disabled.Events -match '^(probe|enable|remove|delete):')) 'A disabled device must be reported and preserved'
+    Check $disabled ($disabled.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING') -and !($disabled.Events -match '^(probe|create|enable|remove|delete):')) 'A disabled device must be reported and preserved'
     Check-Reboot (Run-Case 'bound device requires reboot' @{ ProblemCode = 14 }) 'scan:1'
     foreach ($entry in @('health', 'reset', 'runtime', 'packages')) {
         $pending = Run-Case "sticky entry/$entry" @{ Entry = $entry; Pending = $true }
@@ -236,8 +243,9 @@ switch ($config.Entry) {
     foreach ($point in @('stage:1', 'install:1', 'scan:1', 'scan:2')) {
         Check-Reboot (Run-Case "bundled install/$point" @{ RebootAt = $point }) $point
     }
-    Check-Reboot (Run-Case 'create requires reboot' @{ Node = $false; RebootAt = 'create:1' }) 'create:1'
-    Check-Reboot (Run-Case 'bind new node requires reboot' @{ Node = $false; RebootAt = 'install:2' }) 'install:2'
+    foreach ($point in @('scan:1', 'create:1', 'install:2', 'scan:2')) {
+        Check-Reboot (Run-Case "missing device/$point" @{ NodePresent = $false; RebootAt = $point }) $point
+    }
     foreach ($point in @('restart:1', 'scan:3', 'disable:1', 'enable:1', 'scan:4', 'scan:5', 'remove:1', 'delete:1', 'delete:2', 'delete:3', 'create:1', 'install:2', 'install:3', 'scan:6')) {
         Check-Reboot (Run-Case "health/$point" @{ RebootAt = $point; Probes = @($false) }) $point
     }
