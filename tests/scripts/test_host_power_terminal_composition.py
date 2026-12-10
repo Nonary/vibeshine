@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute the actual sleep route/dispatch, service and HTTP framing with terminal.
+"""Exercise sleep admission with terminal recovery and cached encoder discovery.
 
 TLS authority, sockets, native sleep and physical recovery are controlled endpoints.
 No native power, stream, display or device operation is performed.
@@ -9,11 +9,15 @@ from pathlib import Path
 import subprocess
 p=argparse.ArgumentParser();p.add_argument('--source',type=Path,required=True);p.add_argument('--build-dir',type=Path,required=True);p.add_argument('--compiler',default='g++');p.add_argument('--json-include',default='');p.add_argument('--boost-include',default='');a=p.parse_args();root=a.source.resolve();out=a.build_dir.resolve();out.mkdir(parents=True,exist_ok=True)
 nv=(root/'src/nvhttp.cpp').read_text()
-def body(signature):
- s=nv.index(signature);return nv[s:nv.index('\n  }',s)+len('\n  }')]
+def body(signature, indent='  '):
+ s = nv.index(signature)
+ end = '\n' + indent + '}'
+ return nv[s:nv.index(end, s) + len(end)]
 def statement(signature):
  s=nv.index(signature);return nv[s:nv.index('\n    };',s)+len('\n    };')]
 terminal=body('  void terminate_all_streams_from_host(');post=body('  void post_sleep(')
+capabilities=body('  struct http_encoder_capabilities_t ')+';\n'+body(
+    '    http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', '    ')
 adapter=statement('    auto run_on_blocking_pool =')+'\n'+statement('    auto run_blocking_nvhttp =')
 route=statement('    https_server.resource["^/power-actions/v1/sleep$"]')
 support=r'''
@@ -28,7 +32,9 @@ support=r'''
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 using namespace std::chrono_literals;
@@ -53,9 +59,63 @@ namespace proc {struct Proc{void terminate(){}}proc;}
 namespace stream::session {struct cleanup_reservation_t{~cleanup_reservation_t(){}};bool finalize_shared_runtime_if_idle(const char*){return true;}bool has_shared_runtime_owner(){return false;}}
 namespace remote_display_topology {struct Topology{bool shutdown_complete(){return true;}};Topology&instance(){static Topology t;return t;}}
 namespace platf::virtual_display_cleanup {struct Result{bool virtual_displays_removed=true,physical_display_recovered=true;};Result terminate_all(const char*){++physical_calls;if(physical_endpoint)physical_endpoint();return {};}}
+struct LUID {};
+namespace config {
+ struct video_t {
+  enum class virtual_display_mode_e { disabled };
+  virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
+  std::string adapter_name, adapter_pnp_id;
+ } video;
+}
+namespace platf {
+ struct adapter_resolution_t {
+  std::optional<LUID> luid;
+  explicit operator bool() const { return luid.has_value(); }
+ };
+ adapter_resolution_t resolve_preferred_render_adapter(const std::string &, const std::string &) { return {}; }
+}
+namespace util {
+ template<class F> struct guard_t {
+  F callback;
+  ~guard_t() { callback(); }
+ };
+ template<class F> guard_t<F> fail_guard(F callback) { return {callback}; }
+}
+namespace VDISPLAY {
+ int ensure_calls = 0;
+ struct ensure_result_t {
+  bool owns_temporary_probe_request() const { return false; }
+  bool ready_for_capture() const { return false; }
+ };
+ ensure_result_t ensure_display(const std::optional<LUID> &) { ++ensure_calls; return {}; }
+ void cleanup_ensure_display(const ensure_result_t &) {}
+}
+namespace video {
+ using encoder_probe_adapter_hint_lease_t = unsigned;
+ encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(LUID) { return 1; }
+ bool clear_pending_virtual_display_adapter_hint(encoder_probe_adapter_hint_lease_t) { return true; }
+ struct advertised_encoder_capabilities_t {
+  int hevc_mode, av1_mode, pyrowave_mode;
+ };
+ advertised_encoder_capabilities_t cached_caps {3, 2, 0};
+ std::function<void()> pyrowave_probe_endpoint;
+ advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *complete, std::string *identity) {
+  *complete = true;
+  *identity = "luid=0:1";
+  return cached_caps;
+ }
+ void retry_pending_pyrowave_probe() {
+  pyrowave_probe_endpoint();
+  cached_caps.pyrowave_mode = 2;
+ }
+}
 namespace nvhttp {
  std::mutex launch_request_mutex,stream_lifecycle_gate;
  std::mutex &stream_lifecycle_mutex(){return stream_lifecycle_gate;}
+ bool has_stream_session_activity() { return false; }
+ bool has_active_or_stopping_stream_session() { return false; }
+ void log_http_encoder_capabilities(const video::advertised_encoder_capabilities_t &, bool,
+                                    std::string_view, std::string_view) {}
  power_action::service_t paired_power_actions{stream_lifecycle_gate};
  power_action::hooks_t power_action_hooks(resp_https_t response,req_https_t){return{
   .authority=[] {return power_action::authority_t{"paired-client",true};},
@@ -109,9 +169,43 @@ void late(){
  check(response->status==503&&native_calls==0,"actual sleep route cannot accept power action during terminal physical recovery");
  physical.open();terminal.get();
 }
-int main(int argc,char**argv){if(argc!=2)return 2;std::string name=argv[1];if(name=="queued")queued();else if(name=="flush")admitted(true);else if(name=="native")admitted(false);else if(name=="late")late();else return 2;return failures?1:0;}
+void sleep_during_pyrowave_retry() {
+ namespace power = nvhttp::power_action;
+ const power::service_t::clock::time_point now {};
+ auto response = std::make_shared<Response>();
+ auto hooks = nvhttp::power_action_hooks(response, std::make_shared<Request>());
+ const auto available = nvhttp::paired_power_actions.capabilities(hooks, now);
+ check(available.available, "idle paired client gets a sleep token before the retry");
+
+ Gate retry;
+ video::pyrowave_probe_endpoint = [&] { retry.block(); };
+ auto discovery = std::async(std::launch::async, nvhttp::advertised_encoder_capabilities_for_http);
+ if (retry.wait()) {
+  const auto result = nvhttp::paired_power_actions.sleep({"POST", available.token, true}, hooks, now);
+  check(result == power::result_e::requested && response->status == 202 && native_calls == 1,
+        "idle sleep is accepted while the cached PyroWave retry is still running");
+ } else {
+  check(false, "cached discovery entered the PyroWave retry");
+ }
+ retry.open();
+ const auto caps = discovery.get();
+ check(caps.probe_complete && caps.advertised.hevc_mode == 3 && caps.advertised.av1_mode == 2 &&
+        caps.advertised.pyrowave_mode == 2 && VDISPLAY::ensure_calls == 0,
+       "cached discovery updates PyroWave without probing a temporary display or losing ordinary codecs");
+}
+int main(int argc, char **argv) {
+ if (argc != 2) return 2;
+ const std::string name = argv[1];
+ if (name == "queued") queued();
+ else if (name == "flush") admitted(true);
+ else if (name == "native") admitted(false);
+ else if (name == "late") late();
+ else if (name == "pyrowave-retry") sleep_during_pyrowave_retry();
+ else return 2;
+ return failures ? 1 : 0;
+}
 '''
-cpp=out/'production-power-terminal-composition.cpp';cpp.write_text(support+terminal+post+common+adapter+'\n'+route+checks)
+cpp=out/'production-power-terminal-composition.cpp';cpp.write_text(support+capabilities+'\n'+terminal+'\n'+post+common+adapter+'\n'+route+checks)
 exe=out/'production-power-terminal-composition';cmd=[a.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-pthread','-I',str(root),'-I',str(root/'third-party')]
 for include in (a.json_include+';'+a.boost_include).split(';'):
  if include:cmd+=['-I',str(Path(include).resolve())]
@@ -121,7 +215,7 @@ power_object=out/'power_action.o'
 subprocess.run([arg for arg in cmd if arg!='-Werror']+['-c',str(root/'src/power_action.cpp'),'-o',str(power_object)],check=True)
 subprocess.run(cmd+[str(cpp),str(power_object),'-lcrypto','-o',str(exe)],check=True)
 failed=[]
-for case in ['queued','flush','native','late']:
+for case in ['queued','flush','native','late','pyrowave-retry']:
  print('CASE',case,flush=True)
  try:
   result=subprocess.run([str(exe),case],timeout=12)

@@ -902,25 +902,27 @@ namespace nvhttp {
 
       bool probe_complete = false;
       auto caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+      std::unique_lock<std::mutex> lifecycle_lock;
+      if (!probe_complete) {
+        // Session starts publish their pending owner while holding this gate.
+        // Hold it through the idle decision and temporary-display probe so a
+        // new start cannot enter between the counter samples below.
+        lifecycle_lock = std::unique_lock(stream_lifecycle_mutex(), std::try_to_lock);
+        if (!lifecycle_lock.owns_lock()) {
+          return publish(std::move(caps), false, "lifecycle-gate");
+        }
+        caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+      }
       if (probe_complete && caps.pyrowave_mode != 0) {
-        return publish(std::move(caps), true, "matching-cache");
+        const auto source = lifecycle_lock.owns_lock() ? "matching-cache-after-gate" : "matching-cache";
+        return publish(std::move(caps), true, source);
       }
 
-      // Session starts publish their pending owner while holding this gate.
-      // Hold it through the idle decision and temporary-display probe so a
-      // new start cannot enter between the counter samples below.
-      std::unique_lock<std::mutex> lifecycle_lock(
-        stream_lifecycle_mutex(),
-        std::try_to_lock
-      );
-      if (!lifecycle_lock.owns_lock()) {
-        return publish(std::move(caps), probe_complete, "lifecycle-gate");
+      // The cached PyroWave retry uses an isolated child and no temporary
+      // display. Keep the lifecycle gate free while waiting for it.
+      if (probe_complete && lifecycle_lock.owns_lock()) {
+        lifecycle_lock.unlock();
       }
-      caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-      if (probe_complete && caps.pyrowave_mode != 0) {
-        return publish(std::move(caps), true, "matching-cache-after-gate");
-      }
-
       if (has_active_or_stopping_stream_session()) {
         return publish(std::move(caps), probe_complete, "active-or-stopping-session");
       }
