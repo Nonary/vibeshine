@@ -2001,19 +2001,24 @@ namespace platf {
     send_info.allow_fallback = udp_send_retry::offload_fallback_error(
       winerr, send_info.block_count > 1, send_info.header_size + send_info.payload_size, send_info.target_address.is_v6()
     );
-    // Bound reporting when the segmented send path repeatedly fails.
-    thread_local std::chrono::steady_clock::time_point next_failure_log {};
-    thread_local std::uint64_t failed_batches = 0;
-    ++failed_batches;
+    // Keep batch warnings visible even when fallback debug messages are filtered.
+    struct failure_log_t {
+      std::chrono::steady_clock::time_point next_report {};
+      std::uint64_t failed_batches = 0;
+    };
+    thread_local failure_log_t fallback_log;
+    thread_local failure_log_t warning_log;
+    auto &failure_log = send_info.allow_fallback ? fallback_log : warning_log;
+    ++failure_log.failed_batches;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_failure_log) {
+    if (now >= failure_log.next_report) {
       BOOST_LOG(send_info.allow_fallback ? debug : warning) << "WSASendMsg() batch failed: "sv << winerr
                          << "; packets="sv << send_info.block_count
                          << "; bytes="sv << send_info.block_count * (send_info.header_size + send_info.payload_size)
-                         << "; failed batches since previous report="sv << failed_batches
+                         << "; failed batches since previous report="sv << failure_log.failed_batches
                          << (send_info.allow_fallback ? "; falling back to individual sends"sv : "; batch was not sent"sv);
-      failed_batches = 0;
-      next_failure_log = now + 5s;
+      failure_log.failed_batches = 0;
+      failure_log.next_report = now + 5s;
     }
     return false;
   }
