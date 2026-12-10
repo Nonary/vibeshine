@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <span>
+#include <type_traits>
 #include <vulkan/vulkan_core.h>
 #include <wrl/client.h>
 // vulkan_core.h must precede pyrowave.h.
@@ -37,6 +38,7 @@ using Microsoft::WRL::ComPtr;
 namespace pyrowave::d3d11 {
   namespace {
     using clock_type = std::chrono::steady_clock;
+    constexpr std::size_t probe_detail_capacity = 256;
 
     // Matches params_cbuffer (b2) in convert_pyrowave_cs.hlsl.
     struct convert_params_t {
@@ -938,30 +940,70 @@ namespace pyrowave::d3d11 {
     return ok;
   }
 
-  bool probe_in_child(const LUID *luid, std::string &detail) {
+  std::optional<bool> probe_in_child(const LUID *luid, std::string &detail) {
+    detail.clear();
     std::array<wchar_t, 32768> executable;
     const auto capacity = static_cast<DWORD>(executable.size());
     const auto length = GetModuleFileNameW(nullptr, executable.data(), capacity);
     if (length == 0 || length >= capacity) {
       detail = "cannot locate the Windows probe executable";
-      return false;
+      return std::nullopt;
     }
+
+    // A fixed-size mapping carries the diagnostic without blocking either process.
+    SECURITY_ATTRIBUTES security {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    std::unique_ptr<void, decltype(&CloseHandle)> mapping {
+      CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, probe_detail_capacity, nullptr),
+      CloseHandle
+    };
+    if (!mapping) {
+      detail = "cannot create the Windows probe diagnostic buffer";
+      return std::nullopt;
+    }
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> view {
+      MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, probe_detail_capacity), UnmapViewOfFile
+    };
+    if (!view) {
+      detail = "cannot map the Windows probe diagnostic buffer";
+      return std::nullopt;
+    }
+    HANDLE detail_handle = mapping.get();
 
     std::wstring command = L"\"" + std::wstring(executable.data(), length) + L"\" ";
     command.append(probe_child_option.begin(), probe_child_option.end());
+    command += L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(detail_handle));
     if (luid) {
       command += L" " + std::to_wstring(luid->HighPart) + L" " + std::to_wstring(luid->LowPart);
     }
 
-    // A Vulkan loader or driver fault must only take down the probe.
-    STARTUPINFOW startup {};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child {};
-    if (!CreateProcessW(executable.data(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &startup, &child)) {
-      detail = "cannot start the Windows probe (error " + std::to_string(GetLastError()) + ")";
-      return false;
+    // Only the diagnostic mapping is inherited by the isolated probe.
+    SIZE_T attributes_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributes_size);
+    std::vector<std::byte> attributes_buffer(attributes_size);
+    auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes_buffer.data());
+    if (!attributes_size || !InitializeProcThreadAttributeList(attributes, 1, 0, &attributes_size)) {
+      detail = "cannot initialize Windows probe process attributes";
+      return std::nullopt;
     }
+    const std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>, decltype(&DeleteProcThreadAttributeList)>
+      attributes_guard {attributes, DeleteProcThreadAttributeList};
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &detail_handle,
+                                   sizeof(detail_handle), nullptr, nullptr)) {
+      detail = "cannot pass the Windows probe diagnostic buffer to the child";
+      return std::nullopt;
+    }
+
+    // A Vulkan loader or driver fault must only take down the probe.
+    STARTUPINFOEXW startup {};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attributes;
+    PROCESS_INFORMATION child {};
+    if (!CreateProcessW(executable.data(), command.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child)) {
+      detail = "cannot start the Windows probe (error " + std::to_string(GetLastError()) + ")";
+      return std::nullopt;
+    }
+    mapping.reset();
     CloseHandle(child.hThread);
     const std::unique_ptr<void, decltype(&CloseHandle)> process {child.hProcess, CloseHandle};
 
@@ -970,19 +1012,26 @@ namespace pyrowave::d3d11 {
     if (wait != WAIT_OBJECT_0) {
       TerminateProcess(process.get(), ERROR_TIMEOUT);
       detail = wait == WAIT_TIMEOUT ? "Windows probe timed out" : "cannot wait for the Windows probe";
-      return false;
+      return std::nullopt;
     }
 
     DWORD exit_code = 0;
     if (!GetExitCodeProcess(process.get(), &exit_code)) {
       detail = "cannot read the Windows probe exit code";
-      return false;
+      return std::nullopt;
     }
     if (exit_code == 0) {
       return true;
     }
-    detail = exit_code == 1 ? "no compatible Vulkan device or encoder" :
-                              "Windows probe exited with code " + hresult_string(static_cast<HRESULT>(exit_code));
+    if (exit_code == 1) {
+      const auto *message = static_cast<const char *>(view.get());
+      detail.assign(message, std::find(message, message + probe_detail_capacity, '\0'));
+      if (detail.empty()) {
+        detail = "no compatible Vulkan device or encoder";
+      }
+    } else {
+      detail = "Windows probe exited with code " + hresult_string(static_cast<HRESULT>(exit_code));
+    }
     return false;
   }
 
@@ -991,22 +1040,35 @@ namespace pyrowave::d3d11 {
       return std::nullopt;
     }
 
+    const auto parse_part = [](std::string_view text, auto &part) {
+      const auto end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, part);
+      return parsed.ec == std::errc {} && parsed.ptr == end;
+    };
+    std::uintptr_t detail_handle = 0;
     LUID luid {};
-    if (argc == 4) {
-      const auto parse_part = [](std::string_view text, auto &part) {
-        const auto end = text.data() + text.size();
-        const auto parsed = std::from_chars(text.data(), end, part);
-        return parsed.ec == std::errc {} && parsed.ptr == end;
-      };
-      if (!parse_part(argv[2], luid.HighPart) || !parse_part(argv[3], luid.LowPart)) {
-        return 2;
-      }
-    } else if (argc != 2) {
+    if ((argc != 3 && argc != 5) || !parse_part(argv[2], detail_handle) || !detail_handle ||
+        (argc == 5 && (!parse_part(argv[3], luid.HighPart) || !parse_part(argv[4], luid.LowPart)))) {
       return 2;
     }
 
+    std::unique_ptr<void, decltype(&CloseHandle)> mapping {reinterpret_cast<HANDLE>(detail_handle), CloseHandle};
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> view {
+      MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, probe_detail_capacity), UnmapViewOfFile
+    };
+    mapping.reset();
+
     SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::string detail;
-    return probe(argc == 4 ? &luid : nullptr, detail) ? 0 : 1;
+    if (probe(argc == 5 ? &luid : nullptr, detail)) {
+      return 0;
+    }
+    if (view) {
+      const auto size = std::min(detail.size(), probe_detail_capacity - 1);
+      auto *message = static_cast<char *>(view.get());
+      std::memcpy(message, detail.data(), size);
+      message[size] = '\0';
+    }
+    return 1;
   }
 }  // namespace pyrowave::d3d11

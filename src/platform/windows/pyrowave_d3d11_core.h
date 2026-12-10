@@ -199,6 +199,7 @@ namespace pyrowave::d3d11 {
   bool probe(const LUID *luid, std::string &detail);
 
   inline constexpr std::string_view probe_child_option = "--pyrowave-probe";
-  bool probe_in_child(const LUID *luid, std::string &detail);
+  /// Returns nullopt for a subprocess failure that should be retried.
+  std::optional<bool> probe_in_child(const LUID *luid, std::string &detail);
   std::optional<int> dispatch_probe_child(int argc, char **argv);
 }  // namespace pyrowave::d3d11

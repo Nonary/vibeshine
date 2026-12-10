@@ -398,7 +398,7 @@ namespace pyrowave::host {
     return std::make_unique<encoder_impl_t>(params, std::move(display));
   }
 
-  bool probe(const std::optional<platf::adapter_id_t> &adapter, std::string &detail) {
+  std::optional<bool> probe(const std::optional<platf::adapter_id_t> &adapter, std::string &detail) {
     if (adapter) {
       LUID luid {};
       luid.HighPart = adapter->high_part;

@@ -182,7 +182,7 @@ namespace pyrowave::host {
     return std::make_unique<encoder_impl_t>(p, std::move(d));
   }
 
-  bool probe(const std::optional<platf::adapter_id_t> &, std::string &detail) {
+  std::optional<bool> probe(const std::optional<platf::adapter_id_t> &, std::string &detail) {
     if (!platf::pyrowave_capture_supported()) {
       detail = "CUDA-only NvFBC capture is not supported by PyroWave; use KMS or DMA-BUF capture";
       return false;

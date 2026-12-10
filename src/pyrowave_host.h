@@ -87,9 +87,10 @@ namespace pyrowave::host {
    * @brief Whether this build can encode PyroWave on the given capture adapter.
    *
    * Creates (and destroys) a GPU device, so call it from encoder probing, not per frame.
-   * @param detail Receives the reason when unsupported.
+   * @param detail Receives the reason on failure.
+   * @return Whether encoding is supported, or nullopt if the probe should be retried.
    */
-  bool probe(const std::optional<platf::adapter_id_t> &adapter, std::string &detail);
+  std::optional<bool> probe(const std::optional<platf::adapter_id_t> &adapter, std::string &detail);
 
   /// Terminal process cleanup after stream/probe users drain; caller arms its shutdown deadline.
   void shutdown();

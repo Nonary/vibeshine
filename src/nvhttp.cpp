@@ -902,7 +902,7 @@ namespace nvhttp {
 
       bool probe_complete = false;
       auto caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-      if (probe_complete) {
+      if (probe_complete && caps.pyrowave_mode != 0) {
         return publish(std::move(caps), true, "matching-cache");
       }
 
@@ -914,15 +914,21 @@ namespace nvhttp {
         std::try_to_lock
       );
       if (!lifecycle_lock.owns_lock()) {
-        return publish(std::move(caps), false, "lifecycle-gate");
+        return publish(std::move(caps), probe_complete, "lifecycle-gate");
       }
       caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-      if (probe_complete) {
+      if (probe_complete && caps.pyrowave_mode != 0) {
         return publish(std::move(caps), true, "matching-cache-after-gate");
       }
 
       if (has_active_or_stopping_stream_session()) {
-        return publish(std::move(caps), false, "active-or-stopping-session");
+        return publish(std::move(caps), probe_complete, "active-or-stopping-session");
+      }
+
+      if (probe_complete) {
+        video::retry_pending_pyrowave_probe();
+        caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+        return publish(std::move(caps), probe_complete, "matching-cache-pyrowave");
       }
 
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
@@ -5293,6 +5299,7 @@ launch_session->exact_target_hold.reset();
           encoder_probe_failed = video::probe_encoders();
         }
       } else {
+        video::retry_pending_pyrowave_probe();
         BOOST_LOG(debug) << "Launch encoder probe skipped (matching selected-GPU cache).";
       }
 #else
@@ -5949,6 +5956,7 @@ launch_session->exact_target_hold.reset();
           encoder_probe_failed = video::probe_encoders();
         }
       } else {
+        video::retry_pending_pyrowave_probe();
         BOOST_LOG(debug) << "Resume encoder probe skipped (matching selected-GPU cache).";
       }
 #else

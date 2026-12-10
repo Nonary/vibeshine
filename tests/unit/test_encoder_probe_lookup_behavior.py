@@ -30,7 +30,9 @@ def definition(marker):
 
 
 prefix = r'''
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -96,18 +98,29 @@ inline std::string map_output_name(const std::string &s) { return s; }
 inline bool output_is_active(const std::string &) { return active; }
 }
 struct gate_t { bool quarantined = false; bool is_quarantined() const { return quarantined; } } native_amf_lifecycle_gate;
-struct state_t {
-  std::mutex mutex;
-  std::optional<LUID> pending_virtual_display_adapter_hint;
-  bool pending_virtual_display_adapter_hint_ready_for_verification = false;
+struct advertised_encoder_capabilities_t {
+  int hevc_mode = 0;
+  int av1_mode = 0;
+  int pyrowave_mode = 0;
 };
-static state_t state;
-state_t &encoder_probe_cache_state() { return state; }
+static std::atomic_int active_pyrowave_mode {0};
+static int pyrowave_probe_calls = 0;
+static int next_pyrowave_mode = 0;
+int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
+  assert(adapter == (platf::adapter_id_t {0, 1}));
+  ++pyrowave_probe_calls;
+  return next_pyrowave_mode;
+}
 '''
 production = '\n'.join([
     definition('struct probe_cache_key_t') + ';',
     definition('struct probe_adapter_identity_t') + ';',
     definition('struct probe_target_t') + ';',
+    source[source.index('constexpr auto pyrowave_probe_retry_interval'):source.index('struct EncoderProbeCacheState')],
+    definition('struct EncoderProbeCacheState') + ';',
+    definition('EncoderProbeCacheState &encoder_probe_cache_state()'),
+    'auto &state = encoder_probe_cache_state();',
+    definition('void retry_cached_pyrowave_probe('),
     definition('platf::adapter_id_t adapter_id_from_luid'),
     definition('std::string adapter_cache_identity'),
     definition('std::string luid_cache_identity'),
@@ -203,6 +216,32 @@ int main() {
   platf::dxgi::wgc.reset(); platf::mapped.luid = b;
   assert(build_probe_cache_key().adapter_identity == "luid=0:2");
   assert(platf::dxgi::capture_tests == 2);
+
+  // A transient PyroWave failure leaves the ordinary adapter cache usable.
+  state.cache_key = cached;
+  state.valid = true;
+  state.advertised_capabilities = {.hevc_mode = 3, .av1_mode = 2};
+  state.pending_pyrowave_probe_adapter = platf::adapter_id_t {0, 1};
+  retry_cached_pyrowave_probe(build_probe_cache_key());
+  assert(pyrowave_probe_calls == 0);
+  retry_cached_pyrowave_probe(cached);
+  assert(pyrowave_probe_calls == 1);
+  assert(state.pending_pyrowave_probe_adapter);
+  assert(state.advertised_capabilities.pyrowave_mode == 0);
+  retry_cached_pyrowave_probe(cached);
+  assert(pyrowave_probe_calls == 1);
+
+  state.pyrowave_probe_retry_after = {};
+  next_pyrowave_mode = 2;
+  retry_cached_pyrowave_probe(cached);
+  assert(pyrowave_probe_calls == 2);
+  assert(!state.pending_pyrowave_probe_adapter);
+  assert(state.valid && state.cache_key == cached);
+  assert(state.advertised_capabilities.hevc_mode == 3);
+  assert(state.advertised_capabilities.av1_mode == 2);
+  assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
+  retry_cached_pyrowave_probe(cached);
+  assert(pyrowave_probe_calls == 2);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
