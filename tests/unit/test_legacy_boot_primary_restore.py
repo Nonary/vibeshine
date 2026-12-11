@@ -67,6 +67,13 @@ controller_methods = "\n".join(extract(signature) for signature in (
     "static bool equals_ci(", "static bool is_virtual_display_device(",
     "static bool is_active_display_device(",
 ))
+filter_call = "return found->second;"
+if "filter_loaded_snapshot(" in legacy:
+    controller_methods += "\n" + extract("std::optional<LoadedSnapshot> filter_loaded_snapshot(")
+    filter_args = "found->second, path, missing_device"
+    if "bool allow_missing_devices = false" in legacy:
+        filter_args += ", allow_missing_devices"
+    filter_call = f"return filter_loaded_snapshot({filter_args});"
 if "live_desktop_to_preserve(" in legacy:
     controller_methods += extract(
         "std::optional<display_device::DisplaySettingsSnapshot> live_desktop_to_preserve(")
@@ -74,8 +81,9 @@ service_methods = "\n".join(extract(signature) for signature in (
     "static display_device::ActiveTopology canonical_topology(",
     "static bool equal_snapshots_strict(", "bool read_stable_snapshot(",
     "bool quiet_period(", "bool promote_current_snapshot_to_previous(",
-    "void clear_session_restore_snapshots_after_golden(",
-    "bool apply_session_snapshot_from_path(", "bool try_restore_once_if_valid(",
+    "void clear_session_restore_snapshots_after_golden(", "bool should_skip_golden(",
+    "bool apply_golden_and_confirm(", "bool apply_session_snapshot_from_path(",
+    "bool try_restore_once_if_valid(", "static void restore_poll_proc(",
 ))
 service_methods += "\ntemplate<typename CancelPredicate>\n" + extract("static bool wait_with_cancel(")
 boot = legacy[legacy.index('Display helper started in restore mode (--restore flag)'):]
@@ -101,19 +109,25 @@ program = r'''
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
+#include "src/platform/windows/legacy_restore_event_policy.h"
+#include "src/platform/windows/recovery_status.h"
 using namespace std::chrono_literals;
+namespace recovery = display_helper::recovery_status;
 namespace fs = std::filesystem;
 struct FixtureClock {
   static inline std::chrono::steady_clock::time_point value {};
   static auto now() { return value; }
 };
 void fixture_sleep(std::chrono::milliseconds duration) { FixtureClock::value += duration; }
+void refresh_shell_after_display_change() {}
+void delete_restore_scheduled_task() {}
 struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) NullLog {}
 namespace display_device {
@@ -186,6 +200,7 @@ struct DisplayController {
     return devices;
   }
   auto snapshot_exclusions_copy() const { return exclusions; }
+  const auto &enumerate_devices(display_device::DeviceEnumerationDetail) const { return devices; }
   auto missing_devices_for_topology(const display_device::ActiveTopology &topology) const {
     std::vector<std::string> missing;
     for (const auto &group : topology) for (const auto &id : group) {
@@ -195,10 +210,14 @@ struct DisplayController {
     }
     return missing;
   }
-  std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(const fs::path &path) const {
+  std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(
+      const fs::path &path, display_device::ActiveTopology * = nullptr,
+      bool *missing_device = nullptr, bool allow_missing_devices = false) const {
+    (void) allow_missing_devices;
+    if (missing_device) *missing_device = false;
     const auto found = files.find(path);
     if (!fs::exists(path) || found == files.end()) return std::nullopt;
-    return found->second;
+    ''' + filter_call + r'''
   }
   std::optional<Snapshot> load_display_settings_snapshot(const fs::path &path) const {
     const auto loaded = load_display_settings_snapshot_with_metadata(path);
@@ -224,18 +243,50 @@ struct ServiceState {
   std::atomic<uint64_t> restore_cancel_generation {7};
   std::atomic<long long> last_session_restore_success_ms {0};
 ''' + flag_declaration + r'''
-  int golden_attempts = 0, golden_fallbacks = 0;
+  enum class RestoreWindow { Primary, Event };
+  static constexpr auto kRestoreWindowEvent = 30s;
+  std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Primary};
+  std::atomic<long long> restore_active_until_ms {0}, last_restore_event_ms {0};
+  std::atomic<uint64_t> restore_origin_epoch {3};
+  std::atomic<bool> restore_stage_running {false}, restore_poll_active {true};
+  std::atomic<bool> retry_revert_on_topology {false}, event_pump_running {true};
+  std::atomic<bool> *running_flag = nullptr;
+  struct EventPump { void stop() {} } event_pump;
+  recovery::policy recovery_status;
+  display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
+  std::mutex restore_event_mutex;
+  int golden_fallbacks = 0, restore_failures = 0, event_waits = 0;
+  std::string unresolved_reason;
   void reset_pending_golden_session_fallbacks() { golden_fallbacks = 0; }
   int note_pending_golden_session_fallback() { return ++golden_fallbacks; }
-  void register_unresolved_golden_restore_request(const char *) {}
+  void register_unresolved_golden_restore_request(const char *reason) { unresolved_reason = reason; }
   void note_golden_restore_issue(const char *) {}
-  bool apply_golden_and_confirm(std::stop_token, uint64_t) {
-    ++golden_attempts;
-    const auto loaded = controller.load_display_settings_snapshot_with_metadata(golden_path);
-    if (!loaded) return false;
-    controller.apply_snapshot(loaded->snapshot);
-    clear_session_restore_snapshots_after_golden();
-    return true;
+  void clear_golden_restore_status(const char *) {}
+  std::set<std::string> known_present_devices() const {
+    std::set<std::string> ids;
+    for (const auto &device : controller.devices) ids.insert(device.m_device_id);
+    return ids;
+  }
+  static auto steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(FixtureClock::now().time_since_epoch()).count();
+  }
+  bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds duration) {
+    assert(++event_waits <= 2); // Detect a lost deadline without hanging the fixture.
+    fixture_sleep(duration);
+    return false;
+  }
+  bool await_restore_backoff(std::stop_token) { return true; }
+  void reset_restore_backoff() {}
+  void register_restore_failure() { ++restore_failures; }
+  void begin_restore_stage_reconciliation(uint64_t) {}
+  bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
+  bool reconcile_deferred_physical_return(uint64_t) { return false; }
+  bool deferred_physical_return_waiting_for_quiet_period() { return false; }
+  uint64_t current_recovery_ticket() const { return recovery_status.ticket(); }
+  bool should_exit_after_restore() const { return true; }
+  void clear_restore_origin() { restore_origin_epoch.store(0); }
+  void publish_recovery_status(recovery::status value, uint64_t ticket, uint64_t generation, uint64_t epoch) {
+    assert(recovery_status.publish(value, ticket, generation, epoch));
   }
 ''' + service_methods + r'''
 };
@@ -395,6 +446,67 @@ void exact_restore_control(const fs::path &root, const std::string &kind) {
   else assert(contents(f.state.session_previous_path) == "current-marker");
   assert(f.state.always_restore_from_golden.load() == (kind == "golden" || kind == "golden_missing"));
 }
+void restore_available_session_monitor(const fs::path &root, bool narrower_golden) {
+  Fixture f(root, narrower_golden ? "narrower_golden" : "all_snapshots_missing_device");
+  auto &state = f.state;
+  std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
+  const auto available = snapshot({"A"});
+  state.controller.live = available;
+  state.controller.live.m_modes.at("A") = 120;
+  f.save(state.session_current_path, snapshot({"A", "B"}), "original-A+B");
+  auto golden = narrower_golden ? available : snapshot({"A", "B"});
+  golden.m_modes.at("A") = 75;
+  f.save(state.golden_path, golden, "golden");
+  if (!narrower_golden) f.save(state.session_previous_path, golden, "old-session");
+
+  assert(f.run());
+  assert(state.controller.applied == std::vector<Snapshot> {available});
+  assert(state.controller.live.m_modes.at("A") == 60);
+  assert(!fs::exists(state.session_current_path));
+  assert(contents(state.session_previous_path) == "original-A+B");
+}
+
+void restore_available_golden_monitor(const fs::path &root) {
+  Fixture f(root, "only_golden_has_available_mode");
+  auto &state = f.state;
+  std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
+  const auto available = snapshot({"A"});
+  state.controller.live = available;
+  state.controller.live.m_modes.at("A") = 120;
+  f.save(state.session_current_path, snapshot({"B"}), "disconnected-session");
+  f.save(state.golden_path, snapshot({"A", "B"}), "golden");
+
+  assert(f.run());
+  assert(state.controller.applied == std::vector<Snapshot> {available});
+  assert(contents(state.session_current_path) == "disconnected-session");
+  assert(contents(state.golden_path) == "golden");
+}
+
+void golden_fallback_retry_crosses_deadline(const fs::path &root) {
+  Fixture f(root, "golden_fallback_retry_crosses_deadline");
+  auto &state = f.state;
+  std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
+  const auto available = snapshot({"A"});
+  state.controller.live = available;
+  state.controller.live.m_modes.at("A") = 120;
+  f.save(state.session_previous_path, available, "session-A");
+  f.save(state.golden_path, snapshot({"B"}), "golden-B");
+  state.always_restore_from_golden.store(true);
+  state.restore_active_until_ms.store(2100);
+  state.recovery_status.begin(11, 7, 3);
+
+  ServiceState::restore_poll_proc({}, &state);
+
+  assert(state.controller.applied == std::vector<Snapshot> {available});
+  assert(state.restore_failures == 2 && state.event_waits == 2);
+  assert(state.unresolved_reason == "restore window exhausted");
+  assert(!state.restore_requested.load() && !state.restore_poll_active.load());
+  assert(state.recovery_status.query(11, 7, 3, 7, 3, state.restore_poll_active.load(), false, false)
+         == recovery::status::failed);
+  assert(contents(state.session_previous_path) == "session-A");
+  assert(contents(state.golden_path) == "golden-B");
+}
+
 int main(int argc, char **argv) {
   assert(argc == 3);
   const fs::path root(argv[1]);
@@ -405,6 +517,10 @@ int main(int argc, char **argv) {
   else if (name == "cancel") drift_or_cancel(root, true);
   else if (name == "invalid_saved") invalid_saved_topology(root);
   else if (name.starts_with("late_") || name.ends_with("_during_revalidation")) late_preservation_transition(root, name);
+  else if (name == "narrower_golden" || name == "all_snapshots_missing_device")
+    restore_available_session_monitor(root, name == "narrower_golden");
+  else if (name == "only_golden_has_available_mode") restore_available_golden_monitor(root);
+  else if (name == "golden_fallback_retry_crosses_deadline") golden_fallback_retry_crosses_deadline(root);
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
 }
@@ -415,7 +531,9 @@ cases = ["boot_current", "boot_previous", "drift", "cancel", "invalid_saved", "o
          "partial_baseline", "virtual", "virtual_primary", "unknown_enumeration",
          "missing_primary_mode", "inactive_primary", "invalid_live", "late_virtual",
          "late_virtual_previous", "late_physical", "late_cancel", "late_stop", "late_golden",
-         "late_exclusion", "virtual_during_revalidation", "cancel_during_revalidation"]
+         "late_exclusion", "virtual_during_revalidation", "cancel_during_revalidation",
+         "narrower_golden", "all_snapshots_missing_device", "only_golden_has_available_mode",
+         "golden_fallback_retry_crosses_deadline"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):
@@ -432,7 +550,7 @@ else:
         source.write_text(program)
         binary = directory / "fixture"
         subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
-                        str(source), "-o", str(binary)], check=True)
+                        "-I", str(args.repo), str(source), "-o", str(binary)], check=True)
         results = []
         for case in cases:
             result = subprocess.run([str(binary), str(directory), case], capture_output=True, text=True)

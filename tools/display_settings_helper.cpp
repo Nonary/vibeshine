@@ -1254,7 +1254,8 @@ namespace {
     std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(
       const std::filesystem::path &path,
       display_device::ActiveTopology *raw_topology = nullptr,
-      bool *missing_baseline_device = nullptr
+      bool *missing_baseline_device = nullptr,
+      bool allow_missing_devices = false
     ) const {
       if (missing_baseline_device) {
         *missing_baseline_device = false;
@@ -1307,13 +1308,15 @@ namespace {
       return filter_loaded_snapshot(
         {std::move(snap), snapshot_version, has_layout_data, std::move(layout_rotations)},
         path,
-        missing_baseline_device);
+        missing_baseline_device,
+        allow_missing_devices);
     }
 
     std::optional<LoadedSnapshot> filter_loaded_snapshot(
       LoadedSnapshot loaded,
       const std::filesystem::path &path,
-      bool *missing_baseline_device
+      bool *missing_baseline_device,
+      bool allow_missing_devices = false
     ) const {
       auto &snap = loaded.snapshot;
       auto &layout_rotations = loaded.layout_rotations;
@@ -1388,6 +1391,7 @@ namespace {
         return exclusions_norm.empty() || !exclusions_norm.count(norm);
       };
 
+      bool has_missing_device = false;
       display_device::ActiveTopology filtered_topology;
       for (const auto &grp : snap.m_topology) {
         std::vector<std::string> filtered_grp;
@@ -1398,14 +1402,15 @@ namespace {
           } else if (valid_devices_norm.contains(norm)) {
             filtered_grp.push_back(device_id);
           } else if (!present_devices_norm.contains(norm)) {
-            // An unavailable saved path must not turn a complete desktop
-            // baseline into a different, narrower one.
+            has_missing_device = true;
             if (missing_baseline_device) {
               *missing_baseline_device = !snap.m_modes.empty();
             }
-            BOOST_LOG(warning) << "Snapshot load rejected: baseline device is no longer available: "
-                               << device_id << " for path=" << path.string();
-            return std::nullopt;
+            if (!allow_missing_devices) {
+              BOOST_LOG(warning) << "Snapshot load rejected: baseline device is no longer available: "
+                                 << device_id << " for path=" << path.string();
+              return std::nullopt;
+            }
           }
         }
         if (!filtered_grp.empty()) {
@@ -1442,6 +1447,10 @@ namespace {
         } else {
           ++it;
         }
+      }
+      if (has_missing_device && snap.m_modes.empty()) {
+        BOOST_LOG(info) << "Snapshot load rejected: no saved modes for available displays at " << path.string();
+        return std::nullopt;
       }
       for (auto it = snap.m_hdr_states.begin(); it != snap.m_hdr_states.end();) {
         if (!is_allowed(it->first)) {
@@ -3706,18 +3715,18 @@ namespace {
     // Performs up to two attempts (initial + one retry) with short pauses to allow
     // Windows to settle. Returns true only if the post-apply signature exactly
     // matches the golden snapshot signature.
-    bool apply_golden_and_confirm(std::stop_token st, uint64_t guard_generation) {
-      auto golden_loaded = controller.load_display_settings_snapshot_with_metadata(golden_path);
-      if (!golden_loaded) {
-        BOOST_LOG(warning) << "Golden restore snapshot not found; cannot perform revert.";
-        return false;
-      }
-      const auto &golden = golden_loaded->snapshot;
-      const auto &golden_layouts = golden_loaded->layout_rotations;
-      const bool require_layout_match = golden_loaded->has_layout_data;
-      if (!require_layout_match && golden_loaded->snapshot_version < DisplayController::snapshot_layout_version_latest) {
+    bool apply_golden_and_confirm(
+      const DisplayController::LoadedSnapshot &loaded,
+      bool missing_device,
+      std::stop_token st,
+      uint64_t guard_generation
+    ) {
+      const auto &golden = loaded.snapshot;
+      const auto &golden_layouts = loaded.layout_rotations;
+      const bool require_layout_match = loaded.has_layout_data;
+      if (!require_layout_match && loaded.snapshot_version < DisplayController::snapshot_layout_version_latest) {
         BOOST_LOG(info) << "Golden restore snapshot uses legacy schema (version "
-                        << golden_loaded->snapshot_version << "): no display layout metadata.";
+                        << loaded.snapshot_version << "): no display layout metadata.";
       }
 
       if (should_skip_golden(golden)) {
@@ -3734,6 +3743,15 @@ namespace {
           return true;
         }
         return st.stop_possible() && st.stop_requested();
+      };
+
+      const auto finish_golden_restore = [&]() {
+        if (missing_device) {
+          BOOST_LOG(info) << "Golden fallback restored available displays; retaining restore snapshots.";
+          return;
+        }
+        clear_session_restore_snapshots_after_golden();
+        clear_golden_restore_status("restore confirmed");
       };
 
       auto confirm_current_matches_golden = [&]() -> bool {
@@ -3754,9 +3772,7 @@ namespace {
         return false;
       }
       if (confirm_current_matches_golden()) {
-        BOOST_LOG(info) << "Golden restore confirmed without apply; clearing session restore snapshots.";
-        clear_session_restore_snapshots_after_golden();
-        clear_golden_restore_status("restore confirmed");
+        finish_golden_restore();
         return true;
       }
 
@@ -3778,9 +3794,7 @@ namespace {
                       << ", layout_match=" << (layout_ok_1 ? "true" : "false")
                       << ", match=" << (ok ? "true" : "false");
       if (ok) {
-        BOOST_LOG(info) << "Golden restore confirmed; clearing session restore snapshots.";
-        clear_session_restore_snapshots_after_golden();
-        clear_golden_restore_status("restore confirmed");
+        finish_golden_restore();
         return true;
       }
 
@@ -3795,9 +3809,7 @@ namespace {
         return false;
       }
       if (confirm_current_matches_golden()) {
-        BOOST_LOG(info) << "Golden restore confirmed before retry apply; clearing session restore snapshots.";
-        clear_session_restore_snapshots_after_golden();
-        clear_golden_restore_status("restore confirmed");
+        finish_golden_restore();
         return true;
       }
       (void) controller.apply_snapshot(golden, require_layout_match ? &golden_layouts : nullptr);
@@ -3813,9 +3825,7 @@ namespace {
                       << ", layout_match=" << (layout_ok_2 ? "true" : "false")
                       << ", match=" << (ok ? "true" : "false");
       if (ok) {
-        BOOST_LOG(info) << "Golden restore confirmed (retry); clearing session restore snapshots.";
-        clear_session_restore_snapshots_after_golden();
-        clear_golden_restore_status("restore confirmed");
+        finish_golden_restore();
       }
       return ok;
     }
@@ -3831,7 +3841,8 @@ namespace {
     ) {
       attempted = false;
       preserved_live_desktop = false;
-      auto base_loaded = controller.load_display_settings_snapshot_with_metadata(path);
+      // Filter the restore candidate in memory. Promotion still moves the full saved file.
+      auto base_loaded = controller.load_display_settings_snapshot_with_metadata(path, nullptr, nullptr, true);
       if (!base_loaded) {
         BOOST_LOG(info) << (label ? label : "session") << " snapshot not available.";
         return false;
@@ -4021,15 +4032,18 @@ namespace {
       }
 
       // Lambda to try golden restore
-      auto try_golden = [&]() -> bool {
+      auto try_golden = [&](bool allow_missing_devices = false) -> bool {
         if (cancelled()) {
           return false;
         }
-        if (auto golden = controller.load_display_settings_snapshot(golden_path)) {
+        bool missing_device = false;
+        const auto golden = controller.load_display_settings_snapshot_with_metadata(
+          golden_path, nullptr, &missing_device, allow_missing_devices);
+        if (golden && (!allow_missing_devices || missing_device)) {
           if (cancelled()) {
             return false;
           }
-          if (auto missing = controller.missing_devices_for_topology(golden->m_topology); !missing.empty()) {
+          if (auto missing = controller.missing_devices_for_topology(golden->snapshot.m_topology); !missing.empty()) {
             std::string joined;
             for (size_t i = 0; i < missing.size(); ++i) {
               if (i > 0) {
@@ -4041,8 +4055,8 @@ namespace {
             note_golden_restore_issue("missing_devices");
             return false;
           }
-          if (controller.validate_topology_with_os(golden->m_topology)) {
-            if (apply_golden_and_confirm(st, guard_generation)) {
+          if (controller.validate_topology_with_os(golden->snapshot.m_topology)) {
+            if (apply_golden_and_confirm(*golden, missing_device, st, guard_generation)) {
               return true;
             }
             if (!cancelled()) {
@@ -4121,6 +4135,7 @@ namespace {
         // they cannot complete a request whose configured authoritative
         // baseline is still pending.
         if (!try_session_snapshots()) {
+          (void) try_golden(true);
           reset_pending_golden_session_fallbacks();
           return false;
         }
@@ -4147,11 +4162,7 @@ namespace {
           reset_pending_golden_session_fallbacks();
           return true;
         }
-        if (tried_golden_before_previous) {
-          reset_pending_golden_session_fallbacks();
-          return false;
-        }
-        const bool restored_golden = try_golden();
+        const bool restored_golden = (!tried_golden_before_previous && try_golden()) || try_golden(true);
         reset_pending_golden_session_fallbacks();
         return restored_golden;
       }
@@ -4654,7 +4665,6 @@ namespace {
           continue;
         }
 
-        const auto window_deadline_ms = self->restore_active_until_ms.load(std::memory_order_acquire);
         last_attempt_ticket = self->current_recovery_ticket();
         self->begin_restore_stage_reconciliation(guard_generation);
         bool success = false;
@@ -4723,16 +4733,8 @@ namespace {
           return;
         }
 
+        // Let the next iteration observe expiry and handle any intervening display event.
         self->register_restore_failure();
-
-        const auto post_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch()
-        )
-                               .count();
-        if (window_deadline_ms != 0 && post_ms > window_deadline_ms) {
-          self->restore_active_until_ms.store(0, std::memory_order_release);
-          self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-        }
       }
       self->restore_stage_running.store(false, std::memory_order_release);
       self->restore_poll_active.store(false, std::memory_order_release);
