@@ -29,16 +29,17 @@ namespace platf::udp_batch_retry {
 
   class retry_t {
   public:
-    // Keep one pressure deadline across all syscalls for the batch, including
-    // after a partial send. The first successful attempt needs no clock read.
+    // Give each chunk one nonblocking attempt. Share a single pressure deadline
+    // across the batch for any waits and retries.
     template<class Send, class Wait, class Cancelled, class Now>
     ssize_t send(Send &&attempt, Wait &&wait, Cancelled &&cancelled, Now &&now) {
+      bool retrying = false;
       for (;;) {
         if (cancelled()) {
           errno = ECANCELED;
           return -1;
         }
-        if (deadline && now() >= *deadline) {
+        if (retrying && now() >= *deadline) {
           errno = EAGAIN;
           return -1;
         }
@@ -57,6 +58,7 @@ namespace platf::udp_batch_retry {
           errno = EAGAIN;
           return -1;
         }
+        retrying = true;
       }
     }
 

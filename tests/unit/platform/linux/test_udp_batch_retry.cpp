@@ -57,6 +57,36 @@ TEST(LinuxUdpBatchRetry, PressureBudgetIsSharedAcrossPartialProgress) {
   EXPECT_EQ(sender.time.time_since_epoch(), retry::retry_budget);
 }
 
+TEST(LinuxUdpBatchRetry, ExpiredBudgetStillAttemptsRemainingChunk) {
+  sender_t sender {.errors = {EAGAIN, 0, 0}};
+  std::size_t blocks_accepted = 0;
+  std::vector<std::size_t> chunk_offsets;
+  const auto error = retry::send_blocks(46, blocks_accepted, [&](std::size_t offset) {
+    chunk_offsets.push_back(offset);
+    if (offset == 0) {
+      return sender.send(43);
+    }
+    sender.time += 1ms;
+    return sender.send(3);
+  });
+  EXPECT_EQ(error, 0);
+  EXPECT_EQ(blocks_accepted, 46u);
+  EXPECT_EQ(chunk_offsets, (std::vector<std::size_t> {0, 43}));
+  EXPECT_EQ(sender.attempts, 3u);
+  EXPECT_EQ(sender.waits, 1u);
+}
+
+TEST(LinuxUdpBatchRetry, ExpiredBudgetDoesNotWaitWhenRemainingChunkWouldBlock) {
+  sender_t sender {.errors = {EAGAIN, 0, EWOULDBLOCK}};
+  ASSERT_EQ(sender.send(43), 43);
+  sender.time += 1ms;
+  const auto sent = sender.send(3);
+  EXPECT_EQ(errno, EAGAIN);
+  EXPECT_EQ(sent, -1);
+  EXPECT_EQ(sender.attempts, 3u);
+  EXPECT_EQ(sender.waits, 1u);
+}
+
 TEST(LinuxUdpBatchRetry, CancellationBeforeSendAndAfterWaitPreventsFurtherAttempts) {
   sender_t stopped {.errors = {}, .cancelled = true};
   const auto stopped_result = stopped.send();
