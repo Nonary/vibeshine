@@ -108,6 +108,12 @@ namespace video {
   pyrowave_probe_endpoint();
   cached_caps.pyrowave_mode = 2;
  }
+ thread_pool_util::ThreadPool pyrowave_probe_pool;
+ void schedule_pending_pyrowave_probe(std::string_view adapter_identity) {
+  if (adapter_identity == "luid=0:1") {
+   pyrowave_probe_pool.push(retry_pending_pyrowave_probe);
+  }
+ }
 }
 namespace nvhttp {
  std::mutex launch_request_mutex,stream_lifecycle_gate;
@@ -177,21 +183,36 @@ void sleep_during_pyrowave_retry() {
  const auto available = nvhttp::paired_power_actions.capabilities(hooks, now);
  check(available.available, "idle paired client gets a sleep token before the retry");
 
+ video::pyrowave_probe_endpoint = [] {};
+ const auto first = nvhttp::advertised_encoder_capabilities_for_http();
+ check(first.probe_complete && first.advertised.hevc_mode == 3 && first.advertised.av1_mode == 2 &&
+        first.advertised.pyrowave_mode == 0 && VDISPLAY::ensure_calls == 0,
+       "cached discovery returns ordinary capabilities before the PyroWave retry");
+ if (video::pyrowave_probe_pool.tasks.empty()) {
+  check(false, "cached discovery schedules the retry on a separate worker");
+  return;
+ }
+
  Gate retry;
  video::pyrowave_probe_endpoint = [&] { retry.block(); };
- auto discovery = std::async(std::launch::async, nvhttp::advertised_encoder_capabilities_for_http);
+ auto worker = std::async(std::launch::async, [] { video::pyrowave_probe_pool.run(); });
  if (retry.wait()) {
+  const auto pending = nvhttp::advertised_encoder_capabilities_for_http();
+  check(pending.probe_complete && pending.advertised.hevc_mode == 3 && pending.advertised.av1_mode == 2 &&
+         pending.advertised.pyrowave_mode == 0 && VDISPLAY::ensure_calls == 0,
+        "another discovery returns the cached codecs while the retry is still running");
   const auto result = nvhttp::paired_power_actions.sleep({"POST", available.token, true}, hooks, now);
   check(result == power::result_e::requested && response->status == 202 && native_calls == 1,
         "idle sleep is accepted while the cached PyroWave retry is still running");
  } else {
-  check(false, "cached discovery entered the PyroWave retry");
+  check(false, "the background worker entered the PyroWave retry");
  }
  retry.open();
- const auto caps = discovery.get();
+ worker.get();
+ const auto caps = nvhttp::advertised_encoder_capabilities_for_http();
  check(caps.probe_complete && caps.advertised.hevc_mode == 3 && caps.advertised.av1_mode == 2 &&
         caps.advertised.pyrowave_mode == 2 && VDISPLAY::ensure_calls == 0,
-       "cached discovery updates PyroWave without probing a temporary display or losing ordinary codecs");
+       "later discovery advertises the completed PyroWave result with the ordinary codecs");
 }
 int main(int argc, char **argv) {
  if (argc != 2) return 2;

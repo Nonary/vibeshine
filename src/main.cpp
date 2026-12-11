@@ -1016,6 +1016,12 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+#ifdef _WIN32
+  // Either HTTP server can schedule a cached PyroWave retry.
+  auto pyrowave_probe_join_guard = util::fail_guard([] {
+    video::wait_for_pending_pyrowave_probe();
+  });
+#endif
   std::thread configThread {confighttp::start};
 
   // Produce the capability cache before discovery can advertise the service
@@ -1108,6 +1114,10 @@ int main(int argc, char *argv[]) {
   httpThread.join();
   shutdown_phase_state.set(shutdown_phase::phase_e::config_thread_join);
   configThread.join();
+#ifdef _WIN32
+  video::wait_for_pending_pyrowave_probe();
+  pyrowave_probe_join_guard.disable();
+#endif
   shutdown_phase_state.set(shutdown_phase::phase_e::rtsp_thread_join);
   rtspThread.join();
 

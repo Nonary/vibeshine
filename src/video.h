@@ -19,6 +19,7 @@
 #include <optional>
 #include <functional>
 #include <string>
+#include <string_view>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -483,6 +484,11 @@ namespace video {
   );
 
 #ifdef _WIN32
+  /// Schedule a due retry for the adapter observed by a matching cache lookup.
+  void schedule_pending_pyrowave_probe(std::string_view adapter_identity);
+  /// Join the scheduled retry after both HTTP servers stop.
+  void wait_for_pending_pyrowave_probe();
+
   /// Retry an incomplete PyroWave probe on the current cached adapter when due.
   void retry_pending_pyrowave_probe();
 

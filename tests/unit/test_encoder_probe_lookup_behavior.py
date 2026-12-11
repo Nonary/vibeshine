@@ -18,9 +18,9 @@ root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
 
 
-def definition(marker):
+def definition(marker, opening='{'):
     start = source.index(marker)
-    brace = source.index('{', start)
+    brace = source.index(opening, start) + len(opening) - 1
     depth = 1
     end = brace + 1
     while depth:
@@ -34,11 +34,15 @@ prefix = r'''
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include "src/video_encoder_probe_policy.h"
 #ifndef _WIN32
@@ -103,12 +107,16 @@ struct advertised_encoder_capabilities_t {
   int av1_mode = 0;
   int pyrowave_mode = 0;
 };
+#define BOOST_LOG(level) std::cerr
+static std::mutex encoder_probe_mutex;
 static std::atomic_int active_pyrowave_mode {0};
-static int pyrowave_probe_calls = 0;
+static std::atomic_int pyrowave_probe_calls {0};
 static int next_pyrowave_mode = 0;
+static std::function<void()> pyrowave_probe_endpoint;
 int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
   assert(adapter == (platf::adapter_id_t {0, 1}));
   ++pyrowave_probe_calls;
+  if (pyrowave_probe_endpoint) pyrowave_probe_endpoint();
   return next_pyrowave_mode;
 }
 '''
@@ -120,7 +128,11 @@ production = '\n'.join([
     definition('struct EncoderProbeCacheState') + ';',
     definition('EncoderProbeCacheState &encoder_probe_cache_state()'),
     'auto &state = encoder_probe_cache_state();',
+    definition('void update_probe_cache(', ') {'),
+    definition('bool cached_pyrowave_probe_due('),
     definition('void retry_cached_pyrowave_probe('),
+    definition('void schedule_pending_pyrowave_probe('),
+    definition('void wait_for_pending_pyrowave_probe('),
     definition('platf::adapter_id_t adapter_id_from_luid'),
     definition('std::string adapter_cache_identity'),
     definition('std::string luid_cache_identity'),
@@ -242,6 +254,52 @@ int main() {
   assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
   retry_cached_pyrowave_probe(cached);
   assert(pyrowave_probe_calls == 2);
+
+  state.pending_pyrowave_probe_adapter = platf::adapter_id_t {0, 1};
+  state.advertised_capabilities.pyrowave_mode = 0;
+  active_pyrowave_mode = 0;
+  state.pyrowave_probe_retry_after = std::chrono::steady_clock::time_point::max();
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(!state.scheduled_pyrowave_probe.valid());
+  state.pyrowave_probe_retry_after = {};
+  schedule_pending_pyrowave_probe("luid=0:2");
+  assert(!state.scheduled_pyrowave_probe.valid());
+
+  // The discovery hint has gone away and lookup now sees adapter B. Retry
+  // adapter A from the matching snapshot while ordinary probing stays free.
+  std::promise<void> entered, release;
+  auto entered_probe = entered.get_future();
+  auto release_probe = release.get_future();
+  pyrowave_probe_endpoint = [&] {
+    entered.set_value();
+    release_probe.wait();
+  };
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(entered_probe.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(pyrowave_probe_calls == 3);
+
+  {
+    std::unique_lock probe_lock(encoder_probe_mutex, std::try_to_lock);
+    assert(probe_lock.owns_lock());
+    retry_cached_pyrowave_probe(cached);
+    assert(pyrowave_probe_calls == 3);
+    // Publish a replacement that retains the same adapter key.
+    update_probe_cache(cached, true, false, true, false, true, false,
+                       {.hevc_mode = 2, .av1_mode = 2}, platf::adapter_id_t {0, 1});
+  }
+  release.set_value();
+  wait_for_pending_pyrowave_probe();
+  assert(pyrowave_probe_calls == 3);
+  assert(state.advertised_capabilities.pyrowave_mode == 0 && active_pyrowave_mode == 0);
+
+  pyrowave_probe_endpoint = {};
+  state.pyrowave_probe_retry_after = {};
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  wait_for_pending_pyrowave_probe();
+  assert(pyrowave_probe_calls == 4);
+  assert(state.advertised_capabilities.hevc_mode == 2 && state.advertised_capabilities.av1_mode == 2);
+  assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
@@ -253,7 +311,7 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
         cpp = Path(temp) / (name + '.cpp')
         binary = Path(temp) / name
         cpp.write_text(prefix + code + main)
-        flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-I', str(root)]
+        flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-pthread', '-I', str(root)]
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         subprocess.run([args.compiler, *flags, str(cpp), '-o', str(binary)], check=True)

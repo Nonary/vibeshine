@@ -913,24 +913,21 @@ namespace nvhttp {
         }
         caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
       }
-      if (probe_complete && caps.pyrowave_mode != 0) {
+      if (probe_complete) {
         const auto source = lifecycle_lock.owns_lock() ? "matching-cache-after-gate" : "matching-cache";
+        if (caps.pyrowave_mode == 0) {
+          if (lifecycle_lock.owns_lock()) {
+            lifecycle_lock.unlock();
+          }
+          if (!has_active_or_stopping_stream_session()) {
+            video::schedule_pending_pyrowave_probe(adapter_identity);
+          }
+        }
         return publish(std::move(caps), true, source);
       }
 
-      // The cached PyroWave retry uses an isolated child and no temporary
-      // display. Keep the lifecycle gate free while waiting for it.
-      if (probe_complete && lifecycle_lock.owns_lock()) {
-        lifecycle_lock.unlock();
-      }
       if (has_active_or_stopping_stream_session()) {
-        return publish(std::move(caps), probe_complete, "active-or-stopping-session");
-      }
-
-      if (probe_complete) {
-        video::retry_pending_pyrowave_probe();
-        caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-        return publish(std::move(caps), probe_complete, "matching-cache-pyrowave");
+        return publish(std::move(caps), false, "active-or-stopping-session");
       }
 
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
