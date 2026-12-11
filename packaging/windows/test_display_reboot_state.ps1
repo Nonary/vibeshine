@@ -256,6 +256,13 @@ switch ($config.Entry) {
         Check $failedInventory (!($failedInventory.Events -match '^(create|probe|remove|delete):|^registry$|^stop/umdf$')) 'Unverified inventory must defer device changes and runtime recovery'
         Check $failedInventory ($failedInventory.HostStatus -eq 'Running' -and $failedInventory.BrokerStatus -eq 'Running') 'Inventory failure must restore services'
     }
+    $postCreateTimeout = Run-Case 'post-creation inventory exhausts its retry' @{
+        NodePresent = $false; BestEffort = $true; TimeoutAt = @('binding-query:2', 'binding-query:3')
+    }
+    $deviceEvents = $postCreateTimeout.Events -match '^(install|create|scan|binding-query|probe|remove|delete):|^registry$|^stop/umdf$'
+    Check $postCreateTimeout (($deviceEvents -join ' ') -eq 'install:1 scan:1 binding-query:15 create:1 install:2 scan:2 binding-query:15 binding-query:60') 'Post-creation timeout must leave the bound device for a later attempt'
+    Check $postCreateTimeout ($postCreateTimeout.Code -eq 0 -and !$postCreateTimeout.Reboot -and $postCreateTimeout.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Post-creation timeout must report optional setup failure'
+    Check $postCreateTimeout ($postCreateTimeout.HostStatus -eq 'Running' -and $postCreateTimeout.BrokerStatus -eq 'Running') 'Post-creation timeout must restore services'
     $stillMissing = Run-Case 'device still missing after creation' @{ NodePresent = $false; CreatedNodePresent = $false; BestEffort = $true }
     Check $stillMissing ($stillMissing.Code -eq 0 -and !$stillMissing.Reboot -and $stillMissing.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'A device still missing after creation must report optional setup failure'
     Check $stillMissing (@($stillMissing.Events -match '^create:').Count -eq 1 -and !($stillMissing.Events -match '^(probe|remove|delete):|^stop/umdf$')) 'Missing device recovery must stop after one creation attempt'

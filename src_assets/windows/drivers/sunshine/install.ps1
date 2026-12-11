@@ -1038,7 +1038,8 @@ function Grant-RegistryKeyAccess {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Identity,
-        [switch]$InheritToChildKeys
+        [switch]$InheritToChildKeys,
+        [switch]$SkipIfGranted
     )
 
     $identityReference = if ($Identity -match '^S-\d-\d+(-\d+)+$') {
@@ -1059,6 +1060,19 @@ function Grant-RegistryKeyAccess {
         [System.Security.AccessControl.PropagationFlags]::None,
         [System.Security.AccessControl.AccessControlType]::Allow
     )
+
+    if ($SkipIfGranted) {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        foreach ($existing in $acl.GetAccessRules($true, $false, $identityReference.GetType())) {
+            if ($existing.IdentityReference -eq $identityReference -and
+                $existing.AccessControlType -eq $rule.AccessControlType -and
+                ($existing.RegistryRights -band $rights) -eq $rights -and
+                $existing.InheritanceFlags -eq $rule.InheritanceFlags -and
+                $existing.PropagationFlags -eq $rule.PropagationFlags) {
+                return
+            }
+        }
+    }
 
     if ($Path.StartsWith('HKLM:\', [System.StringComparison]::OrdinalIgnoreCase)) {
         $subPath = $Path.Substring('HKLM:\'.Length)
@@ -1086,14 +1100,19 @@ function Grant-RegistryKeyAccess {
 }
 
 function Initialize-DriverStateRegistryAccess {
+    param([string]$DeviceInstanceId)
+
     $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
-    if (-not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
+    if (-not $DeviceInstanceId -and -not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
         return
     }
 
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         $applied = $false
         foreach ($deviceKey in @(Get-ChildItem -LiteralPath $enumRoot -ErrorAction SilentlyContinue)) {
+            if ($DeviceInstanceId -and $DeviceInstanceId -ine ('ROOT\DISPLAY\' + $deviceKey.PSChildName)) {
+                continue
+            }
             $properties = Get-ItemProperty -LiteralPath $deviceKey.PSPath -ErrorAction SilentlyContinue
             if (-not $properties -or -not ($properties.HardwareID -contains $hardwareId)) {
                 continue
@@ -1108,7 +1127,7 @@ function Initialize-DriverStateRegistryAccess {
                 continue
             }
 
-            Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys
+            Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys -SkipIfGranted:([bool]$DeviceInstanceId)
             Write-Host "[SunshineVirtualDisplay] Driver state registry access is ready at $parametersPath."
             $applied = $true
         }
@@ -1262,7 +1281,11 @@ function Repair-RetainedSunshineDevice {
     $target = Get-InfComponentVersion $infPath
     $health = Get-SunshineDeviceHealth
     if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 0 -and $health.Version -and $health.Version -ge $target) {
-        Write-Host '[SunshineVirtualDisplay] Present equal/newer device reports healthy; no device changes required.'
+        if ($health.Version -eq $target) {
+            # A previous install can bind the device before preparing its state key.
+            Initialize-DriverStateRegistryAccess -DeviceInstanceId $health.Node.DeviceID
+        }
+        Write-Host '[SunshineVirtualDisplay] Present equal/newer device reports healthy; no driver replacement required.'
         return
     }
     if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 22) {
