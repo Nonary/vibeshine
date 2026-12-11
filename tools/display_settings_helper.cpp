@@ -4128,11 +4128,15 @@ namespace {
           reset_pending_golden_session_fallbacks();
           return true;
         }
+        if (try_golden(GoldenCandidate::Partial)) {
+          // Keep polling for the full golden baseline after restoring the available displays.
+          reset_pending_golden_session_fallbacks();
+          return false;
+        }
         // Golden failed. Session snapshots can keep the machine usable, but
         // they cannot complete a request whose configured authoritative
         // baseline is still pending.
         if (!try_session_snapshots()) {
-          (void) try_golden(GoldenCandidate::Partial);
           reset_pending_golden_session_fallbacks();
           return false;
         }

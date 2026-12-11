@@ -515,6 +515,8 @@ void golden_restores_after_monitor_returns(const fs::path &root) {
   const auto previous = snapshot({"A"});
   auto golden = snapshot({"A", "B"});
   golden.m_modes.at("A") = 75;
+  auto available_golden = snapshot({"A"});
+  available_golden.m_modes.at("A") = 75;
   state.controller.live = previous;
   state.controller.live.m_modes.at("A") = 120;
   f.save(state.session_previous_path, previous, "session-A");
@@ -524,7 +526,9 @@ void golden_restores_after_monitor_returns(const fs::path &root) {
   state.recovery_status.begin(11, 7, 3);
   state.on_event_wait = [&](int wait) {
     if (wait == 1) {
-      assert(state.controller.live == previous);
+      assert(state.controller.live == available_golden);
+      assert(state.restore_requested.load());
+      assert(contents(state.session_previous_path) == "session-A");
       state.controller.devices.push_back({"B", "", "Physical", {}, {}});
     }
   };
@@ -533,35 +537,44 @@ void golden_restores_after_monitor_returns(const fs::path &root) {
 
   assert(state.recovery_status.query(11, 7, 3, 7, 3, state.restore_poll_active.load(), false, false)
          == recovery::status::restored);
-  assert((state.controller.applied == std::vector<Snapshot> {previous, golden}));
+  assert((state.controller.applied == std::vector<Snapshot> {available_golden, golden}));
   assert(state.controller.live == golden);
   assert(!fs::exists(state.session_previous_path));
   assert(contents(state.golden_path) == "golden-A+B");
 }
 
-void golden_fallback_retry_crosses_deadline(const fs::path &root) {
-  Fixture f(root, "golden_fallback_retry_crosses_deadline");
+void golden_retry_crosses_deadline(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
   auto &state = f.state;
   std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
-  const auto available = snapshot({"A"});
-  state.controller.live = available;
+  const auto session = snapshot({"A"});
+  state.controller.live = session;
   state.controller.live.m_modes.at("A") = 120;
-  f.save(state.session_previous_path, available, "session-A");
-  f.save(state.golden_path, snapshot({"B"}), "golden-B");
+  f.save(state.session_previous_path, session, "session-A");
+  const bool has_available_golden = name == "partial_golden_retry_crosses_deadline";
+  auto golden = has_available_golden ? snapshot({"A", "B"}) : snapshot({"B"});
+  auto expected = session;
+  if (has_available_golden) {
+    golden.m_modes.at("A") = 75;
+    expected.m_modes.at("A") = 75;
+  }
+  f.save(state.golden_path, golden, "golden");
   state.always_restore_from_golden.store(true);
   state.restore_active_until_ms.store(2100);
   state.recovery_status.begin(11, 7, 3);
 
   ServiceState::restore_poll_proc({}, &state);
 
-  assert(state.controller.applied == std::vector<Snapshot> {available});
+  assert(state.controller.applied == std::vector<Snapshot> {expected});
+  assert(state.controller.live == expected);
+  assert(state.last_session_restore_success_ms.load() == 0);
   assert(state.restore_failures == 2 && state.event_waits == 2);
   assert(state.unresolved_reason == "restore window exhausted");
   assert(!state.restore_requested.load() && !state.restore_poll_active.load());
   assert(state.recovery_status.query(11, 7, 3, 7, 3, state.restore_poll_active.load(), false, false)
          == recovery::status::failed);
   assert(contents(state.session_previous_path) == "session-A");
-  assert(contents(state.golden_path) == "golden-B");
+  assert(contents(state.golden_path) == "golden");
 }
 
 int main(int argc, char **argv) {
@@ -579,7 +592,8 @@ int main(int argc, char **argv) {
   else if (name == "only_golden_has_available_mode") restore_available_golden_monitor(root);
   else if (name == "partial_golden_before_previous") partial_golden_before_previous(root);
   else if (name == "golden_restores_after_monitor_returns") golden_restores_after_monitor_returns(root);
-  else if (name == "golden_fallback_retry_crosses_deadline") golden_fallback_retry_crosses_deadline(root);
+  else if (name == "golden_fallback_retry_crosses_deadline" || name == "partial_golden_retry_crosses_deadline")
+    golden_retry_crosses_deadline(root, name);
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
 }
@@ -593,7 +607,7 @@ cases = ["boot_current", "boot_previous", "drift", "cancel", "invalid_saved", "o
          "late_exclusion", "virtual_during_revalidation", "cancel_during_revalidation",
          "narrower_golden", "all_snapshots_missing_device", "only_golden_has_available_mode",
          "partial_golden_before_previous", "golden_restores_after_monitor_returns",
-         "golden_fallback_retry_crosses_deadline"]
+         "golden_fallback_retry_crosses_deadline", "partial_golden_retry_crosses_deadline"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):
