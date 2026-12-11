@@ -18,7 +18,7 @@ namespace pyrowave::host {
     return nullptr;
   }
 
-  bool probe(const std::optional<platf::adapter_id_t> &, std::string &detail) {
+  std::optional<bool> probe(const std::optional<platf::adapter_id_t> &, std::string &detail) {
   #if defined(SUNSHINE_ENABLE_PYROWAVE)
     detail = "PyroWave encoding is not implemented on this platform yet";
   #else

@@ -18,6 +18,19 @@ def statement(signature):
 terminal=body('  void terminate_all_streams_from_host(');post=body('  void post_sleep(')
 capabilities=body('  struct http_encoder_capabilities_t ')+';\n'+body(
     '    http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', '    ')
+
+def windows_start_probe(handler):
+ start = nv.index('#ifdef _WIN32\n      bool encoder_probe_failed = false;', nv.index(f'  void {handler}('))
+ start = nv.index('\n', start) + 1
+ probe = nv[start:nv.index('#else', start)]
+ return (
+    f'bool {handler}_encoder_probe_failed() {{\n'
+    ' const struct { bool virtual_display; } session {false};\n'
+    ' const auto *launch_session = &session;\n'
+    + probe + ' return encoder_probe_failed;\n}\n'
+ )
+
+start_probes=windows_start_probe('launch')+windows_start_probe('resume')
 adapter=statement('    auto run_on_blocking_pool =')+'\n'+statement('    auto run_blocking_nvhttp =')
 route=statement('    https_server.resource["^/power-actions/v1/sleep$"]')
 support=r'''
@@ -83,12 +96,13 @@ namespace util {
 }
 namespace VDISPLAY {
  int ensure_calls = 0;
- struct ensure_result_t {
+ struct ensure_display_result {
   bool owns_temporary_probe_request() const { return false; }
   bool ready_for_capture() const { return false; }
  };
- ensure_result_t ensure_display(const std::optional<LUID> &) { ++ensure_calls; return {}; }
- void cleanup_ensure_display(const ensure_result_t &) {}
+ ensure_display_result ensure_display(const std::optional<LUID> & = std::nullopt) { ++ensure_calls; return {}; }
+ void cleanup_ensure_display(const ensure_display_result &) {}
+ namespace policy { bool should_ensure_probe_display(bool virtual_display) { return !virtual_display; } }
 }
 namespace video {
  using encoder_probe_adapter_hint_lease_t = unsigned;
@@ -98,6 +112,9 @@ namespace video {
   int hevc_mode, av1_mode, pyrowave_mode;
  };
  advertised_encoder_capabilities_t cached_caps {3, 2, 0};
+ bool has_successful_encoder_probe() { return true; }
+ int ordinary_probe_calls = 0;
+ int probe_encoders() { ++ordinary_probe_calls; return 0; }
  std::function<void()> pyrowave_probe_endpoint;
  advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *complete, std::string *identity) {
   *complete = true;
@@ -175,6 +192,17 @@ void late(){
  check(response->status==503&&native_calls==0,"actual sleep route cannot accept power action during terminal physical recovery");
  physical.open();terminal.get();
 }
+void cached_stream_starts_skip_pyrowave_retry() {
+ int child_calls = 0;
+ video::pyrowave_probe_endpoint = [&] { ++child_calls; };
+ check(!nvhttp::launch_encoder_probe_failed(), "cached launch passes encoder admission");
+ check(child_calls == 0, "cached launch does not call the due PyroWave retry");
+ check(!nvhttp::resume_encoder_probe_failed(), "cached resume passes encoder admission");
+ check(child_calls == 0, "cached resume does not call the due PyroWave retry");
+ check(video::ordinary_probe_calls == 0 && VDISPLAY::ensure_calls == 0 &&
+        video::pyrowave_probe_pool.tasks.empty() && video::cached_caps.pyrowave_mode == 0,
+       "cached starts keep the ordinary cache and leave PyroWave work to discovery");
+}
 void sleep_during_pyrowave_retry() {
  namespace power = nvhttp::power_action;
  const power::service_t::clock::time_point now {};
@@ -222,11 +250,12 @@ int main(int argc, char **argv) {
  else if (name == "native") admitted(false);
  else if (name == "late") late();
  else if (name == "pyrowave-retry") sleep_during_pyrowave_retry();
+ else if (name == "cached-stream-starts") cached_stream_starts_skip_pyrowave_retry();
  else return 2;
  return failures ? 1 : 0;
 }
 '''
-cpp=out/'production-power-terminal-composition.cpp';cpp.write_text(support+capabilities+'\n'+terminal+'\n'+post+common+adapter+'\n'+route+checks)
+cpp=out/'production-power-terminal-composition.cpp';cpp.write_text(support+capabilities+'\n'+start_probes+terminal+'\n'+post+common+adapter+'\n'+route+checks)
 exe=out/'production-power-terminal-composition';cmd=[a.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-pthread','-I',str(root),'-I',str(root/'third-party')]
 for include in (a.json_include+';'+a.boost_include).split(';'):
  if include:cmd+=['-I',str(Path(include).resolve())]
@@ -236,7 +265,7 @@ power_object=out/'power_action.o'
 subprocess.run([arg for arg in cmd if arg!='-Werror']+['-c',str(root/'src/power_action.cpp'),'-o',str(power_object)],check=True)
 subprocess.run(cmd+[str(cpp),str(power_object),'-lcrypto','-o',str(exe)],check=True)
 failed=[]
-for case in ['queued','flush','native','late','pyrowave-retry']:
+for case in ['queued','flush','native','late','pyrowave-retry','cached-stream-starts']:
  print('CASE',case,flush=True)
  try:
   result=subprocess.run([str(exe),case],timeout=12)

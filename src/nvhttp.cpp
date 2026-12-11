@@ -5298,7 +5298,6 @@ launch_session->exact_target_hold.reset();
           encoder_probe_failed = video::probe_encoders();
         }
       } else {
-        video::retry_pending_pyrowave_probe();
         BOOST_LOG(debug) << "Launch encoder probe skipped (matching selected-GPU cache).";
       }
 #else
@@ -5955,7 +5954,6 @@ launch_session->exact_target_hold.reset();
           encoder_probe_failed = video::probe_encoders();
         }
       } else {
-        video::retry_pending_pyrowave_probe();
         BOOST_LOG(debug) << "Resume encoder probe skipped (matching selected-GPU cache).";
       }
 #else

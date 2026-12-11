@@ -45,6 +45,8 @@ prefix = r'''
 #include <system_error>
 #include <utility>
 #include "src/video_encoder_probe_policy.h"
+
+namespace encoder_probe_policy = video::encoder_probe_policy;
 #ifndef _WIN32
 #define _WIN32 1
 #endif
@@ -112,6 +114,7 @@ static std::mutex encoder_probe_mutex;
 static std::atomic_int active_pyrowave_mode {0};
 static std::atomic_int pyrowave_probe_calls {0};
 static int next_pyrowave_mode = 0;
+static auto probe_now = std::chrono::steady_clock::time_point {} + std::chrono::hours(1);
 static std::function<void()> pyrowave_probe_endpoint;
 int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
   assert(adapter == (platf::adapter_id_t {0, 1}));
@@ -128,6 +131,7 @@ production = '\n'.join([
     definition('struct EncoderProbeCacheState') + ';',
     definition('EncoderProbeCacheState &encoder_probe_cache_state()'),
     'auto &state = encoder_probe_cache_state();',
+    definition('bool probe_cache_matches('),
     definition('void update_probe_cache(', ') {'),
     definition('bool cached_pyrowave_probe_due('),
     definition('void retry_cached_pyrowave_probe('),
@@ -138,7 +142,18 @@ production = '\n'.join([
     definition('std::string luid_cache_identity'),
     definition('probe_target_t resolve_probe_target('),
     definition('probe_cache_key_t build_probe_cache_key('),
-])
+]).replace('std::chrono::steady_clock::now()', 'probe_now')
+
+production += r'''
+int probe_with_cached_encoders(const probe_cache_key_t &cache_key) {
+  std::lock_guard lock(encoder_probe_mutex);
+  constexpr bool wants_hdr = false, wants_hevc = true, wants_hevc_hdr = false;
+  constexpr bool wants_av1 = true, wants_av1_hdr = false;
+''' + definition('if (probe_cache_matches(cache_key, wants_hdr,') + r'''
+  return -1;
+}
+'''
+
 main = r'''
 static const LUID a {1, 0}, b {2, 0};
 static void reset() {
@@ -232,38 +247,40 @@ int main() {
   // A transient PyroWave failure leaves the ordinary adapter cache usable.
   state.cache_key = cached;
   state.valid = true;
+  state.hevc_passed = state.av1_passed = true;
   state.advertised_capabilities = {.hevc_mode = 3, .av1_mode = 2};
   state.pending_pyrowave_probe_adapter = platf::adapter_id_t {0, 1};
-  retry_cached_pyrowave_probe(build_probe_cache_key());
-  assert(pyrowave_probe_calls == 0);
-  retry_cached_pyrowave_probe(cached);
+  assert(probe_with_cached_encoders(cached) == 0);
+  assert(pyrowave_probe_calls == 0 && state.pending_pyrowave_probe_adapter);
+
+  schedule_pending_pyrowave_probe("luid=0:2");
+  assert(!state.scheduled_pyrowave_probe.valid());
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  wait_for_pending_pyrowave_probe();
   assert(pyrowave_probe_calls == 1);
   assert(state.pending_pyrowave_probe_adapter);
   assert(state.advertised_capabilities.pyrowave_mode == 0);
-  retry_cached_pyrowave_probe(cached);
+  assert(state.pyrowave_probe_retry_after == probe_now + pyrowave_probe_retry_interval);
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(!state.scheduled_pyrowave_probe.valid());
   assert(pyrowave_probe_calls == 1);
 
-  state.pyrowave_probe_retry_after = {};
+  probe_now += pyrowave_probe_retry_interval;
   next_pyrowave_mode = 2;
-  retry_cached_pyrowave_probe(cached);
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  wait_for_pending_pyrowave_probe();
   assert(pyrowave_probe_calls == 2);
   assert(!state.pending_pyrowave_probe_adapter);
   assert(state.valid && state.cache_key == cached);
   assert(state.advertised_capabilities.hevc_mode == 3);
   assert(state.advertised_capabilities.av1_mode == 2);
   assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
-  retry_cached_pyrowave_probe(cached);
-  assert(pyrowave_probe_calls == 2);
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(!state.scheduled_pyrowave_probe.valid());
 
   state.pending_pyrowave_probe_adapter = platf::adapter_id_t {0, 1};
   state.advertised_capabilities.pyrowave_mode = 0;
   active_pyrowave_mode = 0;
-  state.pyrowave_probe_retry_after = std::chrono::steady_clock::time_point::max();
-  schedule_pending_pyrowave_probe(cached.adapter_identity);
-  assert(!state.scheduled_pyrowave_probe.valid());
-  state.pyrowave_probe_retry_after = {};
-  schedule_pending_pyrowave_probe("luid=0:2");
-  assert(!state.scheduled_pyrowave_probe.valid());
 
   // The discovery hint has gone away and lookup now sees adapter B. Retry
   // adapter A from the matching snapshot while ordinary probing stays free.
@@ -282,8 +299,6 @@ int main() {
   {
     std::unique_lock probe_lock(encoder_probe_mutex, std::try_to_lock);
     assert(probe_lock.owns_lock());
-    retry_cached_pyrowave_probe(cached);
-    assert(pyrowave_probe_calls == 3);
     // Publish a replacement that retains the same adapter key.
     update_probe_cache(cached, true, false, true, false, true, false,
                        {.hevc_mode = 2, .av1_mode = 2}, platf::adapter_id_t {0, 1});
@@ -294,7 +309,7 @@ int main() {
   assert(state.advertised_capabilities.pyrowave_mode == 0 && active_pyrowave_mode == 0);
 
   pyrowave_probe_endpoint = {};
-  state.pyrowave_probe_retry_after = {};
+  probe_now += pyrowave_probe_retry_interval;
   schedule_pending_pyrowave_probe(cached.adapter_identity);
   wait_for_pending_pyrowave_probe();
   assert(pyrowave_probe_calls == 4);
@@ -302,7 +317,34 @@ int main() {
   assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
 }
 '''
+
+
+def test_disabled_pyrowave_probe(temp):
+    # Compile the production fallback and its header with stubbed dependency types.
+    (temp / 'platform').mkdir()
+    (temp / 'platform/common.h').write_text('namespace platf { struct adapter_id_t {}; }\n')
+    (temp / 'libavutil').mkdir()
+    (temp / 'libavutil/pixfmt.h').write_text(
+        'enum AVColorPrimaries : int {}; enum AVColorTransferCharacteristic : int {};\n'
+        'enum AVColorSpace : int {}; enum AVColorRange : int {};\n')
+    fallback = temp / 'pyrowave-disabled.cpp'
+    fallback.write_text((root / 'src/pyrowave_host.cpp').read_text() + r'''
+#include <cassert>
+int main() {
+  std::string detail;
+  const auto supported = pyrowave::host::probe(std::nullopt, detail);
+  assert(supported.has_value() && !*supported);
+  assert(detail.find("SUNSHINE_ENABLE_PYROWAVE=OFF") != std::string::npos);
+}
+''')
+    binary = temp / 'pyrowave-disabled'
+    subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(temp),
+                    '-I', str(root / 'src'), str(fallback), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
+    test_disabled_pyrowave_probe(Path(temp))
     for name, code, expect_success in [
         ('production', production, True),
         ('old-eager-key', production.replace('resolve_probe_target(false).adapter_identity',

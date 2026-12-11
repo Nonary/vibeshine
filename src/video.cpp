@@ -7259,24 +7259,15 @@ namespace video {
 #endif
   }
 
+#ifdef _WIN32
   namespace {
     bool cached_pyrowave_probe_due(const EncoderProbeCacheState &state) {
       return state.valid && state.cache_key && state.pending_pyrowave_probe_adapter &&
              std::chrono::steady_clock::now() >= state.pyrowave_probe_retry_after;
     }
 
-    // The caller holds encoder_probe_mutex. A scheduled retry releases it
-    // during the child wait so a probe for a different cache can proceed.
-    void retry_cached_pyrowave_probe(
-      const probe_cache_key_t &key,
-      std::unique_lock<std::mutex> *background_probe_lock = nullptr
-    ) {
-      static std::mutex retry_mutex;
-      std::unique_lock retry_lock(retry_mutex, std::try_to_lock);
-      if (!retry_lock.owns_lock()) {
-        return;
-      }
-
+    // Release encoder_probe_mutex during the child wait so ordinary probing can proceed.
+    void retry_cached_pyrowave_probe(const probe_cache_key_t &key, std::unique_lock<std::mutex> &probe_lock) {
       auto &state = encoder_probe_cache_state();
       std::optional<platf::adapter_id_t> adapter;
       std::uint64_t generation;
@@ -7289,11 +7280,9 @@ namespace video {
         generation = state.pyrowave_probe_cache_generation;
       }
 
-      if (background_probe_lock) {
-        background_probe_lock->unlock();
-      }
+      probe_lock.unlock();
       const auto mode = probe_pyrowave(adapter);
-      if (background_probe_lock && mode != 0 && !background_probe_lock->try_lock()) {
+      if (mode != 0 && !probe_lock.try_lock()) {
         return;
       }
 
@@ -7311,7 +7300,6 @@ namespace video {
     }
   }  // namespace
 
-#ifdef _WIN32
   void schedule_pending_pyrowave_probe(std::string_view adapter_identity) {
     auto &state = encoder_probe_cache_state();
     std::lock_guard lock(state.mutex);
@@ -7326,7 +7314,7 @@ namespace video {
       state.scheduled_pyrowave_probe = std::async(std::launch::async, [key = *state.cache_key] {
         std::unique_lock probe_lock(encoder_probe_mutex, std::try_to_lock);
         if (probe_lock.owns_lock()) {
-          retry_cached_pyrowave_probe(key, &probe_lock);
+          retry_cached_pyrowave_probe(key, probe_lock);
         }
       });
     } catch (const std::system_error &e) {
@@ -7343,13 +7331,6 @@ namespace video {
     }
     if (retry.valid()) {
       retry.wait();
-    }
-  }
-
-  void retry_pending_pyrowave_probe() {
-    std::unique_lock lock(encoder_probe_mutex, std::try_to_lock);
-    if (lock.owns_lock()) {
-      retry_cached_pyrowave_probe(build_probe_cache_key());
     }
   }
 #endif
@@ -7404,7 +7385,6 @@ namespace video {
 
     if (probe_cache_matches(cache_key, wants_hdr, wants_hevc, wants_hevc_hdr, wants_av1, wants_av1_hdr)) {
       BOOST_LOG(debug) << "Encoder probe skipped (cached success).";
-      retry_cached_pyrowave_probe(cache_key);
       return 0;
     }
 

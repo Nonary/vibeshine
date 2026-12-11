@@ -489,9 +489,6 @@ namespace video {
   /// Join the scheduled retry after both HTTP servers stop.
   void wait_for_pending_pyrowave_probe();
 
-  /// Retry an incomplete PyroWave probe on the current cached adapter when due.
-  void retry_pending_pyrowave_probe();
-
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.
