@@ -12,6 +12,7 @@
   #include "src/logging.h"
   #include "src/platform/windows/display.h"
   #include "src/platform/windows/frame_limiter_nvcp.h"
+  #include "src/platform/windows/frame_limiter_signal.h"
   #include "src/platform/windows/misc.h"
 
   #include <algorithm>
@@ -467,6 +468,9 @@ namespace platf {
       }
     }
     g_nvcp_started = nvcp_already_invoked;
+
+    // In-game frame pacers stand aside while the stream's limit is applied.
+    frame_limiter_signal::set_active(g_active_provider != frame_limiter_provider::none);
   }
 
   bool frame_limiter_prepare_launch(const framegen::stream_start_policy_t &policy) {
@@ -585,6 +589,7 @@ namespace platf {
       frame_limiter_nvcp::streaming_stop();
     }
 
+    frame_limiter_signal::set_active(false);
     g_active_provider = frame_limiter_provider::none;
     g_nvcp_started = false;
     g_rtss_cleanup_needed = false;

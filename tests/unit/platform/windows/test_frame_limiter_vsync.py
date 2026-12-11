@@ -140,6 +140,7 @@ namespace platf {
 #include "src/config.h"
 #include "src/platform/windows/frame_limiter.h"
 #include "src/platform/windows/frame_limiter_nvcp.h"
+#include "src/platform/windows/frame_limiter_signal.h"
 #include "src/platform/windows/misc.h"
 namespace {
  struct call { int fps; bool limit; bool disable_limit; bool vsync; };
@@ -150,6 +151,7 @@ namespace {
  auto recovery_result=platf::rtss_recovery_audit_result::clear;
  std::string applied_sync;
  auto rtss_result=platf::rtss_apply_result::applied;
+ bool signal_active=false;
 }
 namespace platf {
  bool rtss_is_configured() { return true; }
@@ -173,6 +175,7 @@ namespace platf {
   }
   void streaming_stop() { ++stops; }
  }
+ namespace frame_limiter_signal { void set_active(bool active) { signal_active=active; } }
 }
 namespace proc {
  struct process_t { int app_id=1; int current_app_id() const { return app_id; } };
@@ -223,6 +226,7 @@ int main() {
     policy.physical_framegen_capture=policy_kind==2;
     policy.capture_fix_enabled=policy_kind==3;
     platf::frame_limiter_streaming_start(platf::frame_limiter_owner::rtsp,policy);
+    assert(signal_active);
     assert(config::frame_limiter.disable_vsync==vsync);
     assert(platf::frame_limiter_get_status().disable_vsync==vsync);
     assert(calls.size()==1);
@@ -243,8 +247,10 @@ int main() {
     const auto stop_count=stops;
     platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::rtsp);
     assert(stops==stop_count);
+    assert(signal_active);
     platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::webrtc);
     assert(stops==stop_count+1);
+    assert(!signal_active);
     assert(config::frame_limiter.enable);
     assert(config::frame_limiter.provider==provider);
     assert(config::frame_limiter.disable_vsync==vsync);
@@ -518,6 +524,16 @@ int main() {
  assert(std::ranges::none_of(calls, [](const call& c) { return c.limit; }));
  frame_limiter_streaming_stop(owner);
  assert(!config::frame_limiter.enable && config::frame_limiter.provider=="rtss");
+ assert(!signal_active);
+
+ // With no provider applied, in-game frame pacers are not told to stand aside.
+ config::frame_limiter={.enable=false, .provider="auto"};
+ policy={}; policy.fps=60;
+ frame_limiter_streaming_start(owner,policy);
+ assert(frame_limiter_active_provider()==frame_limiter_provider::none);
+ assert(!signal_active);
+ frame_limiter_streaming_stop(owner);
+ assert(!signal_active);
  std::cout << adapter_scenarios << " selected-adapter and explicit-option lifecycle scenarios passed\n";
 }
 ''')
