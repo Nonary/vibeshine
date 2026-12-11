@@ -384,10 +384,18 @@ srcdir="$PWD"
         steps = {step["name"]: step for step in workflow["jobs"]["build_archlinux"]["steps"] if "name" in step}
         build = steps["Build PKGBUILD"]["run"]
         validation = build.split('if [[ "$VALIDATION_ONLY" == "true" ]]; then', 1)[1].split("\nfi", 1)[0]
-        self.assertIn("seed-linux-package-source.sh", validation)
-        self.assertIn("package_options=(-s --holdver)", validation)
-        self.assertIn("package_options=(-si)", build.split("validation_tree=", 1)[0])
-        self.assertIn('_validation_expected_tree="$validation_tree"', build)
+        staging = steps["Stage exact source for Arch validation"]
+        self.assertEqual(staging["if"], "inputs.validation_only || github.event_name == 'pull_request'")
+        self.assertLess(list(steps).index("Stage exact source for Arch validation"),
+                        list(steps).index("Restore checksum-verified CUDA installer"))
+        self.assertIn("seed-linux-package-source.sh", staging["run"])
+        self.assertIn('rev-parse --verify "$COMMIT^{tree}"', staging["run"])
+        self.assertIn("package_options=(-s)", validation)
+        self.assertIn("package_options=(-si)", build)
+        self.assertIn('if [[ -n "$PACKAGE_SOURCE_TREE" ]]; then\n  package_options+=(--holdver)', build)
+        self.assertEqual(steps["Build PKGBUILD"]["env"]["PACKAGE_SOURCE_TREE"],
+                         "${{ steps.package-source.outputs.tree }}")
+        self.assertIn('_validation_expected_tree="$PACKAGE_SOURCE_TREE"', build)
         guard = steps["Verify failed-validation partial cache eligibility"]["if"]
         for requirement in ("failure()", "inputs.validation_only", "workflow_dispatch", "github.event.repository.full_name == github.repository", "steps.build.outcome == 'failure'", "steps.toolchain.outputs.abi != ''"):
             self.assertIn(requirement, guard)
@@ -498,7 +506,7 @@ esac
         end = drm.index("exit 0", guard)
         for operation in ("openssl req", "dkms add", "dkms build", "dkms install"):
             self.assertGreater(drm.index(operation), end)
-        self.assertIn('package_options=(-s --holdver)', steps["Build PKGBUILD"]["run"])
+        self.assertIn('package_options=(-s)', steps["Build PKGBUILD"]["run"])
         self.assertIn('if [[ "$VALIDATION_ONLY" == "true" ]]', steps["Build PKGBUILD"]["run"])
         recipe = (ROOT / "packaging/linux/Arch/PKGBUILD").read_text()
         self.assertIn("--no-tests=error", recipe)

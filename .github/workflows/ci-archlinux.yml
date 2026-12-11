@@ -283,6 +283,20 @@ jobs:
           cd ..
           tar -czf vibeshine.pkg.tar.gz -C pkg .
 
+      - name: Stage exact source for Arch validation
+        if: inputs.validation_only || github.event_name == 'pull_request'
+        id: package-source
+        shell: bash
+        working-directory: pkg
+        run: |
+          set -euo pipefail
+          # A PR's synthetic merge commit may exist in the checkout but be
+          # absent from an ordinary clone of the public repository.
+          sudo -u builder bash "$GITHUB_WORKSPACE/scripts/seed-linux-package-source.sh" \
+            "$GITHUB_WORKSPACE" "$PWD/vibeshine" "$CLONE_URL" "$COMMIT"
+          tree=$(sudo -u builder git --git-dir="$PWD/vibeshine" rev-parse --verify "$COMMIT^{tree}")
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
       - name: Install exact package build dependencies
         shell: bash
         run: |
@@ -338,6 +352,7 @@ jobs:
         working-directory: pkg
         env:
           _build_tests: ${{ inputs.build_tests && 'ON' || 'OFF' }}
+          PACKAGE_SOURCE_TREE: ${{ steps.package-source.outputs.tree }}
         run: |
           # Add problem matcher
           echo "::add-matcher::.github/matchers/gcc.json"
@@ -353,14 +368,13 @@ jobs:
           # Build the package as builder user (pass through environment variables)
           chown -R builder:builder . "$CCACHE_DIR" "$CUDA_CACHE_DIR"
           package_options=(-si)
-          validation_tree=""
           compiler_log=""
           if [[ "$VALIDATION_ONLY" == "true" ]]; then
-            validation_tree=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse "$COMMIT^{tree}")
-            sudo -u builder bash "$GITHUB_WORKSPACE/scripts/seed-linux-package-source.sh" \
-              "$GITHUB_WORKSPACE" "$PWD/vibeshine" "$CLONE_URL" "$COMMIT"
             compiler_log="$PWD/compiler-cache.log"
-            package_options=(-s --holdver)
+            package_options=(-s)
+          fi
+          if [[ -n "$PACKAGE_SOURCE_TREE" ]]; then
+            package_options+=(--holdver)
           fi
           sudo -u builder env \
             CCACHE_DIR="$CCACHE_DIR" \
@@ -370,7 +384,7 @@ jobs:
             CUDA_CACHE_DIR="$CUDA_CACHE_DIR" \
             _use_cuda="${_use_cuda}" \
             _build_tests="${_build_tests}" \
-            _validation_expected_tree="$validation_tree" \
+            _validation_expected_tree="$PACKAGE_SOURCE_TREE" \
             BUILD_JOBS="$BUILD_JOBS" \
             CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL}" \
             makepkg "${package_options[@]}" --noconfirm
