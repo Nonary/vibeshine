@@ -33,11 +33,17 @@ def program(root):
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
     ])
     legacy_adapter = function(legacy, "bool apply_snapshot(const display_device::DisplaySettingsSnapshot &snap, const layout_rotation_map_t *layout_rotations = nullptr)")
+    legacy_filter = "\n".join(function(legacy, signature) for signature in [
+        "static std::string normalize_device_id(std::string id)",
+        "std::optional<LoadedSnapshot> filter_loaded_snapshot(LoadedSnapshot loaded",
+    ])
     return r'''
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cctype>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -46,6 +52,7 @@ def program(root):
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
 #include "src/platform/windows/display_snapshot_restore.h"
@@ -66,6 +73,8 @@ namespace display_helper::borrow {
 }
 namespace display_device {
   enum class DisplayRecoveryBehavior { Skip };
+  enum class DeviceEnumerationDetail { Minimal };
+  using ActiveTopology = std::vector<std::vector<std::string>>;
   struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
   struct DisplaySettingsSnapshot {
     std::vector<std::vector<std::string>> m_topology {{"A"}, {"B"}};
@@ -136,7 +145,54 @@ struct Legacy {
   bool apply_layout_rotations(const layout_rotation_map_t &) { return m_dd->rotate(); }
 LEGACY
 };
+struct LegacySnapshotFilter {
+  struct LoadedSnapshot {
+    Snapshot snapshot;
+    int snapshot_version;
+    bool has_layout_data;
+    layout_rotation_map_t layout_rotations;
+  };
+  struct Device {
+    std::string m_device_id;
+    std::string m_display_name;
+    bool is_virtual = false;
+  };
+  std::vector<Device> devices;
+  std::vector<std::string> exclusions;
+  const auto &snapshot_exclusions_copy() const { return exclusions; }
+  const auto &enumerate_devices(display_device::DeviceEnumerationDetail) const { return devices; }
+  static bool is_virtual_display_device(const Device &device) { return device.is_virtual; }
+  static bool is_active_display_device(const Device &device) { return !device.m_display_name.empty(); }
+LEGACY_FILTER
+};
+
+void check_legacy_snapshot_filter() {
+  LegacySnapshotFilter filter;
+  const LegacySnapshotFilter::LoadedSnapshot saved {Snapshot {}, 2, true, {{"B", 90}}};
+
+  filter.devices = {{"A", "DISPLAY1"}, {"B-new", ""}};
+  bool missing = false;
+  assert(!filter.filter_loaded_snapshot(saved, "baseline.json", &missing));
+  assert(missing);
+
+  filter.exclusions = {" b "};
+  missing = false;
+  const auto excluded = filter.filter_loaded_snapshot(saved, "baseline.json", &missing);
+  assert(excluded && !missing);
+  assert((excluded->snapshot.m_topology == Topology {{"A"}}));
+  assert(!excluded->snapshot.m_modes.contains("B"));
+  assert(excluded->layout_rotations.empty());
+
+  filter.exclusions.clear();
+  filter.devices.back().m_device_id = "B";
+  const auto returned = filter.filter_loaded_snapshot(saved, "baseline.json", &missing);
+  assert(returned && !missing);
+  assert(returned->snapshot.m_topology == saved.snapshot.m_topology);
+  assert(returned->layout_rotations == saved.layout_rotations);
+}
+
 int main() {
+  check_legacy_snapshot_filter();
   int cases = 0;
   const layout_rotation_map_t rotations {{"A", 90}};
   for (const bool legacy : {false, true}) {
@@ -191,7 +247,7 @@ int main() {
   }
   std::cout << cases << " recording-controller adapter cases passed\n";
 }
-'''.replace("ADAPTERS", adapters).replace("LEGACY", legacy_adapter)
+'''.replace("ADAPTERS", adapters).replace("LEGACY_FILTER", legacy_filter).replace("LEGACY", legacy_adapter)
 
 
 def main():
