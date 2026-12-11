@@ -26,6 +26,13 @@ Newer clients can also read the optional `ArtVersion` field from `/applist` to i
 changing their saved app identity. Sunshine keeps old numeric IDs as compatibility aliases for launch and artwork
 requests, but client state should be keyed by `UUID` when possible.
 
+## Codec Discovery
+
+On Windows, the `/serverinfo` and `/applist` XML root may carry `encoder_probe_pending="1"`.
+When present, encoder validation is pending and the codec and HDR fields are provisional.
+Clients can retry discovery before selecting a format. Treat the attribute as an optional
+signal and use the latest codec and HDR fields once it clears.
+
 ## Limitations
 Sunshine does have some limitations, as compared to Nvidia GameStream.
 

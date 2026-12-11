@@ -953,6 +953,14 @@ namespace nvhttp {
       return publish(std::move(caps), probe_complete, "idle-probe");
     }
 
+    video::advertised_encoder_capabilities_t advertised_encoder_capabilities_for_native_http(pt::ptree &tree) {
+      const auto snapshot = advertised_encoder_capabilities_for_http();
+      if (snapshot.probe_pending != http_encoder_probe_pending_e::none) {
+        tree.put("root.<xmlattr>.encoder_probe_pending", 1);
+      }
+      return snapshot.advertised;
+    }
+
     void cleanup_virtual_display_state(const bool force_display_restore = false) {
       stream::session::cleanup_reservation_t cleanup_reservation;
       const bool has_active_display = has_active_virtual_display();
@@ -4097,7 +4105,7 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    const auto advertised_video = advertised_encoder_capabilities_for_http().advertised;
+    const auto advertised_video = advertised_encoder_capabilities_for_native_http(tree);
 #else
     const auto advertised_video = video::advertised_encoder_capabilities(true);
 #endif
@@ -4347,7 +4355,7 @@ namespace nvhttp {
     apps.put("<xmlattr>.status_code", 200);
 
 #ifdef _WIN32
-    const auto advertised_video = advertised_encoder_capabilities_for_http().advertised;
+    const auto advertised_video = advertised_encoder_capabilities_for_native_http(tree);
 #else
     const auto advertised_video = video::advertised_encoder_capabilities(true);
 #endif
