@@ -798,11 +798,18 @@ namespace nvhttp {
     std::string pkey;
   } conf_intern;
 
+  enum class http_encoder_probe_pending_e {
+    none,
+    lifecycle_busy,
+    cold_boot,
+  };
+
   struct http_encoder_capabilities_t {
     // Keep verification paired with the advertised values. On Windows, the
     // helper may use a temporary adapter identity that is cleared on return.
     video::advertised_encoder_capabilities_t advertised;
     bool probe_complete;
+    http_encoder_probe_pending_e probe_pending = http_encoder_probe_pending_e::none;
   };
 
   namespace {
@@ -891,12 +898,14 @@ namespace nvhttp {
       const auto publish = [&adapter_identity](
                              video::advertised_encoder_capabilities_t caps,
                              const bool probe_complete,
-                             const std::string_view reason
+                             const std::string_view reason,
+                             const http_encoder_probe_pending_e probe_pending = http_encoder_probe_pending_e::none
                            ) {
         log_http_encoder_capabilities(caps, probe_complete, adapter_identity, reason);
         return http_encoder_capabilities_t {
           .advertised = std::move(caps),
           .probe_complete = probe_complete,
+          .probe_pending = probe_pending,
         };
       };
 
@@ -914,7 +923,7 @@ namespace nvhttp {
         std::try_to_lock
       );
       if (!lifecycle_lock.owns_lock()) {
-        return publish(std::move(caps), false, "lifecycle-gate");
+        return publish(std::move(caps), false, "lifecycle-gate", http_encoder_probe_pending_e::lifecycle_busy);
       }
       caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
       if (probe_complete) {
@@ -922,7 +931,11 @@ namespace nvhttp {
       }
 
       if (has_active_or_stopping_stream_session()) {
-        return publish(std::move(caps), false, "active-or-stopping-session");
+        return publish(std::move(caps), false, "active-or-stopping-session", http_encoder_probe_pending_e::lifecycle_busy);
+      }
+
+      if (video::should_defer_unattended_amf_probe()) {
+        return publish(std::move(caps), false, "cold-boot-amf-deferred", http_encoder_probe_pending_e::cold_boot);
       }
 
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
@@ -938,6 +951,14 @@ namespace nvhttp {
       }
       caps = video::advertised_encoder_capabilities(true, &probe_complete, &adapter_identity);
       return publish(std::move(caps), probe_complete, "idle-probe");
+    }
+
+    video::advertised_encoder_capabilities_t advertised_encoder_capabilities_for_native_http(pt::ptree &tree) {
+      const auto snapshot = advertised_encoder_capabilities_for_http();
+      if (snapshot.probe_pending != http_encoder_probe_pending_e::none) {
+        tree.put("root.<xmlattr>.encoder_probe_pending", 1);
+      }
+      return snapshot.advertised;
     }
 
     void cleanup_virtual_display_state(const bool force_display_restore = false) {
@@ -2132,6 +2153,8 @@ namespace nvhttp {
     const bool probe_complete = snapshot.probe_complete;
     return {
       .probe_complete = probe_complete,
+      .probe_pending = snapshot.probe_pending != http_encoder_probe_pending_e::none,
+      .probe_deferred = snapshot.probe_pending == http_encoder_probe_pending_e::cold_boot,
       .h264 = probe_complete,
       .hevc = probe_complete && caps.hevc_mode >= 2,
       .av1 = probe_complete && caps.av1_mode >= 2,
@@ -4082,7 +4105,7 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    const auto advertised_video = advertised_encoder_capabilities_for_http().advertised;
+    const auto advertised_video = advertised_encoder_capabilities_for_native_http(tree);
 #else
     const auto advertised_video = video::advertised_encoder_capabilities(true);
 #endif
@@ -4332,7 +4355,7 @@ namespace nvhttp {
     apps.put("<xmlattr>.status_code", 200);
 
 #ifdef _WIN32
-    const auto advertised_video = advertised_encoder_capabilities_for_http().advertised;
+    const auto advertised_video = advertised_encoder_capabilities_for_native_http(tree);
 #else
     const auto advertised_video = video::advertised_encoder_capabilities(true);
 #endif

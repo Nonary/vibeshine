@@ -48,6 +48,8 @@
 #ifdef _WIN32
   #include <shobjidl.h>
 
+  #include "host_stream_control.h"
+  #include "stream.h"
   #include "src/display_helper_integration.h"
   #include "src/platform/windows/frame_limiter_nvcp.h"
   #include "src/platform/windows/misc.h"
@@ -818,14 +820,21 @@ int main(int argc, char *argv[]) {
 
 #ifdef _WIN32
   bool startup_probe_succeeded = false;
+  bool startup_probe_deferred = false;
 #endif
   auto startup_probe = [&shutdown_event
 #ifdef _WIN32
                         , &startup_probe_succeeded
+                        , &startup_probe_deferred
                         , &has_startup_stream_activity
 #endif
   ]() {
 #ifdef _WIN32
+    if (video::should_defer_unattended_amf_probe()) {
+      startup_probe_deferred = true;
+      BOOST_LOG(info) << "Deferring unattended native AMF validation during Windows boot.";
+      return;
+    }
     constexpr unsigned int max_startup_probe_attempts = 2;
     unsigned int attempts = 0;
     std::optional<LUID> required_adapter_luid;
@@ -915,8 +924,20 @@ int main(int argc, char *argv[]) {
   };
 
 #ifdef _WIN32
-  auto startup_display_recovery = [&shutdown_event, &has_startup_stream_activity]() {
-    if (shutdown_event->peek() || has_startup_stream_activity() || VDISPLAY::has_retained_ensure_display()) {
+  auto startup_display_recovery = [&shutdown_event]() {
+    host_stream_control::activity_guard_t activity;
+    if (!activity) {
+      return;
+    }
+    const std::lock_guard lifecycle_lock {nvhttp::stream_lifecycle_mutex()};
+    const auto config_lock = config::acquire_apply_read_gate();
+    const auto recovery_blocked = [&shutdown_event]() {
+      return shutdown_event->peek() || platf::virtual_display_cleanup::in_progress() ||
+             stream::session::cleanup_reservations.load(std::memory_order_acquire) != 0 ||
+             rtsp_stream::has_pending_launch_or_startup(false) ||
+             stream::session::has_shared_runtime_owner() || VDISPLAY::has_retained_ensure_display();
+    };
+    if (recovery_blocked()) {
       return;
     }
     const auto virtual_displays = VDISPLAY::enumerateVirtualDisplays();
@@ -927,8 +948,7 @@ int main(int argc, char *argv[]) {
         return info.is_active;
       }
     );
-    if (!has_active_virtual_display || shutdown_event->peek() || has_startup_stream_activity() ||
-        VDISPLAY::has_retained_ensure_display()) {
+    if (!has_active_virtual_display || recovery_blocked()) {
       return;
     }
     BOOST_LOG(warning) << "Startup detected active virtual display(s) with no active stream session; running cleanup.";
@@ -1009,9 +1029,8 @@ int main(int argc, char *argv[]) {
 
   std::thread configThread {confighttp::start};
 
-  // Produce the capability cache before discovery can advertise the service
-  // or GameStream discovery/launch can observe it. The config UI remains
-  // available while the bounded synthetic probe runs.
+  // Warm the capability cache before discovery when startup probing is allowed.
+  // The config UI remains available while the bounded synthetic probe runs.
   startup_probe();
   if (shutdown_event->peek()) {
     configThread.join();
@@ -1038,9 +1057,8 @@ int main(int argc, char *argv[]) {
   std::thread rtspThread {rtsp_stream::start};
 
 #ifdef _WIN32
-  // Stale-display cleanup is separate from encoder validation and therefore
-  // runs only after the network listeners are available.
-  if (startup_probe_succeeded) {
+  // Stale-display cleanup can run after listeners start even when AMF validation is deferred.
+  if (video::startup_encoder_probe_policy::should_recover_stale_display(startup_probe_succeeded, startup_probe_deferred)) {
     startup_display_recovery();
   } else {
     BOOST_LOG(warning) << "Startup stale-display cleanup skipped because encoder validation did not produce a successful cache.";

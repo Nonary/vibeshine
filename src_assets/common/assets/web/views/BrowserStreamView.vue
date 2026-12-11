@@ -204,6 +204,7 @@ let fullscreenExitSwipe: { pointerId: number; startX: number; startY: number } |
 let fullscreenKeyboardLockRequest = 0;
 let pageOverflowBeforePseudoFullscreen: { body: string; root: string } | null = null;
 let sessionStatusTimer: number | undefined;
+let hostCapabilitiesRetryInFlight = false;
 let videoBufferOverloadedSince: number | null = null;
 let videoFrameCallbackHandle: number | undefined;
 let videoRenderOverloadedSince: number | null = null;
@@ -409,6 +410,13 @@ function markAppCoverFailed(appId: number): void {
 const hostReady = computed(
   () => hostCapabilities.value.enabled && hostCapabilities.value.availability.state === 'ready',
 );
+const hostProbeDeferred = computed(
+  () =>
+    hostCapabilities.value.enabled &&
+    hostCapabilities.value.availability.state === 'unverified' &&
+    hostCapabilities.value.availability.probe_deferred === true,
+);
+const hostCanStart = computed(() => hostReady.value || hostProbeDeferred.value);
 const hdrForcedOn = computed(() => hostCapabilities.value.hdr_policy === 'force_on');
 const hdrForcedOff = computed(() => hostCapabilities.value.hdr_policy === 'force_off');
 const effectiveHdr = computed(() =>
@@ -481,17 +489,21 @@ function applyPacingPreset(mode: PacingMode): void {
 
 function baseCodecAvailable(codec: EncodingType): boolean {
   return (
-    hostReady.value &&
-    hostCapabilities.value.codecs[codec].supported &&
+    hostCanStart.value &&
+    (hostProbeDeferred.value || hostCapabilities.value.codecs[codec].supported) &&
     browserCapabilities.value[codec].supported
   );
+}
+
+function hostMaySupportHdr(codec: EncodingType): boolean {
+  return hostProbeDeferred.value ? codec !== 'h264' : hostCapabilities.value.codecs[codec].hdr;
 }
 
 function hdrAvailable(codec: EncodingType): boolean {
   return (
     baseCodecAvailable(codec) &&
     hostCapabilities.value.hdr_policy_allows &&
-    hostCapabilities.value.codecs[codec].hdr &&
+    hostMaySupportHdr(codec) &&
     browserCapabilities.value[codec].hdr
   );
 }
@@ -506,12 +518,12 @@ function codecUnavailableReason(codec: EncodingType): string {
       hostCapabilities.value.availability.reason || t('ui.browser_stream.reasons.host_disabled')
     );
   }
-  if (!hostReady.value) {
+  if (!hostCanStart.value) {
     return (
       hostCapabilities.value.availability.reason || t('ui.browser_stream.reasons.host_unverified')
     );
   }
-  if (!hostCapabilities.value.codecs[codec].supported) {
+  if (hostReady.value && !hostCapabilities.value.codecs[codec].supported) {
     return t('ui.browser_stream.reasons.host_codec_unavailable', { codec: codecLabel(codec) });
   }
   if (!browserCapabilities.value[codec].supported) {
@@ -527,7 +539,7 @@ const hdrUnavailableReason = computed(() => {
   if (!codecAvailable(form.encoding)) return codecUnavailableReason(form.encoding);
   if (!hostCapabilities.value.hdr_policy_allows)
     return t('ui.browser_stream.reasons.hdr_policy_disabled');
-  if (!hostCapabilities.value.codecs[form.encoding].hdr) {
+  if (!hostMaySupportHdr(form.encoding)) {
     return t('ui.browser_stream.reasons.host_hdr_unavailable', {
       codec: codecLabel(form.encoding),
     });
@@ -553,10 +565,14 @@ const hdrControlDescription = computed(() => {
 });
 
 const validationError = computed(() => {
-  if (!hostReady.value) {
+  if (!hostCanStart.value) {
     return (
       hostCapabilities.value.availability.reason || t('ui.browser_stream.reasons.host_unverified')
     );
+  }
+  // Replacing a running app would close it before the session can validate the requested codec.
+  if (hostProbeDeferred.value && selectedAppId.value !== undefined && hasRunningSession.value) {
+    return t('ui.browser_stream.reasons.host_unverified');
   }
   if (!codecAvailable(form.encoding)) return codecUnavailableReason(form.encoding);
   if (effectiveHdr.value && !hdrAvailable(form.encoding)) return hdrUnavailableReason.value;
@@ -645,11 +661,40 @@ async function fetchSessionStatus(): Promise<void> {
   }
 }
 
+async function pollBrowserStreamStatus(): Promise<void> {
+  void fetchSessionStatus();
+  const timer = sessionStatusTimer;
+  const current = hostCapabilities.value;
+  if (
+    timer === undefined ||
+    loading.value ||
+    connectionPending.value ||
+    isConnected.value ||
+    sessionActionPending.value ||
+    hostCapabilitiesRetryInFlight ||
+    !current.availability.probe_pending
+  ) {
+    return;
+  }
+
+  hostCapabilitiesRetryInFlight = true;
+  try {
+    const capabilities = await fetchWebRtcHostCapabilities();
+    if (sessionStatusTimer === timer && !loading.value && hostCapabilities.value === current) {
+      hostCapabilities.value = capabilities;
+    }
+  } catch {
+    // Keep the pending result so a transient request failure can be retried.
+  } finally {
+    hostCapabilitiesRetryInFlight = false;
+  }
+}
+
 function startSessionStatusPolling(): void {
   stopSessionStatusPolling();
   if (connectionPending.value || isConnected.value) return;
   void fetchSessionStatus();
-  sessionStatusTimer = window.setInterval(fetchSessionStatus, 5000);
+  sessionStatusTimer = window.setInterval(pollBrowserStreamStatus, 5000);
 }
 
 async function refresh(): Promise<void> {
@@ -1745,8 +1790,8 @@ onBeforeUnmount(() => {
 
     <InlineAlert
       v-if="!loading && !hostReady"
-      tone="warning"
-      :title="t('ui.browser_stream.host_not_ready')"
+      :tone="hostProbeDeferred ? 'info' : 'warning'"
+      :title="hostProbeDeferred ? undefined : t('ui.browser_stream.host_not_ready')"
     >
       {{ hostCapabilities.availability.reason || t('ui.browser_stream.reasons.host_unverified') }}
     </InlineAlert>

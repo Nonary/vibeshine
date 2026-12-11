@@ -20,6 +20,8 @@ export interface WebRtcHostCapabilities {
   availability: {
     state: 'disabled' | 'ready' | 'unverified' | string;
     reason?: string;
+    probe_pending?: boolean;
+    probe_deferred?: boolean;
   };
   codecs: Record<EncodingType, WebRtcCodecCapability>;
   hdr_policy: 'automatic' | 'force_on' | 'force_off' | string;
@@ -404,6 +406,8 @@ export async function fetchWebRtcHostCapabilities(): Promise<WebRtcHostCapabilit
     availability: {
       state: payload.availability?.state ?? 'unverified',
       reason: payload.availability?.reason,
+      probe_pending: payload.availability?.probe_pending === true,
+      probe_deferred: payload.availability?.probe_deferred === true,
     },
     codecs: {
       h264: codec('h264'),

@@ -68,6 +68,8 @@ extern "C" {
   #include "src/platform/windows/display_vram.h"
   #include "src/platform/windows/misc.h"
   #include "src/platform/windows/rtx_hdr_runtime.h"
+  #include "src/platform/windows/service_constants.h"
+  #include "src/platform/windows/startup_encoder_probe_policy.h"
   #include "src/platform/windows/virtual_display.h"
   #include "uuid.h"
 
@@ -2781,6 +2783,15 @@ namespace video {
   }
 
 #ifdef _WIN32
+  bool should_defer_unattended_amf_probe() {
+    return startup_encoder_probe_policy::should_defer_unattended_amf(
+      GetEnvironmentVariableW(platf::service_launch::launched_by_service_env_var, nullptr, 0) != 0,
+      std::chrono::milliseconds(GetTickCount64()),
+      config::video.encoder,
+      platf::may_have_amd_gpu
+    );
+  }
+
   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid) {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);

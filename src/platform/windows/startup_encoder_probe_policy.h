@@ -1,6 +1,30 @@
 #pragma once
 
+#include <chrono>
+#include <string_view>
+
+#include "src/amf/amf_lifecycle.h"
+
 namespace video::startup_encoder_probe_policy {
+  // Keep unattended AMF validation out of the early boot window for the
+  // Windows service. Explicit stream requests use the normal probe path.
+  template<class MayHaveAmdGpu>
+  bool should_defer_unattended_amf(
+    bool launched_by_service,
+    std::chrono::milliseconds uptime,
+    std::string_view encoder,
+    MayHaveAmdGpu may_have_amd_gpu
+  ) {
+    return launched_by_service &&
+           uptime < std::chrono::minutes {1} &&
+           amf::lifecycle::encoder_selection_policy(encoder).include_experimental &&
+           (!encoder.empty() || may_have_amd_gpu());
+  }
+
+  constexpr bool should_recover_stale_display(bool probe_succeeded, bool probe_deferred) noexcept {
+    return probe_succeeded || probe_deferred;
+  }
+
   struct state {
     bool cache_successful = false;
     bool stream_active = false;

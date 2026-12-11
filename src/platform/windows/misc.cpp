@@ -2527,6 +2527,15 @@ namespace platf {
     return false;
   }
 
+  bool may_have_amd_gpu() {
+    constexpr std::uint32_t amd_vendor_id = 0x1002;
+    const auto enumeration = enumerate_dxgi_adapters();
+    return !enumeration.enumeration_complete || enumeration.adapters.empty() ||
+           std::ranges::any_of(enumeration.adapters, [](const auto &adapter) {
+             return adapter.desc.VendorId == amd_vendor_id;
+           });
+  }
+
   adapter_resolution_t resolve_adapter(
     const std::string_view adapter_name,
     const std::string_view adapter_pnp_id
