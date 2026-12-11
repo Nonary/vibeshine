@@ -271,6 +271,7 @@ namespace nvhttp {
   struct web_stream_capabilities_t {
     bool probe_complete {false};
     bool probe_pending {false};
+    bool probe_deferred {false};  // An explicit start can validate during boot deferral.
     bool h264 {false};
     bool hevc {false};
     bool av1 {false};

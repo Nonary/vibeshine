@@ -3507,11 +3507,19 @@ namespace confighttp {
     }
 #endif
 
+    const char *availability_reason = "";
+    if (capabilities.probe_deferred) {
+      availability_reason = "Encoder validation is deferred during Windows startup. Starting a stream checks the selected capture adapter.";
+    } else if (!capabilities.probe_complete) {
+      availability_reason = "The selected capture adapter has not reported a usable encoder.";
+    }
+
     output["enabled"] = true;
     output["availability"] = {
       {"state", capabilities.probe_complete ? "ready" : "unverified"},
       {"probe_pending", capabilities.probe_pending},
-      {"reason", capabilities.probe_complete ? "" : "The selected capture adapter has not reported a usable encoder."},
+      {"probe_deferred", capabilities.probe_deferred},
+      {"reason", availability_reason},
     };
     output["codecs"] = {
       {"h264", {{"supported", capabilities.h264}, {"hdr", false}}},
