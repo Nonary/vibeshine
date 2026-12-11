@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 
+#include "src/jthread.h"
 #include "src/remote_session.h"
 
 #include <atomic>
@@ -79,10 +80,14 @@ TEST(RemoteSession, CatalogueProjectionMatchesCallerOwnershipMatrix) {
   EXPECT_EQ(observer.catalogue[5].id, remote_session::secondary_input_id);
   EXPECT_EQ(observer.catalogue[6].id, remote_session::secondary_monitor_id);
 
+  // A kept Monitor must not hide the other apps: Moonlight caches this list
+  // when the Monitor stream ends, so a controls-only list strands the client.
   const auto monitor = remote_session::project(caller("monitor"), {}, {.role = remote_session::role_e::monitor, .retained = true}, configured, true);
-  ASSERT_EQ(monitor.catalogue.size(), 2);
+  ASSERT_EQ(monitor.catalogue.size(), 4);
   EXPECT_EQ(monitor.catalogue[0].id, remote_session::resume_id);
   EXPECT_EQ(monitor.catalogue[1].id, remote_session::disconnect_monitor_id);
+  EXPECT_EQ(monitor.catalogue[2].title, "One");
+  EXPECT_EQ(monitor.catalogue[3].title, "Two");
 
   const auto input = remote_session::project(caller("input"), {}, {.role = remote_session::role_e::input}, configured, true);
   ASSERT_EQ(input.catalogue.size(), 4);
@@ -102,9 +107,14 @@ TEST(RemoteSession, CatalogueProjectionMatchesCallerOwnershipMatrix) {
   EXPECT_EQ(input_during_game.catalogue[6].id, remote_session::secondary_monitor_id);
 
   const auto game_owner_monitor = remote_session::project(caller("owner"), game(), {.role = remote_session::role_e::monitor, .retained = true}, configured, true);
-  ASSERT_EQ(game_owner_monitor.catalogue.size(), 2);
+  ASSERT_EQ(game_owner_monitor.catalogue.size(), 4);
   EXPECT_EQ(game_owner_monitor.catalogue[0].id, remote_session::resume_id);
   EXPECT_EQ(game_owner_monitor.catalogue[1].id, remote_session::disconnect_monitor_id);
+  EXPECT_EQ(game_owner_monitor.catalogue[2].title, "One");
+  EXPECT_EQ(game_owner_monitor.catalogue[3].title, "Two");
+  EXPECT_FALSE(std::any_of(game_owner_monitor.catalogue.begin(), game_owner_monitor.catalogue.end(), [](const auto &app) {
+    return app.id == remote_session::input_id || app.id == remote_session::monitor_id;
+  }));
 }
 
 TEST(RemoteSession, InputTileSurvivesTeardownForBothGameOwnersAndSecondaryClients) {
@@ -423,6 +433,41 @@ TEST(RemoteSession, MonitorDisconnectPoliciesKeepStreamEndAndClientLossIndepende
   EXPECT_TRUE(remote_session::disconnect_monitor_after_stream(true, true, true));
 }
 
+TEST(RemoteSession, RepeatedMonitorLaunchAddsAFreeScreenAndPrefersRetainedScreens) {
+  using state = remote_session::monitor_slot_state_e;
+  remote_session::monitor_slots_t slots {};
+  EXPECT_EQ(remote_session::select_monitor_slot(slots, true), 0);
+  EXPECT_FALSE(remote_session::select_monitor_slot(slots, false));
+  slots[0] = state::starting;
+  EXPECT_FALSE(remote_session::select_monitor_slot(slots, true));
+  slots[0] = state::streaming;
+  EXPECT_EQ(remote_session::select_monitor_slot(slots, true), 1);
+  EXPECT_FALSE(remote_session::select_monitor_slot(slots, false));
+  slots[1] = state::stopping;
+  EXPECT_FALSE(remote_session::select_monitor_slot(slots, true));
+  slots[1] = state::retained;
+  EXPECT_EQ(remote_session::select_monitor_slot(slots, true), 1);
+  EXPECT_EQ(remote_session::select_monitor_slot(slots, false), 1);
+  slots[0] = state::retained;
+  EXPECT_EQ(remote_session::select_monitor_slot(slots, true), 0);
+  slots.fill(state::streaming);
+  EXPECT_FALSE(remote_session::select_monitor_slot(slots, true));
+}
+
+TEST(RemoteSession, BuiltinMonitorTileRemainsAvailableToLaunchAnotherScreen) {
+  const remote_session::owner_t owner {.role = remote_session::role_e::monitor, .builtin_monitor = true};
+  const auto projected = remote_session::project(caller("workstation"), {}, owner, {}, true);
+  EXPECT_TRUE(std::any_of(projected.catalogue.begin(), projected.catalogue.end(), [](const auto &app) {
+    return app.id == remote_session::monitor_id;
+  }));
+  auto viewer = caller("workstation");
+  viewer.may_launch = false;
+  const auto view_only = remote_session::project(viewer, {}, owner, {}, true);
+  EXPECT_FALSE(std::any_of(view_only.catalogue.begin(), view_only.catalogue.end(), [](const auto &app) {
+    return app.id == remote_session::monitor_id;
+  }));
+}
+
 TEST(RemoteSession, StaleDisconnectControlsAreIdempotentButCannotTargetAnotherRole) {
   const auto stale_input = remote_session::dispatch(caller("input"), {}, {}, remote_session::control_e::disconnect_input);
   EXPECT_TRUE(stale_input.allowed);
@@ -613,7 +658,7 @@ TEST(RemoteSession, NormalAppTransitionGateSerializesProcessStartPublication) {
   std::atomic_bool contender_started {false};
   std::atomic_bool contender_entered {false};
   std::unique_lock first_transition {gate};
-  std::jthread contender {[&] {
+  util::jthread contender {[&] {
     contender_started.store(true, std::memory_order_release);
     std::lock_guard second_transition {gate};
     contender_entered.store(true, std::memory_order_release);
@@ -697,7 +742,8 @@ TEST(RemoteSession, ExplicitProfilesKeepDistinctCatalogueIdentitiesBesideBuiltin
   EXPECT_EQ(catalogue.catalogue[1].id, 42);
   EXPECT_EQ(catalogue.catalogue.back().id, remote_session::monitor_id);
   EXPECT_EQ(remote_session::identify(41, "a1234567-1234-4234-8234-123456789abc"), remote_session::control_e::none);
-  // A retained owner still sees exactly the generic Resume/Disconnect pair.
+  // A retained owner sees the generic Resume/Disconnect pair and ordinary apps,
+  // never another Monitor profile (those conflict until Disconnect Monitor).
   const auto retained = remote_session::project(caller("client"), {}, {.role = remote_session::role_e::monitor, .retained = true}, configured, true);
   ASSERT_EQ(retained.catalogue.size(), 2);
   EXPECT_EQ(retained.catalogue[0].id, remote_session::resume_id);

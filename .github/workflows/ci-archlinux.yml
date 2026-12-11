@@ -32,6 +32,10 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build_archlinux:
@@ -47,6 +51,7 @@ jobs:
       VALIDATION_ONLY: ${{ inputs.validation_only }}
       BRANCH: ${{ github.head_ref || github.ref_name }}
       BUILD_VERSION: ${{ inputs.release_version }}
+      BUILD_CHANNEL: ${{ inputs.release_channel }}
       CLONE_URL: ${{ github.event.repository.clone_url }}
       COMMIT: ${{ inputs.release_commit }}
     permissions:
@@ -136,6 +141,8 @@ jobs:
           # Ninja links do not carry GNU make's jobserver. Keep each link's
           # LTO pool bounded instead of spawning nproc workers per link.
           echo 'LTOFLAGS="-flto=1"' >> /etc/makepkg.conf
+          # A longer window retains shared data between host binaries and libraries.
+          echo 'COMPRESSZST=(zstd -c -z -q -T2 -15 --long=27)' >> /etc/makepkg.conf
 
       - name: Verify CUDA release policy
         if: inputs.build_tests
@@ -390,6 +397,11 @@ jobs:
           package="${packages[0]}"
           package_info="$(bsdtar -xOf "${package}" .PKGINFO)"
           package_files="$(bsdtar -tf "${package}")"
+          grep -Fxq 'usr/libexec/vibeshine/vibeshine-truehdr-runtime' <<< "${package_files}"
+          if grep -Fq 'usr/lib/vibeshine/truehdr/' <<< "${package_files}"; then
+            echo '::error::The package unexpectedly contains the on-demand TrueHDR runtime.'
+            exit 1
+          fi
           grep -qx 'pkgname = vibeshine' <<< "${package_info}"
           grep -qx 'provides = sunshine' <<< "${package_info}"
           grep -qx 'conflict = sunshine' <<< "${package_info}"

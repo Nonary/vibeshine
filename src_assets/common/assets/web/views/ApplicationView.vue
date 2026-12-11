@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
 import { groupLibraryGames, providerLabels } from '@/utils/libraryGames';
+import { platformSupportsCommandElevation } from '@/utils/v2Parity';
 import {
   isRemoteMonitorApplication,
   preserveRemoteMonitorRouting,
@@ -610,6 +611,9 @@ const isWindowsHost = computed(() =>
 );
 const isLinuxHost = computed(() =>
   asString(overrideMetadata.value.platform).toLocaleLowerCase().includes('linux'),
+);
+const supportsCommandElevation = computed(() =>
+  platformSupportsCommandElevation(overrideMetadata.value.platform),
 );
 const hasNvidiaGpu = computed(() => {
   if (typeof overrideMetadata.value.has_nvidia_gpu === 'boolean') {
@@ -2913,31 +2917,6 @@ async function loadDisplayDevices(force = false): Promise<void> {
   }
 }
 
-const effectiveAppDisplayAction = computed(() =>
-  form.ddConfigurationOption || String(readConfigOverrides().dd_configuration_option || hostDisplayConfig.value?.dd_configuration_option || 'verify_only'),
-);
-
-const virtualDisplayLayoutBlocked = computed(() => {
-  const layout =
-    form.virtualDisplayLayout || hostDisplayConfig.value?.virtual_display_layout || 'exclusive';
-  const action = effectiveAppDisplayAction.value;
-  return (
-    displaySelection.value === 'virtual' &&
-    layout !== 'exclusive' &&
-    action === 'disabled'
-  );
-});
-
-function selectVirtualDisplayLayout(): void {
-  if (!form.virtualDisplayLayout) return;
-  if (
-    !form.ddConfigurationOption ||
-    ['verify_only', 'disabled'].includes(form.ddConfigurationOption)
-  ) {
-    form.ddConfigurationOption = 'ensure_active';
-  }
-}
-
 function applyDisplaySelection(selection: AppDisplaySelection): void {
   if (selection === 'physical') {
     const output = effectiveAppOutput();
@@ -3574,7 +3553,7 @@ onBeforeUnmount(() => {
             </div>
           </SettingRow>
           <SettingRow
-            v-if="isWindowsHost && !isPlayniteLinked"
+            v-if="supportsCommandElevation && !isPlayniteLinked"
             :label="t('ui.application.fields.elevated.label')"
             :description="t('ui.application.fields.elevated.description')"
             control-id="app-elevated"
@@ -4047,6 +4026,9 @@ onBeforeUnmount(() => {
           <div>
             <h2 id="rtx-hdr-heading">{{ t('ui.application.rtxHdr.title') }}</h2>
             <p>{{ t('ui.application.rtxHdr.description') }}</p>
+            <RouterLink v-if="isLinuxHost" to="/integrations#integration-rtx-hdr" target="_blank">
+              {{ t('ui.integrations.rtxHdr.manage') }} →
+            </RouterLink>
           </div>
           <div class="rtx-hdr__heading-meta">
             <StatusBadge :label="rtxHdrModeLabel" :tone="rtxHdrModeTone" compact />
@@ -4312,7 +4294,6 @@ onBeforeUnmount(() => {
                 id="app-display-layout"
                 v-model="form.virtualDisplayLayout"
                 class="vs-select"
-                @change="selectVirtualDisplayLayout"
               >
                 <option
                   v-if="optionIsCustom(virtualDisplayLayouts, form.virtualDisplayLayout)"
@@ -4333,6 +4314,7 @@ onBeforeUnmount(() => {
             </SettingRow>
           </template>
           <SettingRow
+            v-if="!isWindowsHost || displaySelection !== 'virtual'"
             :label="t('ui.application.fields.displayAction.label')"
             :description="t('ui.application.fields.displayAction.description')"
             control-id="app-display-configuration"
@@ -4359,23 +4341,9 @@ onBeforeUnmount(() => {
               </option>
             </select>
           </SettingRow>
-          <p v-if="displaySelection === 'virtual'" class="vs-field__helper">
-            {{ t('config.app_virtual_display_layout_action_hint') }}
+          <p v-if="isWindowsHost && displaySelection === 'virtual'" class="vs-field__helper">
+            {{ t('config.virtual_display_layout_override_hint') }}
           </p>
-          <p v-if="displaySelection === 'virtual' && effectiveAppDisplayAction === 'verify_only'" class="vs-field__helper">
-            {{ t('config.app_virtual_display_verify_override') }}
-          </p>
-          <InlineAlert
-            v-if="virtualDisplayLayoutBlocked"
-            tone="warning"
-            :title="t('config.app_virtual_display_layout_blocked')"
-            data-testid="app-display-layout-conflict"
-            announce="assertive"
-          >
-            <AppButton @click="form.ddConfigurationOption = 'ensure_active'">
-              {{ t('config.app_virtual_display_layout_enable') }}
-            </AppButton>
-          </InlineAlert>
         </div>
       </section>
 
@@ -4421,7 +4389,7 @@ onBeforeUnmount(() => {
                 type="text"
               />
             </label>
-            <label v-if="isWindowsHost" class="vs-checkbox prep-entry__elevated">
+            <label v-if="supportsCommandElevation" class="vs-checkbox prep-entry__elevated">
               <input v-model="entry.elevated" type="checkbox" />
               <span>{{ t('ui.application.prep.elevated') }}</span>
             </label>

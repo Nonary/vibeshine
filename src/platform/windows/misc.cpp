@@ -1494,8 +1494,8 @@ namespace platf {
     }
   }
 
-  void set_thread_name(const std::string &name) {
-    std::wstring wname = utf_utils::from_utf8(name);
+  void set_thread_name(std::string_view name) {
+    std::wstring wname = utf_utils::from_utf8(std::string {name});
     HRESULT hr = SetThreadDescription(GetCurrentThread(), wname.c_str());
     if (FAILED(hr)) {
       BOOST_LOG(error) << "SetThreadDescription failed: " << hr;
@@ -1847,7 +1847,8 @@ namespace platf {
   }
 
   namespace {
-    udp_send_retry::result_t send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled) {
+    udp_send_retry::result_t send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled,
+                                             std::chrono::steady_clock::duration budget = udp_send_retry::retry_budget) {
       return udp_send_retry::send(
         [&]() {
           DWORD bytes_sent;
@@ -1882,7 +1883,8 @@ namespace platf {
           return 0;
         },
         [&]() { return send_cancelled && send_cancelled(); },
-        []() { return std::chrono::steady_clock::now(); }
+        []() { return std::chrono::steady_clock::now(); },
+        budget
       );
     }
   }  // namespace
@@ -1991,6 +1993,8 @@ namespace platf {
 
     const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
     const auto winerr = result.error;
+    send_info.socket_error = winerr;
+    send_info.segmented_send_would_block = udp_send_retry::segmented_send_would_block(result, send_info.block_count > 1);
     if (winerr == 0) {
       return true;
     }
@@ -2093,7 +2097,9 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto budget = send_info.retry_on_pressure ? udp_send_retry::retry_budget : std::chrono::milliseconds {0};
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled, budget);
+    send_info.socket_error = result.error;
     if (result.cancelled) {
       return false;
     }
