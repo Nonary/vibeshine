@@ -23,6 +23,7 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
+#include <poll.h>
 #include <pwd.h>
 #include <sys/resource.h>  // For setpriority
 #include <sys/socket.h>
@@ -72,6 +73,7 @@
   #include "src/steam_integration.h"
   #include "src/lutris_integration.h"
 #endif
+#include "udp_batch_retry.h"
 #include "vaapi.h"
 #ifdef SUNSHINE_BUILD_STEAMOS
   #include "private_vaapi_environment.h"
@@ -655,8 +657,24 @@ namespace platf {
   }
 
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.allow_fallback = false;
+    send_info.blocks_accepted = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
+
+    udp_batch_retry::retry_t retry;
+    auto send_with_retry = [&](auto attempt) {
+      return retry.send(
+        attempt,
+        [sockfd](auto remaining) {
+          struct pollfd pfd {sockfd, POLLOUT, 0};
+          const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+          return poll(&pfd, 1, static_cast<int>(timeout.count())) == 1 && (pfd.revents & POLLOUT);
+        },
+        [&] { return send_info.send_cancelled && send_info.send_cancelled(); },
+        [] { return std::chrono::steady_clock::now(); }
+      );
+    };
 
     // Convert the target address into a sockaddr
     struct sockaddr_in taddr_v4 = {};
@@ -737,11 +755,11 @@ namespace platf {
 #ifdef UDP_SEGMENT
     {
       // UDP GSO on Linux currently only supports sending 64K or 64 segments at a time
-      size_t seg_index = 0;
       const size_t seg_max = 65536 / 1500;
-      struct iovec iovs[(send_info.headers ? std::min(seg_max, send_info.block_count) : 1) * max_iovs_per_msg];
+      struct iovec iov_storage[(send_info.headers ? std::min(seg_max, send_info.block_count) : 1) * max_iovs_per_msg];
+      auto *const iovs = iov_storage;
       auto msg_size = send_info.header_size + send_info.payload_size;
-      while (seg_index < send_info.block_count) {
+      send_info.socket_errno = udp_batch_retry::send_blocks(send_info.block_count, send_info.blocks_accepted, [&](size_t seg_index) {
         int iovlen = 0;
         auto segs_in_batch = std::min(send_info.block_count - seg_index, seg_max);
         if (send_info.headers) {
@@ -785,37 +803,17 @@ namespace platf {
           msg.msg_controllen = cmbuflen;
         }
 
-        // This will fail if GSO is not available, so we will fall back to non-GSO if
-        // it's the first sendmsg() call. On subsequent calls, we will treat errors as
-        // actual failures and return to the caller.
-        auto bytes_sent = sendmsg(sockfd, &msg, 0);
-        if (bytes_sent < 0) {
-          // If there's no send buffer space, wait for some to be available
-          if (errno == EAGAIN) {
-            struct pollfd pfd;
+        const auto bytes_sent = send_with_retry([&] { return sendmsg(sockfd, &msg, MSG_DONTWAIT); });
+        return bytes_sent < 0 ? bytes_sent : static_cast<ssize_t>(segs_in_batch);
+      });
 
-            pfd.fd = sockfd;
-            pfd.events = POLLOUT;
-
-            if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
-              break;
-            }
-
-            // Try to send again
-            continue;
-          }
-
-          BOOST_LOG(verbose) << "sendmsg() failed: "sv << errno;
-          break;
-        }
-
-        seg_index += bytes_sent / msg_size;
+      if (send_info.socket_errno == 0) {
+        return true;
       }
-
-      // If we sent something, return the status and don't fall back to the non-GSO path.
-      if (seg_index != 0) {
-        return seg_index >= send_info.block_count;
+      BOOST_LOG(verbose) << "sendmsg() failed: "sv << send_info.socket_errno;
+      // Only a rejection of the initial segmented send can use sendmmsg().
+      if (send_info.blocks_accepted != 0 || send_info.block_count <= 1 || !udp_batch_retry::offload_rejected(send_info.socket_errno)) {
+        return false;
       }
     }
 #endif
@@ -847,32 +845,14 @@ namespace platf {
         msgs[i].msg_hdr.msg_flags = 0;
       }
 
-      // Call sendmmsg() until all messages are sent
-      size_t blocks_sent = 0;
-      while (blocks_sent < send_info.block_count) {
-        int msgs_sent = sendmmsg(sockfd, &msgs[blocks_sent], send_info.block_count - blocks_sent, 0);
-        if (msgs_sent < 0) {
-          // If there's no send buffer space, wait for some to be available
-          if (errno == EAGAIN) {
-            struct pollfd pfd;
-
-            pfd.fd = sockfd;
-            pfd.events = POLLOUT;
-
-            if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
-              break;
-            }
-
-            // Try to send again
-            continue;
-          }
-
-          BOOST_LOG(warning) << "sendmmsg() failed: "sv << errno;
-          return false;
-        }
-
-        blocks_sent += msgs_sent;
+      send_info.socket_errno = udp_batch_retry::send_blocks(send_info.block_count, send_info.blocks_accepted, [&](size_t blocks_sent) {
+        return send_with_retry([&] {
+          return sendmmsg(sockfd, &msgs[blocks_sent], send_info.block_count - blocks_sent, MSG_DONTWAIT);
+        });
+      });
+      if (send_info.socket_errno != 0) {
+        BOOST_LOG(verbose) << "sendmmsg() failed: "sv << send_info.socket_errno;
+        return false;
       }
 
       return true;

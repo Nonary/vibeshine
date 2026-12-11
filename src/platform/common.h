@@ -1045,6 +1045,9 @@ namespace platf {
     // Output: a rejected segmented batch may be retried as individual packets.
     // Terminal errors, cancellation and exhausted pressure retries forbid that.
     bool allow_fallback {true};
+    // Outputs for a partially accepted or failed batch.
+    size_t blocks_accepted = 0;
+    int socket_errno = 0;
 
     /**
      * @brief Returns a payload buffer descriptor for the given payload offset.

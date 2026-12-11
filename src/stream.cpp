@@ -2263,6 +2263,7 @@ namespace stream {
       bool cancelled;
       unsigned block;
       std::size_t packets_accepted;
+      int socket_errno = 0;
     };
 
     crypto::aes_t iv(12);
@@ -2841,8 +2842,10 @@ namespace stream {
               }
               const auto send_result = send_video_batch(
                 current_batch_size,
-                batch_info.allow_fallback,
-                [&] { return platf::send_batch(batch_info); },
+                [&] {
+                  const auto sent = platf::send_batch(batch_info);
+                  return video_batch_attempt_t {sent, batch_info.allow_fallback, batch_info.blocks_accepted, batch_info.socket_errno};
+                },
                 [&](std::size_t y) {
                   auto send_info = platf::send_info_t {
                     shards.prefix(next_shard_to_send + y),
@@ -2867,7 +2870,7 @@ namespace stream {
               // frame aborts before its final shard.
               ratecontrol_next_frame_start = ratecontrol_frame_start + ratecontrol_pace.offset(ratecontrol_frame_packets_sent);
               if (!send_result.sent) {
-                throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted};
+                throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted, send_result.socket_errno};
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
               burst_last_return = std::chrono::steady_clock::now();
@@ -3067,10 +3070,9 @@ namespace stream {
           ++failed_video_frames;
           const auto now = std::chrono::steady_clock::now();
           if (now >= next_send_failure_log) {
-            BOOST_LOG(warning) << "Video frame send aborted: frame="sv << packet->frame_index()
-                               << "; block="sv << e.block
-                               << "; packets accepted in failed batch="sv << e.packets_accepted
-                               << "; failed frames since previous report="sv << failed_video_frames;
+            BOOST_LOG(warning) << video_send_failure_message(
+              packet->frame_index(), e.block, e.packets_accepted, e.socket_errno, failed_video_frames
+            );
             failed_video_frames = 0;
             next_send_failure_log = now + 5s;
           }
