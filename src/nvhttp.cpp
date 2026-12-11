@@ -803,6 +803,7 @@ namespace nvhttp {
     // helper may use a temporary adapter identity that is cleared on return.
     video::advertised_encoder_capabilities_t advertised;
     bool probe_complete;
+    bool probe_pending = false;
   };
 
   namespace {
@@ -891,12 +892,14 @@ namespace nvhttp {
       const auto publish = [&adapter_identity](
                              video::advertised_encoder_capabilities_t caps,
                              const bool probe_complete,
-                             const std::string_view reason
+                             const std::string_view reason,
+                             const bool probe_pending = false
                            ) {
         log_http_encoder_capabilities(caps, probe_complete, adapter_identity, reason);
         return http_encoder_capabilities_t {
           .advertised = std::move(caps),
           .probe_complete = probe_complete,
+          .probe_pending = probe_pending,
         };
       };
 
@@ -914,7 +917,7 @@ namespace nvhttp {
         std::try_to_lock
       );
       if (!lifecycle_lock.owns_lock()) {
-        return publish(std::move(caps), false, "lifecycle-gate");
+        return publish(std::move(caps), false, "lifecycle-gate", true);
       }
       caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
       if (probe_complete) {
@@ -922,11 +925,11 @@ namespace nvhttp {
       }
 
       if (has_active_or_stopping_stream_session()) {
-        return publish(std::move(caps), false, "active-or-stopping-session");
+        return publish(std::move(caps), false, "active-or-stopping-session", true);
       }
 
       if (video::should_defer_unattended_amf_probe()) {
-        return publish(std::move(caps), false, "cold-boot-amf-deferred");
+        return publish(std::move(caps), false, "cold-boot-amf-deferred", true);
       }
 
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
@@ -2136,6 +2139,7 @@ namespace nvhttp {
     const bool probe_complete = snapshot.probe_complete;
     return {
       .probe_complete = probe_complete,
+      .probe_pending = snapshot.probe_pending,
       .h264 = probe_complete,
       .hevc = probe_complete && caps.hevc_mode >= 2,
       .av1 = probe_complete && caps.av1_mode >= 2,

@@ -204,6 +204,7 @@ let fullscreenExitSwipe: { pointerId: number; startX: number; startY: number } |
 let fullscreenKeyboardLockRequest = 0;
 let pageOverflowBeforePseudoFullscreen: { body: string; root: string } | null = null;
 let sessionStatusTimer: number | undefined;
+let hostCapabilitiesRetryInFlight = false;
 let videoBufferOverloadedSince: number | null = null;
 let videoFrameCallbackHandle: number | undefined;
 let videoRenderOverloadedSince: number | null = null;
@@ -645,11 +646,40 @@ async function fetchSessionStatus(): Promise<void> {
   }
 }
 
+async function pollBrowserStreamStatus(): Promise<void> {
+  void fetchSessionStatus();
+  const timer = sessionStatusTimer;
+  const current = hostCapabilities.value;
+  if (
+    timer === undefined ||
+    loading.value ||
+    connectionPending.value ||
+    isConnected.value ||
+    sessionActionPending.value ||
+    hostCapabilitiesRetryInFlight ||
+    !current.availability.probe_pending
+  ) {
+    return;
+  }
+
+  hostCapabilitiesRetryInFlight = true;
+  try {
+    const capabilities = await fetchWebRtcHostCapabilities();
+    if (sessionStatusTimer === timer && !loading.value && hostCapabilities.value === current) {
+      hostCapabilities.value = capabilities;
+    }
+  } catch {
+    // Keep the pending result so a transient request failure can be retried.
+  } finally {
+    hostCapabilitiesRetryInFlight = false;
+  }
+}
+
 function startSessionStatusPolling(): void {
   stopSessionStatusPolling();
   if (connectionPending.value || isConnected.value) return;
   void fetchSessionStatus();
-  sessionStatusTimer = window.setInterval(fetchSessionStatus, 5000);
+  sessionStatusTimer = window.setInterval(pollBrowserStreamStatus, 5000);
 }
 
 async function refresh(): Promise<void> {

@@ -21,6 +21,10 @@ namespace video::startup_encoder_probe_policy {
            (!encoder.empty() || may_have_amd_gpu());
   }
 
+  constexpr bool should_recover_stale_display(bool probe_succeeded, bool probe_deferred) noexcept {
+    return probe_succeeded || probe_deferred;
+  }
+
   struct state {
     bool cache_successful = false;
     bool stream_active = false;

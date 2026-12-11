@@ -3510,6 +3510,7 @@ namespace confighttp {
     output["enabled"] = true;
     output["availability"] = {
       {"state", capabilities.probe_complete ? "ready" : "unverified"},
+      {"probe_pending", capabilities.probe_pending},
       {"reason", capabilities.probe_complete ? "" : "The selected capture adapter has not reported a usable encoder."},
     };
     output["codecs"] = {
