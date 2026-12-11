@@ -428,10 +428,9 @@ TEST(VideoSendBatchTests, EncryptionPrefixNeverPushesABatchPastTheByteLimit) {
 }
 
 TEST(VideoSendBatchTests, SuccessfulBatchDoesNotSendDuplicatePackets) {
-  bool allow_fallback = true;
   unsigned individual_calls = 0;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [] { return true; },
+  const auto result = stream::send_video_batch(46,
+    [] { return stream::video_batch_attempt_t {.sent = true}; },
     [&](std::size_t) { ++individual_calls; return true; },
     [] { return false; });
   EXPECT_TRUE(result.sent);
@@ -441,10 +440,9 @@ TEST(VideoSendBatchTests, SuccessfulBatchDoesNotSendDuplicatePackets) {
 }
 
 TEST(VideoSendBatchTests, ExhaustedSocketPressureDoesNotFanOutIntoIndividualSends) {
-  bool allow_fallback = true;
   unsigned individual_calls = 0;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [&] { allow_fallback = false; return false; },
+  const auto result = stream::send_video_batch(46,
+    [] { return stream::video_batch_attempt_t {.allow_fallback = false}; },
     [&](std::size_t) { ++individual_calls; return true; },
     [] { return false; });
   EXPECT_FALSE(result.sent);
@@ -455,10 +453,9 @@ TEST(VideoSendBatchTests, ExhaustedSocketPressureDoesNotFanOutIntoIndividualSend
 }
 
 TEST(VideoSendBatchTests, UnsupportedBatchingDeliversEveryPacketInOrder) {
-  bool allow_fallback = true;
   std::vector<std::size_t> accepted;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [] { return false; },
+  const auto result = stream::send_video_batch(46,
+    [] { return stream::video_batch_attempt_t {}; },
     [&](std::size_t i) { accepted.push_back(i); return true; },
     [] { return false; });
   EXPECT_TRUE(result.sent);
@@ -471,10 +468,9 @@ TEST(VideoSendBatchTests, UnsupportedBatchingDeliversEveryPacketInOrder) {
 }
 
 TEST(VideoSendBatchTests, FailedFallbackPacketStopsTheFrameInsteadOfLeavingTwelveHoles) {
-  bool allow_fallback = true;
   std::vector<std::size_t> attempted;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [] { return false; },
+  const auto result = stream::send_video_batch(46,
+    [] { return stream::video_batch_attempt_t {}; },
     [&](std::size_t i) { attempted.push_back(i); return i < 34; },
     [] { return false; });
   // The old loop attempted all 46, ignored 12 failures and counted a sent frame.
@@ -487,11 +483,10 @@ TEST(VideoSendBatchTests, FailedFallbackPacketStopsTheFrameInsteadOfLeavingTwelv
 }
 
 TEST(VideoSendBatchTests, ShutdownStopsFallbackWithoutStartingAnotherPacket) {
-  bool allow_fallback = true;
   unsigned individual_calls = 0;
   bool cancelled = false;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [] { return false; },
+  const auto result = stream::send_video_batch(46,
+    [] { return stream::video_batch_attempt_t {}; },
     [&](std::size_t) { cancelled = ++individual_calls == 3; return true; },
     [&] { return cancelled; });
   EXPECT_FALSE(result.sent);
@@ -501,10 +496,9 @@ TEST(VideoSendBatchTests, ShutdownStopsFallbackWithoutStartingAnotherPacket) {
 }
 
 TEST(VideoSendBatchTests, ShutdownBeforeBatchSkipsSocketCalls) {
-  bool allow_fallback = true;
   unsigned send_calls = 0;
-  const auto result = stream::send_video_batch(46, allow_fallback,
-    [&] { ++send_calls; return true; },
+  const auto result = stream::send_video_batch(46,
+    [&] { ++send_calls; return stream::video_batch_attempt_t {.sent = true}; },
     [&](std::size_t) { ++send_calls; return true; },
     [] { return true; });
   EXPECT_FALSE(result.sent);

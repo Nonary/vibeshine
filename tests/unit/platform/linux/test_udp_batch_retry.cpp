@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "src/platform/linux/udp_batch_retry.h"
+#include "src/video_send.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -20,12 +21,12 @@ namespace {
     bool cancel_during_wait = false;
     bool writable = true;
 
-    ssize_t send() {
+    ssize_t send(ssize_t accepted = 1) {
       return batch.send(
         [&]() -> ssize_t {
           const auto error = errors.at(attempts++);
           if (error == 0) {
-            return 1;
+            return accepted;
           }
           errno = error;
           return -1;
@@ -84,4 +85,56 @@ TEST(LinuxUdpBatchRetry, PressureAndCancellationDoNotIndicateOffloadRejection) {
   EXPECT_FALSE(retry::offload_rejected(ENOBUFS));
   EXPECT_FALSE(retry::offload_rejected(ECANCELED));
   EXPECT_TRUE(retry::offload_rejected(EOPNOTSUPP));
+}
+
+TEST(LinuxUdpBatchRetry, PartialBatchTimeoutReportsAcceptedPacketsWithoutReplaying) {
+  // Model a sendmmsg() prefix and a full GSO chunk followed by pressure.
+  for (const std::size_t prefix : {3u, 43u}) {
+    sender_t sender {.errors = {0, EAGAIN, EAGAIN}};
+    std::vector<std::size_t> chunk_offsets;
+    unsigned individual_calls = 0;
+    const auto result = stream::send_video_batch(46,
+      [&] {
+        stream::video_batch_attempt_t attempt {.allow_fallback = false};
+        attempt.socket_errno = retry::send_blocks(46, attempt.packets_accepted, [&](std::size_t offset) {
+          chunk_offsets.push_back(offset);
+          return sender.send(static_cast<ssize_t>(prefix));
+        });
+        attempt.sent = attempt.socket_errno == 0;
+        return attempt;
+      },
+      [&](std::size_t) { ++individual_calls; return true; },
+      [] { return false; });
+    EXPECT_FALSE(result.sent);
+    EXPECT_FALSE(result.cancelled);
+    EXPECT_FALSE(result.used_fallback);
+    EXPECT_EQ(result.packets_accepted, prefix);
+    EXPECT_EQ(result.socket_errno, EAGAIN);
+    EXPECT_EQ(chunk_offsets, (std::vector<std::size_t> {0, prefix}));
+    EXPECT_EQ(individual_calls, 0u);
+    EXPECT_EQ(sender.attempts, 3u);
+    EXPECT_EQ(sender.waits, 2u);
+    EXPECT_EQ(sender.time.time_since_epoch(), retry::retry_budget);
+  }
+}
+
+TEST(LinuxUdpBatchRetry, HardSendErrorAppearsInFrameAbortWarning) {
+  sender_t sender {.errors = {EMSGSIZE}};
+  const auto result = stream::send_video_batch(46,
+    [&] {
+      stream::video_batch_attempt_t attempt {.allow_fallback = false};
+      attempt.socket_errno = retry::send_blocks(46, attempt.packets_accepted, [&](std::size_t) { return sender.send(); });
+      attempt.sent = attempt.socket_errno == 0;
+      return attempt;
+    },
+    [](std::size_t) { return false; },
+    [] { return false; });
+  ASSERT_FALSE(result.sent);
+  EXPECT_EQ(result.packets_accepted, 0u);
+  EXPECT_EQ(result.socket_errno, EMSGSIZE);
+  EXPECT_EQ(sender.attempts, 1u);
+  EXPECT_EQ(sender.waits, 0u);
+  EXPECT_EQ(stream::video_send_failure_message(27, 2, result.packets_accepted, result.socket_errno, 1),
+    "Video frame send aborted: frame=27; block=2; packets accepted in failed batch=0; socket errno=" +
+      std::to_string(EMSGSIZE) + "; failed frames since previous report=1");
 }

@@ -658,6 +658,7 @@ namespace platf {
 
   bool send_batch(batched_send_info_t &send_info) {
     send_info.allow_fallback = false;
+    send_info.blocks_accepted = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
 
@@ -754,11 +755,11 @@ namespace platf {
 #ifdef UDP_SEGMENT
     {
       // UDP GSO on Linux currently only supports sending 64K or 64 segments at a time
-      size_t seg_index = 0;
       const size_t seg_max = 65536 / 1500;
-      struct iovec iovs[(send_info.headers ? std::min(seg_max, send_info.block_count) : 1) * max_iovs_per_msg];
+      struct iovec iov_storage[(send_info.headers ? std::min(seg_max, send_info.block_count) : 1) * max_iovs_per_msg];
+      auto *const iovs = iov_storage;
       auto msg_size = send_info.header_size + send_info.payload_size;
-      while (seg_index < send_info.block_count) {
+      send_info.socket_errno = udp_batch_retry::send_blocks(send_info.block_count, send_info.blocks_accepted, [&](size_t seg_index) {
         int iovlen = 0;
         auto segs_in_batch = std::min(send_info.block_count - seg_index, seg_max);
         if (send_info.headers) {
@@ -803,22 +804,16 @@ namespace platf {
         }
 
         const auto bytes_sent = send_with_retry([&] { return sendmsg(sockfd, &msg, MSG_DONTWAIT); });
-        if (bytes_sent < 0) {
-          const auto error = errno;
-          BOOST_LOG(verbose) << "sendmsg() failed: "sv << error;
-          // An initial GSO rejection can use sendmmsg(). After any packets
-          // were accepted, abort the batch instead of replaying them.
-          if (seg_index == 0 && segs_in_batch > 1 && udp_batch_retry::offload_rejected(error)) {
-            break;
-          }
-          return false;
-        }
+        return bytes_sent < 0 ? bytes_sent : static_cast<ssize_t>(segs_in_batch);
+      });
 
-        seg_index += segs_in_batch;
-      }
-
-      if (seg_index == send_info.block_count) {
+      if (send_info.socket_errno == 0) {
         return true;
+      }
+      BOOST_LOG(verbose) << "sendmsg() failed: "sv << send_info.socket_errno;
+      // Only a rejection of the initial segmented send can use sendmmsg().
+      if (send_info.blocks_accepted != 0 || send_info.block_count <= 1 || !udp_batch_retry::offload_rejected(send_info.socket_errno)) {
+        return false;
       }
     }
 #endif
@@ -850,18 +845,14 @@ namespace platf {
         msgs[i].msg_hdr.msg_flags = 0;
       }
 
-      // Call sendmmsg() until all messages are sent
-      size_t blocks_sent = 0;
-      while (blocks_sent < send_info.block_count) {
-        const auto msgs_sent = send_with_retry([&] {
+      send_info.socket_errno = udp_batch_retry::send_blocks(send_info.block_count, send_info.blocks_accepted, [&](size_t blocks_sent) {
+        return send_with_retry([&] {
           return sendmmsg(sockfd, &msgs[blocks_sent], send_info.block_count - blocks_sent, MSG_DONTWAIT);
         });
-        if (msgs_sent < 0) {
-          BOOST_LOG(verbose) << "sendmmsg() failed: "sv << errno;
-          return false;
-        }
-
-        blocks_sent += msgs_sent;
+      });
+      if (send_info.socket_errno != 0) {
+        BOOST_LOG(verbose) << "sendmmsg() failed: "sv << send_info.socket_errno;
+        return false;
       }
 
       return true;

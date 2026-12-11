@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <sys/types.h>
 
@@ -11,6 +12,19 @@ namespace platf::udp_batch_retry {
   inline bool offload_rejected(int error) {
     return error == EINVAL || error == EMSGSIZE || error == ENOPROTOOPT ||
            error == EOPNOTSUPP || error == EIO;
+  }
+
+  // Each successful chunk reports the number of datagrams it accepted.
+  template<class SendChunk>
+  int send_blocks(std::size_t block_count, std::size_t &blocks_accepted, SendChunk &&send_chunk) {
+    while (blocks_accepted < block_count) {
+      const auto sent = send_chunk(blocks_accepted);
+      if (sent < 0) {
+        return errno;
+      }
+      blocks_accepted += static_cast<std::size_t>(sent);
+    }
+    return 0;
   }
 
   class retry_t {
