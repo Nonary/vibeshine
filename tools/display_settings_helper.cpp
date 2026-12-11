@@ -3836,6 +3836,7 @@ namespace {
       const char *label,
       std::stop_token st,
       uint64_t guard_generation,
+      bool arm_golden_cooldown,
       bool &attempted,
       bool &preserved_live_desktop
     ) {
@@ -3896,6 +3897,12 @@ namespace {
         return st.stop_possible() && st.stop_requested();
       };
 
+      const auto record_session_restore_success = [&]() {
+        if (arm_golden_cooldown) {
+          last_session_restore_success_ms.store(steady_now_ms(), std::memory_order_release);
+        }
+      };
+
       auto confirm_current_matches_session = [&]() -> bool {
         display_device::DisplaySettingsSnapshot cur;
         const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
@@ -3934,11 +3941,7 @@ namespace {
       }
       if (confirm_current_matches_session()) {
         preserved_live_desktop = preserve_live;
-        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()
-        )
-                              .count();
-        last_session_restore_success_ms.store(now_ms, std::memory_order_release);
+        record_session_restore_success();
         return true;
       }
 
@@ -3971,11 +3974,7 @@ namespace {
           return false;
         }
         if (confirm_current_matches_session()) {
-          const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()
-          )
-                                .count();
-          last_session_restore_success_ms.store(now_ms, std::memory_order_release);
+          record_session_restore_success();
           return true;
         }
         (void) controller.apply_snapshot(base, require_layout_match ? &base_layouts : nullptr);
@@ -3994,11 +3993,7 @@ namespace {
       }
 
       if (ok) {
-        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()
-        )
-                              .count();
-        last_session_restore_success_ms.store(now_ms, std::memory_order_release);
+        record_session_restore_success();
       }
       return ok;
     }
@@ -4031,15 +4026,15 @@ namespace {
         reset_pending_golden_session_fallbacks();
       }
 
-      // Lambda to try golden restore
-      auto try_golden = [&](bool allow_missing_devices = false) -> bool {
+      enum class GoldenCandidate { Full, Available, Partial };
+      auto try_golden = [&](GoldenCandidate candidate) -> bool {
         if (cancelled()) {
           return false;
         }
         bool missing_device = false;
         const auto golden = controller.load_display_settings_snapshot_with_metadata(
-          golden_path, nullptr, &missing_device, allow_missing_devices);
-        if (golden && (!allow_missing_devices || missing_device)) {
+          golden_path, nullptr, &missing_device, candidate != GoldenCandidate::Full);
+        if (golden && (candidate != GoldenCandidate::Partial || missing_device)) {
           if (cancelled()) {
             return false;
           }
@@ -4079,6 +4074,7 @@ namespace {
           "current",
           st,
           guard_generation,
+          !golden_first,
           attempted_current,
           preserved_live_desktop
         );
@@ -4091,17 +4087,17 @@ namespace {
 
         const bool current_snapshot_unavailable = !attempted_current;
         const bool prefer_golden_before_previous =
-          prefer_golden_if_current_missing.load(std::memory_order_acquire) && current_snapshot_unavailable;
+          !golden_first && prefer_golden_if_current_missing.load(std::memory_order_acquire) && current_snapshot_unavailable;
         if (prefer_golden_before_previous) {
           std::error_code ec_prev, ec_golden;
           const bool has_previous = std::filesystem::exists(session_previous_path, ec_prev) && !ec_prev;
           const bool has_golden = std::filesystem::exists(golden_path, ec_golden) && !ec_golden;
           if (has_previous && has_golden) {
-            tried_golden_before_previous = true;
             BOOST_LOG(info) << "Restore: current snapshot unavailable; preferring golden snapshot over previous session snapshot.";
-            if (try_golden()) {
+            if (try_golden(GoldenCandidate::Available)) {
               return true;
             }
+            tried_golden_before_previous = true;
           }
         }
 
@@ -4111,6 +4107,7 @@ namespace {
           "previous",
           st,
           guard_generation,
+          !golden_first,
           attempted_previous,
           preserved_live_desktop
         );
@@ -4127,7 +4124,7 @@ namespace {
       if (golden_first) {
         // Prefer golden snapshot, fallback to session snapshots
         BOOST_LOG(info) << "Restore: using golden-first strategy (always_restore_from_golden=true)";
-        if (try_golden()) {
+        if (try_golden(GoldenCandidate::Full)) {
           reset_pending_golden_session_fallbacks();
           return true;
         }
@@ -4135,7 +4132,7 @@ namespace {
         // they cannot complete a request whose configured authoritative
         // baseline is still pending.
         if (!try_session_snapshots()) {
-          (void) try_golden(true);
+          (void) try_golden(GoldenCandidate::Partial);
           reset_pending_golden_session_fallbacks();
           return false;
         }
@@ -4150,6 +4147,8 @@ namespace {
           return false;
         }
 
+        // Arm the cooldown only once the session fallback completes the request.
+        last_session_restore_success_ms.store(steady_now_ms(), std::memory_order_release);
         register_unresolved_golden_restore_request("session fallback accepted");
         reset_pending_golden_session_fallbacks();
         return true;
@@ -4162,7 +4161,8 @@ namespace {
           reset_pending_golden_session_fallbacks();
           return true;
         }
-        const bool restored_golden = (!tried_golden_before_previous && try_golden()) || try_golden(true);
+        const bool restored_golden =
+          (!tried_golden_before_previous && try_golden(GoldenCandidate::Full)) || try_golden(GoldenCandidate::Partial);
         reset_pending_golden_session_fallbacks();
         return restored_golden;
       }

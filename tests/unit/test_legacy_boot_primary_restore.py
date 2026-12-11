@@ -257,6 +257,7 @@ struct ServiceState {
   std::mutex restore_event_mutex;
   int golden_fallbacks = 0, restore_failures = 0, event_waits = 0;
   std::string unresolved_reason;
+  std::function<void(int)> on_event_wait;
   void reset_pending_golden_session_fallbacks() { golden_fallbacks = 0; }
   int note_pending_golden_session_fallback() { return ++golden_fallbacks; }
   void register_unresolved_golden_restore_request(const char *reason) { unresolved_reason = reason; }
@@ -273,6 +274,7 @@ struct ServiceState {
   bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds duration) {
     assert(++event_waits <= 2); // Detect a lost deadline without hanging the fixture.
     fixture_sleep(duration);
+    if (on_event_wait) on_event_wait(event_waits);
     return false;
   }
   bool await_restore_backoff(std::stop_token) { return true; }
@@ -445,6 +447,9 @@ void exact_restore_control(const fs::path &root, const std::string &kind) {
   if (kind == "golden") assert(!fs::exists(f.state.session_previous_path));
   else assert(contents(f.state.session_previous_path) == "current-marker");
   assert(f.state.always_restore_from_golden.load() == (kind == "golden" || kind == "golden_missing"));
+  if (kind == "ordinary" || kind == "golden_missing") {
+    assert(f.state.last_session_restore_success_ms.load() > 0);
+  }
 }
 void restore_available_session_monitor(const fs::path &root, bool narrower_golden) {
   Fixture f(root, narrower_golden ? "narrower_golden" : "all_snapshots_missing_device");
@@ -480,6 +485,58 @@ void restore_available_golden_monitor(const fs::path &root) {
   assert(state.controller.applied == std::vector<Snapshot> {available});
   assert(contents(state.session_current_path) == "disconnected-session");
   assert(contents(state.golden_path) == "golden");
+}
+
+void partial_golden_before_previous(const fs::path &root) {
+  Fixture f(root, "partial_golden_before_previous");
+  auto &state = f.state;
+  state.exit_after_revert.store(true);
+  std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
+  auto golden = snapshot({"A", "B"});
+  golden.m_modes.at("A") = 75;
+  auto expected = snapshot({"A"});
+  expected.m_modes.at("A") = 75;
+  state.controller.live = snapshot({"A"});
+  state.controller.live.m_modes.at("A") = 120;
+  f.save(state.golden_path, golden, "golden-A+B");
+  f.save(state.session_previous_path, snapshot({"A"}), "session-A");
+
+  assert(f.run());
+  assert(state.controller.applied == std::vector<Snapshot> {expected});
+  assert(state.controller.live == expected);
+  assert(contents(state.session_previous_path) == "session-A");
+  assert(contents(state.golden_path) == "golden-A+B");
+}
+
+void golden_restores_after_monitor_returns(const fs::path &root) {
+  Fixture f(root, "golden_restores_after_monitor_returns");
+  auto &state = f.state;
+  std::erase_if(state.controller.devices, [](const auto &device) { return device.m_device_id == "B"; });
+  const auto previous = snapshot({"A"});
+  auto golden = snapshot({"A", "B"});
+  golden.m_modes.at("A") = 75;
+  state.controller.live = previous;
+  state.controller.live.m_modes.at("A") = 120;
+  f.save(state.session_previous_path, previous, "session-A");
+  f.save(state.golden_path, golden, "golden-A+B");
+  state.always_restore_from_golden.store(true);
+  state.restore_active_until_ms.store(3000);
+  state.recovery_status.begin(11, 7, 3);
+  state.on_event_wait = [&](int wait) {
+    if (wait == 1) {
+      assert(state.controller.live == previous);
+      state.controller.devices.push_back({"B", "", "Physical", {}, {}});
+    }
+  };
+
+  ServiceState::restore_poll_proc({}, &state);
+
+  assert(state.recovery_status.query(11, 7, 3, 7, 3, state.restore_poll_active.load(), false, false)
+         == recovery::status::restored);
+  assert((state.controller.applied == std::vector<Snapshot> {previous, golden}));
+  assert(state.controller.live == golden);
+  assert(!fs::exists(state.session_previous_path));
+  assert(contents(state.golden_path) == "golden-A+B");
 }
 
 void golden_fallback_retry_crosses_deadline(const fs::path &root) {
@@ -520,6 +577,8 @@ int main(int argc, char **argv) {
   else if (name == "narrower_golden" || name == "all_snapshots_missing_device")
     restore_available_session_monitor(root, name == "narrower_golden");
   else if (name == "only_golden_has_available_mode") restore_available_golden_monitor(root);
+  else if (name == "partial_golden_before_previous") partial_golden_before_previous(root);
+  else if (name == "golden_restores_after_monitor_returns") golden_restores_after_monitor_returns(root);
   else if (name == "golden_fallback_retry_crosses_deadline") golden_fallback_retry_crosses_deadline(root);
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
@@ -533,6 +592,7 @@ cases = ["boot_current", "boot_previous", "drift", "cancel", "invalid_saved", "o
          "late_virtual_previous", "late_physical", "late_cancel", "late_stop", "late_golden",
          "late_exclusion", "virtual_during_revalidation", "cancel_during_revalidation",
          "narrower_golden", "all_snapshots_missing_device", "only_golden_has_available_mode",
+         "partial_golden_before_previous", "golden_restores_after_monitor_returns",
          "golden_fallback_retry_crosses_deadline"]
 if args.cases:
     selected = args.cases.split(",")
