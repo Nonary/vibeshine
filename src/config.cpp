@@ -923,6 +923,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
     false,  // remote_monitor_mute_audio
@@ -967,7 +968,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    20,  // minimum_fps_target (0 = framerate)
+    20,  // minimum_fps_target (FPS; 0 uses the capture/encoder path fallback)
     true,  // wgc_pacing_smoothing
     true  // wgc_direct_encoder_input
   };
@@ -993,6 +994,9 @@ namespace config {
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
+
+    0,  // pacing_max_bitrate_kbps (0 = legacy 1 Gbps Ethernet assumption)
+    0,  // packetsize (0 = off)
   };
 
   nvhttp_t nvhttp {
@@ -1076,7 +1080,7 @@ namespace config {
     #endif
 
     int default_min_log_level() {
-      if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+      if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
         return 1;
       }
       return 2;
@@ -1112,6 +1116,7 @@ namespace config {
     // Only completed applies publish this setting; the control thread never
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
+    std::atomic<bool> g_pyrowave_high_priority {true};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
@@ -1125,6 +1130,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1152,6 +1158,10 @@ namespace config {
 
   std::chrono::milliseconds get_control_peer_timeout() {
     return std::chrono::milliseconds {g_control_peer_timeout_ms.load(std::memory_order_acquire)};
+  }
+
+  bool get_pyrowave_high_priority() {
+    return g_pyrowave_high_priority.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1647,21 +1657,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -1717,6 +1727,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool pyrowave_high_priority = true;
+    bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -1727,6 +1739,7 @@ namespace config {
     int_between_f(vars, "nvenc_preset", video.nv.quality_preset, {1, 7});
     int_between_f(vars, "nvenc_vbv_increase", video.nv.vbv_percentage_increase, {0, 400});
     bool_f(vars, "nvenc_spatial_aq", video.nv.adaptive_quantization);
+    bool_f(vars, "nvenc_temporal_aq", video.nv.temporal_aq);
     generic_f(vars, "nvenc_split_encode", video.nv.split_encode_mode, nv::split_encode_mode_from_view);
     generic_f(vars, "nvenc_twopass", video.nv.two_pass, nv::twopass_from_view);
     bool_f(vars, "nvenc_h264_cavlc", video.nv.h264_cavlc);
@@ -1857,7 +1870,7 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     const auto virtual_display_mode_it = vars.find("virtual_display_mode");
-    const bool virtual_display_mode_specified =
+    [[maybe_unused]] const bool virtual_display_mode_specified =
       virtual_display_mode_it != vars.end() && !virtual_display_mode_it->second.empty();
     generic_f(vars, "virtual_display_mode", video.virtual_display_mode, virtual_display_mode_from_view);
 #ifdef _WIN32
@@ -1880,6 +1893,7 @@ namespace config {
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
+    bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
     bool_f(vars, "remote_monitor_disconnect_on_client_disconnect", video.remote_monitor_disconnect_on_client_disconnect);
@@ -2067,7 +2081,6 @@ namespace config {
     string_f(vars, "virtual_sink", audio.virtual_sink);
     bool_f(vars, "stream_audio", audio.stream);
     string_restricted_f(vars, "audio_format", audio.format, {"opus"sv, "ac3"sv, "eac3"sv});
-    bool_f(vars, "high_quality_audio", audio.high_quality_audio);
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
 
@@ -2132,9 +2145,11 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 255});
     vars.erase("pyrowave_send_rate_mbps");
     int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
+    int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
+    int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     int_between_f(vars, "video_max_batch_size_kb", stream.video_max_batch_size_kb, {0, 64});
     bool_f(vars, "pacing_batch_demand_limit", stream.pacing_batch_demand_limit);
     bool_f(vars, "host_adaptive_pacing", stream.host_adaptive_pacing);
@@ -2195,6 +2210,7 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
 
+    bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
     bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "system_tray", sunshine.system_tray);
 
@@ -2275,9 +2291,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2357,6 +2374,7 @@ namespace config {
     // Publish the completed timeout after configuration parsing and side effects succeed.
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
+    g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.
@@ -2367,6 +2385,7 @@ namespace config {
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2395,7 +2414,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2438,6 +2457,7 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
@@ -2722,6 +2742,7 @@ namespace config {
         "nvenc_preset",
         "nvenc_twopass",
         "nvenc_spatial_aq",
+        "nvenc_temporal_aq",
         "nvenc_split_encode",
         "nvenc_vbv_increase",
         "nvenc_realtime_hags",

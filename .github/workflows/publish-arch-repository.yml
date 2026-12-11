@@ -224,6 +224,7 @@ jobs:
             awk -F '\t' -v package="$PREVIOUS_PACKAGE" '$1 == package' release-assets.tsv >>release-assets.new
           fi
           mv release-assets.new release-assets.tsv
+          rm -f release-asset.json
 
           shopt -s nullglob
           for path in vibeshine-*.pkg.tar.zst vibeshine-*.pkg.tar.zst.sig; do
@@ -269,4 +270,4 @@ jobs:
             echo 'The signed package is already live.'
             exit 0
           fi
-          gh workflow run update-pages.yml --ref vibe
+          gh workflow run update-pages.yml --ref master

@@ -1494,8 +1494,8 @@ namespace platf {
     }
   }
 
-  void set_thread_name(const std::string &name) {
-    std::wstring wname = utf_utils::from_utf8(name);
+  void set_thread_name(std::string_view name) {
+    std::wstring wname = utf_utils::from_utf8(std::string {name});
     HRESULT hr = SetThreadDescription(GetCurrentThread(), wname.c_str());
     if (FAILED(hr)) {
       BOOST_LOG(error) << "SetThreadDescription failed: " << hr;
@@ -1847,8 +1847,9 @@ namespace platf {
   }
 
   namespace {
-    int send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled) {
-      const auto result = udp_send_retry::send(
+    udp_send_retry::result_t send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled,
+                                             std::chrono::steady_clock::duration budget = udp_send_retry::retry_budget) {
+      return udp_send_retry::send(
         [&]() {
           DWORD bytes_sent;
           return WSASendMsg(socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR ? WSAGetLastError() : 0;
@@ -1882,9 +1883,9 @@ namespace platf {
           return 0;
         },
         [&]() { return send_cancelled && send_cancelled(); },
-        []() { return std::chrono::steady_clock::now(); }
+        []() { return std::chrono::steady_clock::now(); },
+        budget
       );
-      return result.error;
     }
   }  // namespace
 
@@ -1990,32 +1991,38 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto winerr = result.error;
+    send_info.socket_error = winerr;
+    send_info.segmented_send_would_block = udp_send_retry::segmented_send_would_block(result, send_info.block_count > 1);
     if (winerr == 0) {
       return true;
+    }
+    if (result.cancelled) {
+      return false;
     }
 
     send_info.allow_fallback = udp_send_retry::offload_fallback_error(
       winerr, send_info.block_count > 1, send_info.header_size + send_info.payload_size, send_info.target_address.is_v6()
     );
-    if (winerr == WSAEINTR) {
-      return false;
-    }
-    // A rejected batch otherwise turns into dozens of individual sends with
-    // no explanation at normal log levels. Bound reporting so an unsupported
-    // offload path cannot spend its send budget flooding the log.
-    thread_local std::chrono::steady_clock::time_point next_failure_log {};
-    thread_local std::uint64_t failed_batches = 0;
-    ++failed_batches;
+    // Keep batch warnings visible even when fallback debug messages are filtered.
+    struct failure_log_t {
+      std::chrono::steady_clock::time_point next_report {};
+      std::uint64_t failed_batches = 0;
+    };
+    thread_local failure_log_t fallback_log;
+    thread_local failure_log_t warning_log;
+    auto &failure_log = send_info.allow_fallback ? fallback_log : warning_log;
+    ++failure_log.failed_batches;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_failure_log) {
+    if (now >= failure_log.next_report) {
       BOOST_LOG(send_info.allow_fallback ? debug : warning) << "WSASendMsg() batch failed: "sv << winerr
                          << "; packets="sv << send_info.block_count
                          << "; bytes="sv << send_info.block_count * (send_info.header_size + send_info.payload_size)
-                         << "; failed batches since previous report="sv << failed_batches
+                         << "; failed batches since previous report="sv << failure_log.failed_batches
                          << (send_info.allow_fallback ? "; falling back to individual sends"sv : "; batch was not sent"sv);
-      failed_batches = 0;
-      next_failure_log = now + 5s;
+      failure_log.failed_batches = 0;
+      failure_log.next_report = now + 5s;
     }
     return false;
   }
@@ -2090,10 +2097,13 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    const auto winerr = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
-    if (winerr == WSAEINTR) {
+    const auto budget = send_info.retry_on_pressure ? udp_send_retry::retry_budget : std::chrono::milliseconds {0};
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled, budget);
+    send_info.socket_error = result.error;
+    if (result.cancelled) {
       return false;
     }
+    const auto winerr = result.error;
     if (winerr != 0) {
       // A session stuck in a bad state fails every FEC shard of every frame,
       // which used to flood the log with thousands of identical lines and

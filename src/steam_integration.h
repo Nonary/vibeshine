@@ -40,12 +40,11 @@ namespace platf::steam {
     vdf_node second;
   };
 
-  // The vector element must be complete before its members are used.
+  // Define the special members after the vector's element type is complete.
   inline vdf_node::vdf_node() noexcept = default;
   inline vdf_node::vdf_node(std::string value, std::vector<vdf_child> children):
       value(std::move(value)),
-      children(std::move(children)) {
-  }
+      children(std::move(children)) {}
   inline vdf_node::~vdf_node() = default;
   inline vdf_node::vdf_node(const vdf_node &) = default;
   inline vdf_node &vdf_node::operator=(const vdf_node &) = default;

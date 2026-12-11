@@ -88,7 +88,13 @@ class ArchRepositoryWorkflowTest(unittest.TestCase):
         self.assertIn("--detach-sign vibeshine.db.tar.gz", text)
         self.assertIn("gpg --batch --verify", text)
         self.assertIn("git -C \"${publication_dir}\" push origin HEAD:arch-repo", text)
-        self.assertIn("gh workflow run update-pages.yml --ref vibe", text)
+        self.assertIn("gh workflow run update-pages.yml --ref master", text)
+        signing = load_workflow("sign-release.yml")["jobs"]["release"]
+        dispatch = next(step for step in signing["steps"] if step.get("name") == "Publish stable Arch repository")
+        self.assertEqual(signing["permissions"]["actions"], "write")
+        self.assertIn("inputs.release_draft != true", dispatch["if"])
+        self.assertIn("prerelease == 'false'", dispatch["if"])
+        self.assertIn('"$latest_tag" != "$TAG_NAME"', dispatch["run"])
 
     def test_public_site_uses_nonary_vibeshine_identity(self) -> None:
         site = (ROOT / "gh-pages-template" / "index.html").read_text(encoding="utf-8")
