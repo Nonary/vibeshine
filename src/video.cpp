@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -421,6 +422,8 @@ namespace video {
       probe_adapter_identity_t adapter_identity;
     };
 
+    constexpr auto pyrowave_probe_retry_interval = std::chrono::seconds(10);
+
     struct EncoderProbeCacheState {
       std::mutex mutex;
       std::optional<probe_cache_key_t> cache_key;
@@ -432,7 +435,11 @@ namespace video {
       bool av1_passed = false;
       bool av1_hdr_supported = false;
       advertised_encoder_capabilities_t advertised_capabilities;
+      std::optional<platf::adapter_id_t> pending_pyrowave_probe_adapter;
+      std::chrono::steady_clock::time_point pyrowave_probe_retry_after;
+      std::uint64_t pyrowave_probe_cache_generation = 0;
 #ifdef _WIN32
+      std::future<void> scheduled_pyrowave_probe;
       std::optional<LUID> pending_virtual_display_adapter_hint;
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
       std::uint64_t next_pending_virtual_display_adapter_hint_lease = 0;
@@ -837,10 +844,13 @@ namespace video {
       const bool hevc_hdr_supported,
       const bool av1_passed,
       const bool av1_hdr_supported,
-      const advertised_encoder_capabilities_t &advertised_capabilities = {}
+      const advertised_encoder_capabilities_t &advertised_capabilities = {},
+      const std::optional<platf::adapter_id_t> &pending_pyrowave_probe_adapter = std::nullopt
     ) {
       auto &state = encoder_probe_cache_state();
       std::lock_guard<std::mutex> lock(state.mutex);
+      state.pending_pyrowave_probe_adapter.reset();
+      ++state.pyrowave_probe_cache_generation;
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -866,6 +876,10 @@ namespace video {
         state.av1_passed = av1_passed;
         state.av1_hdr_supported = av1_hdr_supported;
         state.advertised_capabilities = advertised_capabilities;
+        if (pending_pyrowave_probe_adapter) {
+          state.pending_pyrowave_probe_adapter = pending_pyrowave_probe_adapter;
+          state.pyrowave_probe_retry_after = std::chrono::steady_clock::now() + pyrowave_probe_retry_interval;
+        }
         // Clear failure tracking on success
         state.failure_cache_key.reset();
         state.failure_count = 0;
@@ -7222,28 +7236,115 @@ namespace video {
 
   /**
    * @brief Check whether PyroWave can encode on the capture adapter.
-   * @return The active_pyrowave_mode for this probe: 2 when available, else 1.
+   * @return 2 when available, 1 when unavailable, or 0 when a retry is needed.
    */
-  int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
-    if (!config::video.pyrowave) {
+  int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter, bool enabled) {
+    if (!enabled) {
       BOOST_LOG(info) << "PyroWave is disabled by configuration"sv;
       return 1;
     }
 #ifdef SUNSHINE_ENABLE_PYROWAVE
     const auto started = std::chrono::steady_clock::now();
     std::string detail;
-    const bool supported = pyrowave::host::probe(adapter, detail);
+    const auto supported = pyrowave::host::probe(adapter, detail);
     const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
-    if (supported) {
+    if (supported.value_or(false)) {
       BOOST_LOG(info) << "Found PyroWave encoder [Vulkan] (probe took "sv << elapsed.count() << " ms)"sv;
       return 2;
     }
     BOOST_LOG(info) << "PyroWave is unavailable: "sv << detail;
+    return supported.has_value() ? 1 : 0;
 #else
     (void) adapter;
-#endif
     return 1;
+#endif
   }
+
+#ifdef _WIN32
+  namespace {
+    bool cached_pyrowave_probe_due(const EncoderProbeCacheState &state) {
+      return state.valid && state.cache_key && state.pending_pyrowave_probe_adapter &&
+             std::chrono::steady_clock::now() >= state.pyrowave_probe_retry_after;
+    }
+
+    // Release encoder_probe_mutex during the child wait so ordinary probing can proceed.
+    void retry_cached_pyrowave_probe(const probe_cache_key_t &key, std::unique_lock<std::mutex> &probe_lock) {
+      auto &state = encoder_probe_cache_state();
+      std::optional<platf::adapter_id_t> adapter;
+      std::uint64_t generation;
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (!cached_pyrowave_probe_due(state) || *state.cache_key != key) {
+          return;
+        }
+        adapter = state.pending_pyrowave_probe_adapter;
+        generation = state.pyrowave_probe_cache_generation;
+      }
+
+      std::shared_lock config_lock(config::apply_gate_mutex(), std::try_to_lock);
+      if (!config_lock.owns_lock() || !config::video.pyrowave) {
+        return;
+      }
+      config_lock.unlock();
+
+      probe_lock.unlock();
+      const auto mode = probe_pyrowave(adapter, true);
+      if (mode != 0 && !probe_lock.try_lock()) {
+        return;
+      }
+
+      // A hot apply can disable PyroWave without replacing the cached probe.
+      if (!config_lock.try_lock() || !config::video.pyrowave) {
+        return;
+      }
+      std::lock_guard<std::mutex> lock(state.mutex);
+      if (state.pyrowave_probe_cache_generation != generation) {
+        return;
+      }
+      if (mode == 0) {
+        state.pyrowave_probe_retry_after = std::chrono::steady_clock::now() + pyrowave_probe_retry_interval;
+      } else {
+        state.pending_pyrowave_probe_adapter.reset();
+        state.advertised_capabilities.pyrowave_mode = mode;
+        active_pyrowave_mode = mode;
+      }
+    }
+  }  // namespace
+
+  void schedule_pending_pyrowave_probe(std::string_view adapter_identity) {
+    auto &state = encoder_probe_cache_state();
+    std::lock_guard lock(state.mutex);
+    if (!cached_pyrowave_probe_due(state) || state.cache_key->adapter_identity != adapter_identity ||
+        (state.scheduled_pyrowave_probe.valid() &&
+         state.scheduled_pyrowave_probe.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+      return;
+    }
+
+    try {
+      // Freeze the key before the request's temporary adapter hint is cleared.
+      state.scheduled_pyrowave_probe = std::async(std::launch::async, [key = *state.cache_key] {
+        std::unique_lock probe_lock(encoder_probe_mutex, std::try_to_lock);
+        if (probe_lock.owns_lock()) {
+          retry_cached_pyrowave_probe(key, probe_lock);
+        }
+      });
+    } catch (const std::system_error &e) {
+      BOOST_LOG(warning) << "Unable to schedule the cached PyroWave probe: " << e.what();
+    }
+  }
+
+  void wait_for_pending_pyrowave_probe() {
+    auto &state = encoder_probe_cache_state();
+    std::future<void> retry;
+    {
+      std::lock_guard lock(state.mutex);
+      retry = std::move(state.scheduled_pyrowave_probe);
+    }
+    if (retry.valid()) {
+      retry.wait();
+    }
+  }
+#endif
 
   int probe_encoders() {
     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
@@ -7558,7 +7659,8 @@ namespace video {
     }
 
     // PyroWave does not use the selected encoder, only the capture adapter it validated on.
-    active_pyrowave_mode = probe_pyrowave(successful_probe_adapter ? successful_probe_adapter : required_adapter);
+    const auto pyrowave_probe_adapter = successful_probe_adapter ? successful_probe_adapter : required_adapter;
+    active_pyrowave_mode = probe_pyrowave(pyrowave_probe_adapter, config::video.pyrowave);
 
     const bool hevc_passed = encoder.hevc[encoder_t::PASSED];
     const bool hevc_hdr_supported = encoder.hevc[encoder_t::DYNAMIC_RANGE];
@@ -7622,7 +7724,8 @@ namespace video {
       hevc_hdr_supported,
       av1_passed,
       av1_hdr_supported,
-      successful_capabilities
+      successful_capabilities,
+      successful_capabilities.pyrowave_mode == 0 ? pyrowave_probe_adapter : std::nullopt
     );
 
     // Publish the new encoder only after the probe has fully succeeded,

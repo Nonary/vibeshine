@@ -902,23 +902,28 @@ namespace nvhttp {
 
       bool probe_complete = false;
       auto caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-      if (probe_complete) {
-        return publish(std::move(caps), true, "matching-cache");
+      std::unique_lock<std::mutex> lifecycle_lock;
+      if (!probe_complete) {
+        // Session starts publish their pending owner while holding this gate.
+        // Hold it through the idle decision and temporary-display probe so a
+        // new start cannot enter between the counter samples below.
+        lifecycle_lock = std::unique_lock(stream_lifecycle_mutex(), std::try_to_lock);
+        if (!lifecycle_lock.owns_lock()) {
+          return publish(std::move(caps), false, "lifecycle-gate");
+        }
+        caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
       }
-
-      // Session starts publish their pending owner while holding this gate.
-      // Hold it through the idle decision and temporary-display probe so a
-      // new start cannot enter between the counter samples below.
-      std::unique_lock<std::mutex> lifecycle_lock(
-        stream_lifecycle_mutex(),
-        std::try_to_lock
-      );
-      if (!lifecycle_lock.owns_lock()) {
-        return publish(std::move(caps), false, "lifecycle-gate");
-      }
-      caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
       if (probe_complete) {
-        return publish(std::move(caps), true, "matching-cache-after-gate");
+        const auto source = lifecycle_lock.owns_lock() ? "matching-cache-after-gate" : "matching-cache";
+        if (caps.pyrowave_mode == 0) {
+          if (lifecycle_lock.owns_lock()) {
+            lifecycle_lock.unlock();
+          }
+          if (!has_active_or_stopping_stream_session()) {
+            video::schedule_pending_pyrowave_probe(adapter_identity);
+          }
+        }
+        return publish(std::move(caps), true, source);
       }
 
       if (has_active_or_stopping_stream_session()) {

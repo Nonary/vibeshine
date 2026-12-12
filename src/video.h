@@ -19,6 +19,7 @@
 #include <optional>
 #include <functional>
 #include <string>
+#include <string_view>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -451,7 +452,7 @@ namespace video {
   extern int active_hevc_mode;
   extern int active_av1_mode;
   /**
-   * PyroWave encoding on the probed capture adapter: 0 - not probed, 1 - disabled
+   * PyroWave encoding on the capture adapter: 0 - no completed probe, 1 - disabled
    * or unsupported, 2 - available (advertised). PyroWave bypasses the encoder_t
    * selection, so this is independent of the chosen hardware encoder.
    */
@@ -483,6 +484,11 @@ namespace video {
   );
 
 #ifdef _WIN32
+  /// Schedule a due retry for the adapter observed by a matching cache lookup.
+  void schedule_pending_pyrowave_probe(std::string_view adapter_identity);
+  /// Join the scheduled retry after both HTTP servers stop.
+  void wait_for_pending_pyrowave_probe();
+
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.

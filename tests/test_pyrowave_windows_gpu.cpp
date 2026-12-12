@@ -14,6 +14,8 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
+  constexpr char unsupported_detail[] = "the Vulkan driver cannot import D3D11 fences";
+
   void require(bool ok, const char *message) {
     if (!ok) {
       throw std::runtime_error(message);
@@ -31,7 +33,44 @@ namespace {
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && argv[1] == pyrowave::d3d11::probe_child_option) {
+    if (argc == 5 && std::string_view(argv[3]) == "0" && std::string_view(argv[4]) == "2") {
+      ExitProcess(EXCEPTION_ACCESS_VIOLATION);
+    }
+    return *pyrowave::d3d11::dispatch_probe_child(argc, argv, [](const LUID *luid, std::string &detail) {
+      if (!luid) {
+        detail = unsupported_detail;
+        return false;
+      }
+      if (luid->HighPart == -123 && luid->LowPart == 4294967295u) {
+        return true;
+      }
+      if (luid->HighPart == 0 && luid->LowPart == 1) {
+        Sleep(10000);
+      }
+      ExitProcess(EXCEPTION_ACCESS_VIOLATION);
+    });
+  }
+
   try {
+    std::string probe_detail;
+    const LUID supported {4294967295u, -123};
+    const LUID startup_failure {2, 0};
+    const LUID crashed {};
+    const LUID timed_out {1, 0};
+    require(pyrowave::d3d11::probe_in_child(&supported, probe_detail) == true, "probe lost the adapter LUID or child success");
+    require(pyrowave::d3d11::probe_in_child(nullptr, probe_detail) == false && probe_detail == unsupported_detail,
+            "unsupported probe lost the child diagnostic");
+    require(!pyrowave::d3d11::probe_in_child(&startup_failure, probe_detail).has_value() &&
+              probe_detail.find("0xC0000005") != std::string::npos,
+            "child exit before GPU probing did not request a retry");
+    require(pyrowave::d3d11::probe_in_child(&crashed, probe_detail) == false &&
+              probe_detail.find("0xC0000005") != std::string::npos,
+            "fault during GPU probing did not report PyroWave unavailable");
+    require(!pyrowave::d3d11::probe_in_child(&timed_out, probe_detail).has_value() &&
+              probe_detail == "Windows probe timed out",
+            "timed-out child did not report a retryable failure");
+
     ComPtr<IDXGIFactory1> factory;
     require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory failed");
     unsigned cases = 0;

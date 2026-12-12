@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -195,4 +197,9 @@ namespace pyrowave::d3d11 {
    * @param detail Receives a human-readable reason on failure.
    */
   bool probe(const LUID *luid, std::string &detail);
+
+  inline constexpr std::string_view probe_child_option = "--pyrowave-probe";
+  /// Returns nullopt for a subprocess failure that should be retried.
+  std::optional<bool> probe_in_child(const LUID *luid, std::string &detail);
+  std::optional<int> dispatch_probe_child(int argc, char **argv, bool (*run_probe)(const LUID *, std::string &) = probe);
 }  // namespace pyrowave::d3d11
