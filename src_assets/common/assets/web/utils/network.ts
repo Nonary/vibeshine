@@ -7,6 +7,10 @@ export const NETWORK_MOONLIGHT_PORT = 47989;
 export const NETWORK_PORT_MIN = NETWORK_LISTENER_MIN + 5;
 export const NETWORK_PORT_MAX = NETWORK_LISTENER_MAX - 21;
 
+// SPTP clock sync sits below the base port and is only started while both of
+// its ports stay unprivileged, so it never constrains the base port.
+export const NETWORK_TIME_SYNC_OFFSET = -670;
+
 export type NetworkPortError =
   | 'required'
   | 'integer'
@@ -17,7 +21,7 @@ export type NetworkPortError =
 export interface NetworkPortRow {
   protocol: 'tcp' | 'udp';
   ports: string;
-  note?: 'moonlight' | 'web-ui';
+  note?: 'moonlight' | 'web-ui' | 'clock-sync';
 }
 
 export function parseNetworkPort(value: unknown): number | null {
@@ -43,13 +47,18 @@ export function networkPortRows(value: unknown): NetworkPortRow[] {
   if (networkPortError(value)) return [];
   const port = parseNetworkPort(value);
   if (port === null) return [];
-  return [
+  const rows: NetworkPortRow[] = [
     { protocol: 'tcp', ports: String(port - 5) },
     { protocol: 'tcp', ports: String(port), note: 'moonlight' },
     { protocol: 'tcp', ports: String(port + 1), note: 'web-ui' },
     { protocol: 'tcp', ports: String(port + 21) },
     { protocol: 'udp', ports: `${port + 9} - ${port + 11}` },
   ];
+  const timeSyncPort = port + NETWORK_TIME_SYNC_OFFSET;
+  if (timeSyncPort >= NETWORK_LISTENER_MIN) {
+    rows.push({ protocol: 'udp', ports: `${timeSyncPort} - ${timeSyncPort + 1}`, note: 'clock-sync' });
+  }
+  return rows;
 }
 
 export function networkPortErrorKey(error: NetworkPortError | undefined): string | undefined {

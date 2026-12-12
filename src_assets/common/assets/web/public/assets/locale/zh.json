@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "暴露 Web UI 到公网存在安全风险！请自行承担风险！",
     "port_web_ui": "用户设置页面",
+    "port_time_sync": "时间同步",
     "qp": "量化参数 (QP)",
     "qp_desc": "某些设备可能不支持恒定码率。对于这些设备，则使用 QP 代替。数值越大，压缩率越高，但质量越差。",
     "qsv_coder": "QSV 编码器 (H264)",

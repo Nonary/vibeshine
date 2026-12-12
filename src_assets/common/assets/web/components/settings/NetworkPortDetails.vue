@@ -67,6 +67,7 @@ function rowNote(row: NetworkPortRow): string {
     return customMoonlightPort.value ? t('config.port_http_port_note') : '';
   }
   if (row.note === 'web-ui') return t('config.port_web_ui');
+  if (row.note === 'clock-sync') return t('config.port_time_sync');
   return '';
 }
 

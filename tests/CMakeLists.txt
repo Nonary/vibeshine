@@ -462,6 +462,16 @@ sunshine_add_test_target(
 )
 
 sunshine_add_test_target(
+    NAME test_fast_sptp_protocol
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_sptp_protocol.cpp"
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/sptp_protocol.cpp"
+    LINK_LIBRARIES GTest::gtest
+)
+
+sunshine_add_test_target(
     NAME test_fast_update_release
     CATEGORY fast
     TEST_SOURCES unit/test_update_release_standalone.cpp
@@ -782,6 +792,13 @@ endif()
 sunshine_register_component(NAME test_component_network_policy TEST_SOURCE unit/test_network.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/network_policy.cpp"
     LINK_LIBRARIES Boost::algorithm Boost::asio ${SUNSHINE_TEST_SOCKET_LIBRARIES})
+sunshine_register_component(NAME test_component_sptp_server TEST_SOURCE unit/test_sptp_server.cpp
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/sptp_protocol.cpp"
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/sptp_server.cpp"
+    LINK_LIBRARIES Boost::asio Threads::Threads ${SUNSHINE_TEST_SOCKET_LIBRARIES})
+if(TARGET test_component_sptp_server)
+    set_tests_properties(test_component_sptp_server PROPERTIES TIMEOUT 30)
+endif()
 sunshine_register_component(NAME test_component_input_validation TEST_SOURCE unit/test_input.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/input_validation_policy.cpp"
     LINK_LIBRARIES sunshine_test_moonlight_headers)

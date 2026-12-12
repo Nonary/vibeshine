@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "A webes felhasználói felület internetre való kitettsége biztonsági kockázatot jelent! Csak saját felelősségre!",
     "port_web_ui": "Webes felhasználói felület",
+    "port_time_sync": "Időszinkronizálás",
     "qp": "Kvantálási paraméter",
     "qp_desc": "Néhány eszköz nem biztos, hogy támogatja az állandó bitrátát. Ezek az eszközök QP-t használnak helyette. A magasabb érték több tömörítést, de kevesebb minőséget jelent.",
     "qsv_coder": "QuickSync kódoló (H264)",

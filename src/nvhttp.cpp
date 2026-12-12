@@ -71,6 +71,7 @@
 #include "state_storage.h"
 #include "session_display_policy.h"
 #include "single_flight.h"
+#include "sptp_clock_sync.h"
 #include "state_storage_policy.h"
 #ifdef _WIN32
   #include "platform/windows/display.h"
@@ -4011,6 +4012,10 @@ namespace nvhttp {
       }
     }
     tree.put("root.ExternalPort", net::map_port(PORT_HTTP));
+    // Optional Moonlight extension: UDP event port of the SPTP clock sync responder, only while it is serving.
+    if (const auto sptp_port = sptp::advertised_event_port()) {
+      tree.put("root.SptpPort", *sptp_port);
+    }
     // Optional Moonlight extension. These describe integration/configuration,
     // not proof that a particular game's limiter was successfully applied.
     // Virtual-display limiting is independent of the manual limiter switch.

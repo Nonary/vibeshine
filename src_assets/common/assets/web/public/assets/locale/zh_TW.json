@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "將 Web UI 暴露於網際網路存在安全風險！請自行承擔風險！",
     "port_web_ui": "網頁介面",
+    "port_time_sync": "時間同步",
     "qp": "量化參數",
     "qp_desc": "某些裝置可能不支援 Constant Bit Rate。對於這些裝置，會使用 QP 來取代。值越高表示壓縮越多，但品質越低。",
     "qsv_coder": "QuickSync 編碼器（H264）",

@@ -105,7 +105,7 @@ downloaded from the [releases page](https://github.com/Nonary/vibeshine/releases
    sudo ufw allow Vibeshine
    ```
 
-   Vibeshine listens on TCP 47984, 47989, 47990, and 48010, and UDP 47998 to 48000 and 48010.
+   Vibeshine listens on TCP 47984, 47989, 47990, and 48010, and UDP 47319 (clock sync), 47998 to 48000, and 48010.
 4. **Start a new login session** so the PipeWire audio drop-in the package installs takes effect.
    The first-install reboot above already does this.
 

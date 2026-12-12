@@ -807,6 +807,7 @@
     "port_udp": "UDP (Giao thức dữ liệu không định hướng)",
     "port_warning": "Việc phơi bày giao diện người dùng web (Web UI) ra internet là một rủi ro bảo mật! Hãy tiếp tục với rủi ro của riêng bạn!",
     "port_web_ui": "Giao diện người dùng web",
+    "port_time_sync": "Đồng bộ thời gian",
     "qp": "Tham số lượng tử hóa",
     "qp_desc": "Một số thiết bị có thể không hỗ trợ Tốc độ bit cố định (Constant Bit Rate). Đối với những thiết bị này, QP (Quality Profile) sẽ được sử dụng thay thế. Giá trị cao hơn có nghĩa là nén nhiều hơn, nhưng chất lượng sẽ thấp hơn.",
     "qsv_coder": "QuickSync Coder (H.264)",
