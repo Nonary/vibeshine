@@ -18,15 +18,15 @@ root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
 
 
-def definition(marker, opening='{'):
-    start = source.index(marker)
-    brace = source.index(opening, start) + len(opening) - 1
+def definition(marker, opening='{', text=source):
+    start = text.index(marker)
+    brace = text.index(opening, start) + len(opening) - 1
     depth = 1
     end = brace + 1
     while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
+        depth += (text[end] == '{') - (text[end] == '}')
         end += 1
-    return source[start:end]
+    return text[start:end]
 
 
 prefix = r'''
@@ -380,6 +380,162 @@ int main() {
 '''
 
 
+def test_windows_probe_child_stage(temp):
+    # Compile both production subprocess endpoints with a fake process and mapping.
+    core = (root / 'src/platform/windows/pyrowave_d3d11_core.cpp').read_text()
+    header = (root / 'src/platform/windows/pyrowave_d3d11_core.h').read_text()
+    core_types = core[core.index('constexpr std::size_t probe_detail_capacity'):
+                      core.index('// Matches params_cbuffer')]
+    option_start = header.index('inline constexpr std::string_view probe_child_option')
+    option = header[option_start:header.index(';', option_start) + 1]
+    dispatch_start = header.index('std::optional<int> dispatch_probe_child(')
+    dispatch = header[dispatch_start:header.index(';', dispatch_start) + 1]
+    stubs = r'''
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+using DWORD = std::uint32_t;
+using LONG = std::int32_t;
+using HRESULT = LONG;
+using SIZE_T = std::size_t;
+using HANDLE = void *;
+struct LUID { DWORD LowPart; LONG HighPart; };
+struct SECURITY_ATTRIBUTES { DWORD size; void *descriptor; bool inherit; };
+struct attribute_list_t {};
+using LPPROC_THREAD_ATTRIBUTE_LIST = attribute_list_t *;
+struct STARTUPINFOEXW {
+  struct { DWORD cb; } StartupInfo;
+  LPPROC_THREAD_ATTRIBUTE_LIST lpAttributeList;
+};
+struct PROCESS_INFORMATION { HANDLE hProcess, hThread; };
+constexpr auto INVALID_HANDLE_VALUE = nullptr;
+constexpr DWORD FILE_MAP_READ = 1, FILE_MAP_WRITE = 2, PAGE_READWRITE = 3;
+constexpr DWORD CREATE_NO_WINDOW = 1, EXTENDED_STARTUPINFO_PRESENT = 2;
+constexpr DWORD PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 1, SEM_FAILCRITICALERRORS = 1, SEM_NOGPFAULTERRORBOX = 2;
+constexpr DWORD WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258, ERROR_TIMEOUT = 1460, fault_code = 42;
+constexpr bool TRUE = true;
+
+enum class outcome { before_probe, during_probe, unsupported, supported, no_child_view };
+static outcome next_outcome;
+static DWORD exit_code;
+static int probe_calls;
+static std::vector<std::byte> shared_buffer;
+struct fake_probe_fault {};
+
+bool probe(const LUID *luid, std::string &detail) {
+  assert(luid && luid->HighPart == -123 && luid->LowPart == 4294967295u);
+  ++probe_calls;
+  if (next_outcome == outcome::during_probe) {
+    throw fake_probe_fault {};
+  }
+  detail = "GPU lacks fence import";
+  return next_outcome == outcome::supported;
+}
+
+DWORD GetModuleFileNameW(HANDLE, wchar_t *filename, DWORD) {
+  filename[0] = L'x';
+  filename[1] = L'\0';
+  return 1;
+}
+HANDLE CreateFileMappingW(HANDLE, SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD size, const wchar_t *) {
+  shared_buffer.assign(size, std::byte {});
+  return shared_buffer.data();
+}
+void *MapViewOfFile(HANDLE mapping, DWORD access, DWORD, DWORD, SIZE_T size) {
+  assert(mapping == shared_buffer.data() && size == shared_buffer.size());
+  return access == FILE_MAP_WRITE && next_outcome == outcome::no_child_view ? nullptr : mapping;
+}
+void CloseHandle(HANDLE) {}
+void UnmapViewOfFile(const void *) {}
+bool InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST list, DWORD, DWORD, SIZE_T *size) {
+  *size = sizeof(attribute_list_t);
+  return list != nullptr;
+}
+void DeleteProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST) {}
+bool UpdateProcThreadAttribute(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD, void *, SIZE_T, void *, SIZE_T *) { return true; }
+bool CreateProcessW(const wchar_t *, wchar_t *, void *, void *, bool, DWORD, void *,
+                    const wchar_t *, void *, PROCESS_INFORMATION *child) {
+  child->hProcess = child->hThread = child;
+  return true;
+}
+DWORD GetLastError() { return 0; }
+DWORD GetErrorMode() { return 0; }
+void SetErrorMode(DWORD) {}
+void TerminateProcess(HANDLE, DWORD) {}
+LONG InterlockedExchange(volatile LONG *value, LONG replacement) {
+  const LONG old = *value;
+  *value = replacement;
+  return old;
+}
+bool GetExitCodeProcess(HANDLE, DWORD *code) {
+  *code = exit_code;
+  return true;
+}
+'''
+    wait = r'''
+DWORD WaitForSingleObject(HANDLE, DWORD) {
+  exit_code = fault_code;
+  if (next_outcome != outcome::before_probe) {
+    char executable[] = "x", option[] = "--pyrowave-probe", high[] = "-123", low[] = "4294967295";
+    auto handle = std::to_string(reinterpret_cast<std::uintptr_t>(shared_buffer.data()));
+    char *argv[] = {executable, option, handle.data(), high, low};
+    try {
+      exit_code = *dispatch_probe_child(5, argv);
+    } catch (const fake_probe_fault &) {
+      // The fake OS reports the same status for both faults.
+    }
+  }
+  return WAIT_OBJECT_0;
+}
+'''
+    checks = r'''
+int main() {
+  const LUID luid {4294967295u, -123};
+  std::string detail;
+  next_outcome = outcome::before_probe;
+  assert(!probe_in_child(&luid, detail).has_value());
+  assert(probe_calls == 0 && detail.find("0x0000002A") != std::string::npos);
+
+  next_outcome = outcome::during_probe;
+  assert(probe_in_child(&luid, detail) == false);
+  assert(probe_calls == 1 && detail.find("0x0000002A") != std::string::npos);
+
+  next_outcome = outcome::unsupported;
+  assert(probe_in_child(&luid, detail) == false && detail == "GPU lacks fence import");
+  next_outcome = outcome::supported;
+  assert(probe_in_child(&luid, detail) == true && detail.empty());
+  assert(probe_calls == 3);
+
+  next_outcome = outcome::no_child_view;
+  assert(!probe_in_child(&luid, detail).has_value() && probe_calls == 3);
+}
+'''
+    cpp = temp / 'pyrowave-probe-child-stage.cpp'
+    cpp.write_text('\n'.join([
+        stubs, core_types, option, dispatch, wait,
+        definition('std::string hresult_string(', text=core),
+        definition('std::optional<bool> probe_in_child(', text=core),
+        definition('std::optional<int> dispatch_probe_child(', text=core),
+        checks,
+    ]))
+    binary = temp / 'pyrowave-probe-child-stage'
+    subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                    str(cpp), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def test_disabled_pyrowave_probe(temp):
     # Compile the production fallback and its header with stubbed dependency types.
     (temp / 'platform').mkdir()
@@ -405,6 +561,7 @@ int main() {
 
 
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
+    test_windows_probe_child_stage(Path(temp))
     test_disabled_pyrowave_probe(Path(temp))
     for name, code, expect_success in [
         ('production', production, True),

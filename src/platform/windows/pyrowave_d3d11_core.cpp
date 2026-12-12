@@ -40,6 +40,11 @@ namespace pyrowave::d3d11 {
     using clock_type = std::chrono::steady_clock;
     constexpr std::size_t probe_detail_capacity = 256;
 
+    struct probe_child_result_t {
+      LONG started;
+      char detail[probe_detail_capacity];
+    };
+
     // Matches params_cbuffer (b2) in convert_pyrowave_cs.hlsl.
     struct convert_params_t {
       std::uint32_t luma_size[2];
@@ -950,10 +955,10 @@ namespace pyrowave::d3d11 {
       return std::nullopt;
     }
 
-    // A fixed-size mapping carries the diagnostic without blocking either process.
+    // A zero-initialized mapping carries the probe acknowledgment and diagnostic.
     SECURITY_ATTRIBUTES security {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     std::unique_ptr<void, decltype(&CloseHandle)> mapping {
-      CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, probe_detail_capacity, nullptr),
+      CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0, sizeof(probe_child_result_t), nullptr),
       CloseHandle
     };
     if (!mapping) {
@@ -961,7 +966,7 @@ namespace pyrowave::d3d11 {
       return std::nullopt;
     }
     const std::unique_ptr<void, decltype(&UnmapViewOfFile)> view {
-      MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, probe_detail_capacity), UnmapViewOfFile
+      MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, sizeof(probe_child_result_t)), UnmapViewOfFile
     };
     if (!view) {
       detail = "cannot map the Windows probe diagnostic buffer";
@@ -1020,11 +1025,16 @@ namespace pyrowave::d3d11 {
       detail = "cannot read the Windows probe exit code";
       return std::nullopt;
     }
+    const auto *result = static_cast<const probe_child_result_t *>(view.get());
+    if (!result->started) {
+      detail = "Windows probe exited before probing the adapter (code " + hresult_string(static_cast<HRESULT>(exit_code)) + ")";
+      return std::nullopt;
+    }
     if (exit_code == 0) {
       return true;
     }
     if (exit_code == 1) {
-      const auto *message = static_cast<const char *>(view.get());
+      const auto *message = result->detail;
       detail.assign(message, std::find(message, message + probe_detail_capacity, '\0'));
       if (detail.empty()) {
         detail = "no compatible Vulkan device or encoder";
@@ -1035,7 +1045,7 @@ namespace pyrowave::d3d11 {
     return false;
   }
 
-  std::optional<int> dispatch_probe_child(int argc, char **argv) {
+  std::optional<int> dispatch_probe_child(int argc, char **argv, bool (*run_probe)(const LUID *, std::string &)) {
     if (argc < 2 || argv[1] != probe_child_option) {
       return std::nullopt;
     }
@@ -1054,21 +1064,24 @@ namespace pyrowave::d3d11 {
 
     std::unique_ptr<void, decltype(&CloseHandle)> mapping {reinterpret_cast<HANDLE>(detail_handle), CloseHandle};
     const std::unique_ptr<void, decltype(&UnmapViewOfFile)> view {
-      MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, probe_detail_capacity), UnmapViewOfFile
+      MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(probe_child_result_t)), UnmapViewOfFile
     };
     mapping.reset();
+    if (!view) {
+      return 2;
+    }
 
     SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::string detail;
-    if (probe(argc == 5 ? &luid : nullptr, detail)) {
+    auto *result = static_cast<probe_child_result_t *>(view.get());
+    // Publish the stage before entering the GPU probe, which can terminate the child.
+    InterlockedExchange(&result->started, 1);
+    if (run_probe(argc == 5 ? &luid : nullptr, detail)) {
       return 0;
     }
-    if (view) {
-      const auto size = std::min(detail.size(), probe_detail_capacity - 1);
-      auto *message = static_cast<char *>(view.get());
-      std::memcpy(message, detail.data(), size);
-      message[size] = '\0';
-    }
+    const auto size = std::min(detail.size(), probe_detail_capacity - 1);
+    std::memcpy(result->detail, detail.data(), size);
+    result->detail[size] = '\0';
     return 1;
   }
 }  // namespace pyrowave::d3d11
