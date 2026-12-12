@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "Esporre l'interfaccia Web su Internet è un rischio per la sicurezza! Procedi a tuo rischio!",
     "port_web_ui": "Interfaccia web",
+    "port_time_sync": "Sincronizzazione dell'ora",
     "qp": "Parametro Di Quantizzazione",
     "qp_desc": "Alcuni dispositivi potrebbero non supportare Constant Bit Rate. Per questi dispositivi, viene invece utilizzato QP. Valore più alto significa più compressione, ma meno qualità.",
     "qsv_coder": "Coder QuickSync (H264)",

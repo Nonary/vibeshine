@@ -106,9 +106,16 @@ test('network base port bounds protect every derived listener', () => {
   assert.equal(networkPortError(65514), undefined);
   assert.deepEqual(
     networkPortRows(65514).map((row) => row.ports),
-    ['65509', '65514', '65515', '65535', '65523 - 65525'],
+    ['65509', '65514', '65515', '65535', '65523 - 65525', '64844'],
   );
   assert.equal(networkPortError(65515), 'dependent-high');
+});
+
+test('network port details list SPTP clock sync only while its ports stay unprivileged', () => {
+  const timeSync = (value: number) => networkPortRows(value).find((row) => row.note === 'clock-sync');
+  assert.deepEqual(timeSync(47989), { protocol: 'udp', ports: '47319', note: 'clock-sync' });
+  assert.equal(timeSync(1694)?.ports, '1024');
+  assert.equal(timeSync(1693), undefined);
 });
 
 test('invalid, empty, decimal and NaN network drafts show no fabricated listeners', () => {

@@ -48,6 +48,7 @@ extern "C" {
 #include "hardware_metrics_session.h"
 #include "rtsp.h"
 #include "rtsp_pending_policy.h"
+#include "sptp_frame_timing.h"
 #include "stream.h"
 #include "sync.h"
 #include "thread_pool.h"
@@ -2008,6 +2009,7 @@ namespace rtsp_stream {
     args.try_emplace("x-nv-vqos[0].qosTrafficType"sv, "5"sv);
     args.try_emplace("x-nv-aqos.qosTrafficType"sv, "4"sv);
     args.try_emplace("x-ml-video.configuredBitrateKbps"sv, "0"sv);
+    args.try_emplace("x-ml-video.enableFrameTiming"sv, "0"sv);
     args.try_emplace("x-ss-general.encryptionEnabled"sv, "0"sv);
     args.try_emplace("x-ss-video[0].chromaSamplingType"sv, "0"sv);
     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
@@ -2080,9 +2082,16 @@ namespace rtsp_stream {
       }
 
       configuredBitrateKbps = util::from_view(args.at("x-ml-video.configuredBitrateKbps"sv));
+      config.frameTimingSetting = sptp::frame_timing::normalize_setting(util::from_view(args.at("x-ml-video.enableFrameTiming"sv)));
     } catch (std::out_of_range &) {
       respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return false;
+    }
+
+    if (config.frameTimingSetting == sptp::frame_timing::EVERY_FRAME) {
+      BOOST_LOG(info) << "Frame timing: client requested every frame"sv;
+    } else if (config.frameTimingSetting) {
+      BOOST_LOG(info) << "Frame timing: client requested one frame every "sv << config.frameTimingSetting << " ms"sv;
     }
 
     // When using stereo audio, the audio quality is (strangely) indicated by whether the Host field

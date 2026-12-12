@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "Exponera Web UI till internet är en säkerhetsrisk! Fortsätt på egen risk!",
     "port_web_ui": "Webbgränssnitt",
+    "port_time_sync": "Tidssynkronisering",
     "qp": "Kvantifieringsparameter",
     "qp_desc": "Vissa enheter kanske inte stöder konstant Bit Rate. För dessa enheter, QP används istället. Högre värde innebär mer komprimering, men mindre kvalitet.",
     "qsv_coder": "QuickSync kodare (H264)",

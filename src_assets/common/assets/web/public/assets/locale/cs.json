@@ -807,6 +807,7 @@
     "port_udp": "UDP",
     "port_warning": "Vystavení webového uživatelského rozhraní na internet je bezpečnostní riziko! Pokračujte na vlastní nebezpečí!",
     "port_web_ui": "webové uživatelské rozhraní",
+    "port_time_sync": "Synchronizace času",
     "qp": "Kvantizační parametr",
     "qp_desc": "Některá zařízení nemusí podporovat konstantní přenosovou rychlost. U těchto zařízení se místo toho používá QP. Vyšší hodnota znamená větší kompresi, ale nižší kvalitu.",
     "qsv_coder": "Kodér QuickSync (H264)",

@@ -38,6 +38,7 @@
 #include "version_compare.h"
 #include "video.h"
 #include "session_history.h"
+#include "sptp_clock_sync.h"
 #include "state_storage.h"
 #include "shutdown_phase.h"
 #include "steam_auto_sync.h"
@@ -1028,6 +1029,11 @@ int main(int argc, char *argv[]) {
     upnp_unmap = upnp::start();
   });
 
+  std::unique_ptr<platf::deinit_t> sptp_clock_sync;
+  auto sync_sptp = std::async(std::launch::async, [&sptp_clock_sync]() {
+    sptp_clock_sync = sptp::start();
+  });
+
   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
   if (shutdown_event->peek()) {
     configThread.join();
@@ -1101,6 +1107,9 @@ int main(int argc, char *argv[]) {
   configThread.join();
   shutdown_phase_state.set(shutdown_phase::phase_e::rtsp_thread_join);
   rtspThread.join();
+  shutdown_phase_state.set(shutdown_phase::phase_e::sptp_clock_sync_stop);
+  sync_sptp.wait();
+  sptp_clock_sync.reset();
 
 #ifdef __linux__
   shutdown_phase_state.set(shutdown_phase::phase_e::lutris_autosync_stop);

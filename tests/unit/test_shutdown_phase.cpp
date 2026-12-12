@@ -27,6 +27,7 @@ TEST(ShutdownPhase, EveryPublishedPhaseHasAStableDiagnosticName) {
     std::pair {phase_e::http_thread_join, "http-thread-join"},
     std::pair {phase_e::config_thread_join, "config-thread-join"},
     std::pair {phase_e::rtsp_thread_join, "rtsp-thread-join"},
+    std::pair {phase_e::sptp_clock_sync_stop, "sptp-clock-sync-stop"},
     std::pair {phase_e::lutris_autosync_stop, "lutris-autosync-stop"},
     std::pair {phase_e::steam_autosync_stop, "steam-autosync-stop"},
     std::pair {phase_e::display_helper_watchdog_stop, "display-helper-watchdog-stop"},

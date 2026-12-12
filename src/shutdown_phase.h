@@ -24,6 +24,7 @@ namespace shutdown_phase {
     http_thread_join,
     config_thread_join,
     rtsp_thread_join,
+    sptp_clock_sync_stop,
     lutris_autosync_stop,
     steam_autosync_stop,
     display_helper_watchdog_stop,
@@ -79,6 +80,8 @@ namespace shutdown_phase {
         return "config-thread-join";
       case phase_e::rtsp_thread_join:
         return "rtsp-thread-join";
+      case phase_e::sptp_clock_sync_stop:
+        return "sptp-clock-sync-stop";
       case phase_e::lutris_autosync_stop:
         return "lutris-autosync-stop";
       case phase_e::steam_autosync_stop:
