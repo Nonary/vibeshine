@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -7237,8 +7238,8 @@ namespace video {
    * @brief Check whether PyroWave can encode on the capture adapter.
    * @return 2 when available, 1 when unavailable, or 0 when a retry is needed.
    */
-  int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
-    if (!config::video.pyrowave) {
+  int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter, bool enabled) {
+    if (!enabled) {
       BOOST_LOG(info) << "PyroWave is disabled by configuration"sv;
       return 1;
     }
@@ -7280,12 +7281,22 @@ namespace video {
         generation = state.pyrowave_probe_cache_generation;
       }
 
+      std::shared_lock config_lock(config::apply_gate_mutex(), std::try_to_lock);
+      if (!config_lock.owns_lock() || !config::video.pyrowave) {
+        return;
+      }
+      config_lock.unlock();
+
       probe_lock.unlock();
-      const auto mode = probe_pyrowave(adapter);
+      const auto mode = probe_pyrowave(adapter, true);
       if (mode != 0 && !probe_lock.try_lock()) {
         return;
       }
 
+      // A hot apply can disable PyroWave without replacing the cached probe.
+      if (!config_lock.try_lock() || !config::video.pyrowave) {
+        return;
+      }
       std::lock_guard<std::mutex> lock(state.mutex);
       if (state.pyrowave_probe_cache_generation != generation) {
         return;
@@ -7649,7 +7660,7 @@ namespace video {
 
     // PyroWave does not use the selected encoder, only the capture adapter it validated on.
     const auto pyrowave_probe_adapter = successful_probe_adapter ? successful_probe_adapter : required_adapter;
-    active_pyrowave_mode = probe_pyrowave(pyrowave_probe_adapter);
+    active_pyrowave_mode = probe_pyrowave(pyrowave_probe_adapter, config::video.pyrowave);
 
     const bool hevc_passed = encoder.hevc[encoder_t::PASSED];
     const bool hevc_hdr_supported = encoder.hevc[encoder_t::DYNAMIC_RANGE];

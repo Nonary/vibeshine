@@ -39,6 +39,7 @@ prefix = r'''
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -47,6 +48,8 @@ prefix = r'''
 #include "src/video_encoder_probe_policy.h"
 
 namespace encoder_probe_policy = video::encoder_probe_policy;
+using namespace std::string_view_literals;
+#define SUNSHINE_ENABLE_PYROWAVE 1
 #ifndef _WIN32
 #define _WIN32 1
 #endif
@@ -82,6 +85,8 @@ inline std::optional<capture_output_identity_t> resolve_automatic_capture_output
 }
 namespace boost { inline bool iequals(const std::string &a, const std::string &b) { return a == b; } }
 namespace config {
+static std::shared_mutex apply_gate;
+inline std::shared_mutex &apply_gate_mutex() { return apply_gate; }
 static std::string active_output;
 inline std::string get_active_output_name() { return active_output; }
 struct config_t {
@@ -113,14 +118,16 @@ struct advertised_encoder_capabilities_t {
 static std::mutex encoder_probe_mutex;
 static std::atomic_int active_pyrowave_mode {0};
 static std::atomic_int pyrowave_probe_calls {0};
-static int next_pyrowave_mode = 0;
+static std::optional<bool> next_pyrowave_support;
 static auto probe_now = std::chrono::steady_clock::time_point {} + std::chrono::hours(1);
 static std::function<void()> pyrowave_probe_endpoint;
-int probe_pyrowave(const std::optional<platf::adapter_id_t> &adapter) {
+namespace pyrowave::host {
+std::optional<bool> probe(const std::optional<platf::adapter_id_t> &adapter, std::string &) {
   assert(adapter == (platf::adapter_id_t {0, 1}));
   ++pyrowave_probe_calls;
   if (pyrowave_probe_endpoint) pyrowave_probe_endpoint();
-  return next_pyrowave_mode;
+  return next_pyrowave_support;
+}
 }
 '''
 production = '\n'.join([
@@ -132,7 +139,10 @@ production = '\n'.join([
     definition('EncoderProbeCacheState &encoder_probe_cache_state()'),
     'auto &state = encoder_probe_cache_state();',
     definition('bool probe_cache_matches('),
+    definition('struct encoder_probe_status_t') + ';',
+    definition('encoder_probe_status_t encoder_probe_status_for_key('),
     definition('void update_probe_cache(', ') {'),
+    definition('int probe_pyrowave('),
     definition('bool cached_pyrowave_probe_due('),
     definition('void retry_cached_pyrowave_probe('),
     definition('void schedule_pending_pyrowave_probe('),
@@ -171,6 +181,7 @@ static void reset() {
 int main() {
   reset();
   state.pending_virtual_display_adapter_hint = a;
+  config::video.pyrowave = true;
   const auto cached = build_probe_cache_key();
   for (int i = 0; i < 100; ++i) assert(build_probe_cache_key() == cached);
   assert(cached.adapter_identity == "luid=0:1" && cached.adapter_identity_resolved);
@@ -198,8 +209,8 @@ int main() {
   config::video.hevc_mode = 0;
   config::video.av1_mode = 3; assert(!(build_probe_cache_key() == cached));
   config::video.av1_mode = 0;
-  config::video.pyrowave = true; assert(!(build_probe_cache_key() == cached));
-  config::video.pyrowave = false;
+  config::video.pyrowave = false; assert(!(build_probe_cache_key() == cached));
+  config::video.pyrowave = true;
   native_amf_lifecycle_gate.quarantined = true; assert(!(build_probe_cache_key() == cached));
   native_amf_lifecycle_gate.quarantined = false;
   config::video.encoder = "different"; assert(!(build_probe_cache_key() == cached));
@@ -245,6 +256,7 @@ int main() {
   assert(platf::dxgi::capture_tests == 2);
 
   // A transient PyroWave failure leaves the ordinary adapter cache usable.
+  config::video.pyrowave = true;
   state.cache_key = cached;
   state.valid = true;
   state.hevc_passed = state.av1_passed = true;
@@ -266,7 +278,7 @@ int main() {
   assert(pyrowave_probe_calls == 1);
 
   probe_now += pyrowave_probe_retry_interval;
-  next_pyrowave_mode = 2;
+  next_pyrowave_support = true;
   schedule_pending_pyrowave_probe(cached.adapter_identity);
   wait_for_pending_pyrowave_probe();
   assert(pyrowave_probe_calls == 2);
@@ -315,6 +327,55 @@ int main() {
   assert(pyrowave_probe_calls == 4);
   assert(state.advertised_capabilities.hevc_mode == 2 && state.advertised_capabilities.av1_mode == 2);
   assert(state.advertised_capabilities.pyrowave_mode == 2 && active_pyrowave_mode == 2);
+
+  state.pending_virtual_display_adapter_hint = a;
+  update_probe_cache(cached, true, false, true, false, true, false,
+                     {.hevc_mode = 2, .av1_mode = 2}, platf::adapter_id_t {0, 1});
+  active_pyrowave_mode = 0;
+  probe_now += pyrowave_probe_retry_interval;
+
+  // Enter the worker with the key it captured before PyroWave was disabled.
+  config::video.pyrowave = false;
+  {
+    std::unique_lock probe_lock(encoder_probe_mutex);
+    retry_cached_pyrowave_probe(cached, probe_lock);
+  }
+  assert(pyrowave_probe_calls == 4);
+  assert(!encoder_probe_status_for_key(build_probe_cache_key()).successful);
+
+  config::video.pyrowave = true;
+  const auto restored = encoder_probe_status_for_key(build_probe_cache_key());
+  assert(restored.successful && restored.advertised_capabilities.pyrowave_mode == 0);
+  assert(state.pending_pyrowave_probe_adapter && active_pyrowave_mode == 0);
+
+  // Disable PyroWave while a supported adapter's child probe is running.
+  std::promise<void> child_entered, finish_child;
+  auto child_ready = child_entered.get_future();
+  auto child_release = finish_child.get_future();
+  pyrowave_probe_endpoint = [&] {
+    child_entered.set_value();
+    child_release.wait();
+  };
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  assert(child_ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  {
+    std::unique_lock apply_lock(config::apply_gate_mutex(), std::try_to_lock);
+    assert(apply_lock.owns_lock());
+    config::video.pyrowave = false;
+  }
+  finish_child.set_value();
+  wait_for_pending_pyrowave_probe();
+  assert(pyrowave_probe_calls == 5);
+  assert(state.pending_pyrowave_probe_adapter && active_pyrowave_mode == 0);
+  assert(state.advertised_capabilities.pyrowave_mode == 0);
+
+  config::video.pyrowave = true;
+  pyrowave_probe_endpoint = {};
+  schedule_pending_pyrowave_probe(cached.adapter_identity);
+  wait_for_pending_pyrowave_probe();
+  const auto recovered = encoder_probe_status_for_key(build_probe_cache_key());
+  assert(recovered.successful && recovered.advertised_capabilities.pyrowave_mode == 2);
+  assert(pyrowave_probe_calls == 6 && !state.pending_pyrowave_probe_adapter && active_pyrowave_mode == 2);
 }
 '''
 
