@@ -150,19 +150,20 @@ namespace platf {
         return resolve_adapter(config::video.adapter_name, config::video.adapter_pnp_id);
       }
 
-      const auto output_name = display_device::map_output_name(config::get_active_output_name());
-      if (!output_name.empty()) {
-        const auto adapter = resolve_output_adapter(output_name);
-        if (adapter || !policy.uses_virtual_display) {
-          return adapter;
-        }
-      }
-
-      // Stream-start limiting can precede capture initialization and virtual
-      // output publication. Use the same render preference as the VDD, rather
-      // than a sticky adapter from the previous capture session.
+      // A virtual display renders on the preferred render adapter, which is the
+      // adapter requested from the VDD. Stream-start limiting can precede
+      // capture initialization and virtual output publication, and right after
+      // the display is created DXGI can still list its output under another
+      // adapter (the integrated GPU of a hybrid system) until the swap chain is
+      // assigned. Use the render preference rather than that transient owner or
+      // a sticky adapter from the previous capture session.
       if (policy.uses_virtual_display) {
         return resolve_preferred_render_adapter({}, {});
+      }
+
+      const auto output_name = display_device::map_output_name(config::get_active_output_name());
+      if (!output_name.empty()) {
+        return resolve_output_adapter(output_name);
       }
       if (const auto output = dxgi::resolve_automatic_capture_output(mem_type_e::dxgi)) {
         return resolve_output_adapter(output->output_name);

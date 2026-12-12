@@ -438,6 +438,18 @@ int main() {
    }
   }
  }
+ // Right after a virtual display is created, DXGI can still list its output under the integrated
+ // GPU of a hybrid system. The requested render adapter decides, not that transient output owner.
+ gpus={amd,nvidia}; config::video={}; config::output="display"; output_adapter="AMD";
+ {
+  framegen::stream_start_policy_t transient;
+  transient.fps=120; transient.uses_virtual_display=true; transient.auto_virtual_framegen_limiter=true;
+  check(transient,"nvidia reflex");
+  // A physical display still follows the adapter that drives it.
+  transient.uses_virtual_display=false; transient.auto_virtual_framegen_limiter=false;
+  transient.physical_framegen_capture=true; transient.frame_generation_provider="game-provided";
+  check(transient,"front edge sync");
+ }
  // A missing/ambiguous configured identity must not fall through to an available NVIDIA GPU.
  gpus={amd,nvidia}; config::video={}; config::video.adapter_pnp_id="missing";
  config::output="display"; output_adapter="NVIDIA";
