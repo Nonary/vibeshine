@@ -144,6 +144,7 @@ namespace VibeshineInstaller {
   }
 
   internal sealed class InstallerWindow : Window {
+    private const string RestartRequiredDetail = "Windows restart is required.";
     private readonly InstallerArguments _arguments;
     private readonly Border _installSection;
     private readonly Border _installVirtualDisplaySection;
@@ -1275,14 +1276,14 @@ namespace VibeshineInstaller {
             Close();
             return;
           }
-          var detail = result.ExitCode == 3010
-            ? "The operation completed and Windows restart is required."
-            : "All selected changes were applied successfully.";
+          var restartRequired = result.ExitCode == 3010;
+          var detail = restartRequired ? RestartRequiredDetail : "All selected changes were applied successfully.";
           if (!string.IsNullOrWhiteSpace(result.UserDetail)) {
             detail += "\n" + result.UserDetail;
           }
           SetStatus(successText, detail, _statusSuccessBrush);
-          await ShowOverlayInfoAsync("Complete", _statusText.Text);
+          var completionMessage = restartRequired ? successText + "\n\n" + RestartRequiredDetail : successText;
+          await ShowOverlayInfoAsync("Complete", completionMessage);
           Close();
           return;
         }
@@ -1882,6 +1883,9 @@ namespace VibeshineInstaller {
 
     private async Task ShowInstallPartialSuccessDialogAsync(InstallerResult installResult) {
       var warningDetail = BuildComponentFailureDetail(installResult == null ? null : installResult.ComponentFailures);
+      if (installResult != null && installResult.ExitCode == 3010) {
+        warningDetail += "\n\n" + RestartRequiredDetail;
+      }
       var decision = await ShowOverlayAsync(
         "Install completed with warnings",
         warningDetail + "\n\nSave logs now, then report this issue on GitHub or Discord.",
@@ -7090,16 +7094,11 @@ namespace VibeshineInstaller {
           var virtualDisplayDriverFailed = lines.Any(line =>
             !string.IsNullOrWhiteSpace(line)
             && line.IndexOf("CustomAction InstallVirtualDisplayDriver returned actual error code", StringComparison.OrdinalIgnoreCase) >= 0);
-          var virtualDisplayDriverRestartRequired = lines.Any(line =>
-            !string.IsNullOrWhiteSpace(line)
-            && line.IndexOf("VIRTUAL_DISPLAY_RESTART_REQUIRED", StringComparison.OrdinalIgnoreCase) >= 0);
           var virtualDisplayDriverWarning = lines.Any(line =>
             !string.IsNullOrWhiteSpace(line)
             && line.IndexOf("VIRTUAL_DISPLAY_DRIVER_WARNING", StringComparison.OrdinalIgnoreCase) >= 0);
-          if (virtualDisplayDriverFailed || virtualDisplayDriverRestartRequired || virtualDisplayDriverWarning) {
-            failures.Add(virtualDisplayDriverRestartRequired
-              ? "Virtual display driver installed, but Windows restart is required before virtual display can function."
-              : "Virtual display driver setup failed. Virtual display may be unavailable.");
+          if (virtualDisplayDriverFailed || virtualDisplayDriverWarning) {
+            failures.Add("Virtual display driver setup failed. Virtual display may be unavailable.");
             var detail = ExtractDriverFailureDetail(lines, installVirtualDisplayDriver ? "[SunshineVirtualDisplay]" : "[SudoVDA]");
             if (!string.IsNullOrWhiteSpace(detail)) {
               failures.Add("Driver detail: " + detail);
@@ -7113,16 +7112,11 @@ namespace VibeshineInstaller {
         var virtualGamepadDriverFailed = lines.Any(line =>
           !string.IsNullOrWhiteSpace(line)
           && line.IndexOf("CustomAction InstallVirtualGamepadDriver returned actual error code", StringComparison.OrdinalIgnoreCase) >= 0);
-        var virtualGamepadDriverRestartRequired = lines.Any(line =>
-          !string.IsNullOrWhiteSpace(line)
-          && line.IndexOf("VIRTUAL_GAMEPAD_RESTART_REQUIRED", StringComparison.OrdinalIgnoreCase) >= 0);
         var virtualGamepadDriverWarning = lines.Any(line =>
           !string.IsNullOrWhiteSpace(line)
           && line.IndexOf("VIRTUAL_GAMEPAD_DRIVER_WARNING", StringComparison.OrdinalIgnoreCase) >= 0);
-        if (virtualGamepadDriverFailed || virtualGamepadDriverRestartRequired || virtualGamepadDriverWarning) {
-          failures.Add(virtualGamepadDriverRestartRequired
-            ? "Virtual gamepad driver installed, but Windows restart is required before virtual gamepad can function."
-            : "Virtual gamepad driver setup failed. Virtual gamepad may be unavailable.");
+        if (virtualGamepadDriverFailed || virtualGamepadDriverWarning) {
+          failures.Add("Virtual gamepad driver setup failed. Virtual gamepad may be unavailable.");
           var detail = ExtractDriverFailureDetail(lines, "[VibeshineVhfGamepad]");
           if (!string.IsNullOrWhiteSpace(detail)) {
             failures.Add("Gamepad driver detail: " + detail);

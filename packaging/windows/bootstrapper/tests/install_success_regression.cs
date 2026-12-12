@@ -38,6 +38,7 @@ internal static class InstallSuccessRegression {
     Check(Field<TextBlock>(window, "_overlayTitleText").Text == title, name + ": final dialog title");
     var message = Field<TextBlock>(window, "_overlayMessageText").Text;
     Check(message.Contains("Save logs") == (warning || !result.Succeeded), name + ": support report prompt");
+    Check(message.Contains("restart is required") == (result.Succeeded && reboot), name + ": reboot notice in final dialog");
     if (result.Succeeded && !warning) {
       Check(Field<TextBlock>(window, "_statusText").Foreground == Field<Brush>(window, "_statusSuccessBrush"), name + ": green success");
       Check(Field<TextBlock>(window, "_statusDetailText").Text.Contains("restart is required") == reboot, name + ": reboot detail");
@@ -75,6 +76,15 @@ internal static class InstallSuccessRegression {
       var path = Path.Combine(directory, name + ".log");
       Check(Failures(path).Count == 0 && Reboot(path), name + ": reboot remains success");
       Finish(directory, name, 3010, path, "Complete", false, true);
+    }
+    foreach (var component in new[] { "VIRTUAL_DISPLAY", "VIRTUAL_GAMEPAD" }) {
+      var path = Path.Combine(directory, component + ".log");
+      File.WriteAllText(path, component + "_RESTART_REQUIRED");
+      Check(Failures(path).Count == 0 && Reboot(path), component + ": restart remains success");
+      Finish(directory, component + "-restart", 3010, path, "Complete", false, true);
+      File.AppendAllText(path, Environment.NewLine + component + "_DRIVER_WARNING");
+      Check(Failures(path).Exists(message => message.Contains("setup failed")), component + ": failure stays visible alongside restart");
+      Finish(directory, component + "-failure", 3010, path, "Install completed with warnings", true, true);
     }
     var failure = Path.Combine(directory, "staging-failed.log");
     Check(Failures(failure).Count > 0, "USB/IP staging error must remain visible");
