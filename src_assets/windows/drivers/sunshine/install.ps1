@@ -1086,29 +1086,38 @@ function Grant-RegistryKeyAccess {
 }
 
 function Initialize-DriverStateRegistryAccess {
+    param([ValidateNotNullOrEmpty()][string]$DeviceInstanceId)
+
     $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
-    if (-not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
+    if (-not $DeviceInstanceId -and -not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
         return
     }
 
+    $lastError = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         $applied = $false
         foreach ($deviceKey in @(Get-ChildItem -LiteralPath $enumRoot -ErrorAction SilentlyContinue)) {
+            if ($DeviceInstanceId -and $DeviceInstanceId -ine "ROOT\DISPLAY\$($deviceKey.PSChildName)") {
+                continue
+            }
             $properties = Get-ItemProperty -LiteralPath $deviceKey.PSPath -ErrorAction SilentlyContinue
             if (-not $properties -or -not ($properties.HardwareID -contains $hardwareId)) {
                 continue
             }
 
             $devicePath = 'HKLM:\' + $deviceKey.Name.Substring('HKEY_LOCAL_MACHINE\'.Length)
-            $parametersPath = Join-Path $devicePath 'Device Parameters'
-            if (-not (Test-Path -LiteralPath $parametersPath -PathType Container)) {
-                New-Item -Path $parametersPath -Force -ErrorAction SilentlyContinue | Out-Null
-            }
-            if (-not (Test-Path -LiteralPath $parametersPath -PathType Container)) {
+            $parametersPath = "$devicePath\Device Parameters"
+            try {
+                if (-not (Test-Path -LiteralPath $parametersPath -PathType Container)) {
+                    New-Item -Path $devicePath -Name 'Device Parameters' -ErrorAction Stop | Out-Null
+                }
+                Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys
+            } catch {
+                # PnP can replace the key between creation and the ACL update.
+                $lastError = $_
                 continue
             }
 
-            Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys
             Write-Host "[SunshineVirtualDisplay] Driver state registry access is ready at $parametersPath."
             $applied = $true
         }
@@ -1120,6 +1129,10 @@ function Initialize-DriverStateRegistryAccess {
         Start-Sleep -Milliseconds 500
     }
 
+    if ($lastError) { throw $lastError }
+    if ($DeviceInstanceId) {
+        throw "[SunshineVirtualDisplay] Unable to prepare driver state registry access for $DeviceInstanceId."
+    }
     throw '[SunshineVirtualDisplay] Unable to prepare driver state registry access.'
 }
 
@@ -1310,7 +1323,7 @@ function Repair-RetainedSunshineDevice {
             -not $repaired.Version -or $repaired.Version -lt $minimum) {
             throw 'Retained virtual display device is still missing, unhealthy or reports an older component; no packages were removed. Native Windows repair is required.'
         }
-        Initialize-DriverStateRegistryAccess
+        Initialize-DriverStateRegistryAccess -DeviceInstanceId $repaired.Node.DeviceID
         Write-Host '[SunshineVirtualDisplay] Retained virtual display device reports healthy after repair.'
     } finally {
         try { Start-VirtualDisplayBrokerIfNeeded } finally { Start-SunshineServiceIfNeeded }

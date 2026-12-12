@@ -12,7 +12,7 @@ $cases = @(
     'unknown-active-version', 'unknown-present-version', 'broken-without-version', 'unknown-store-version', 'unsafe-store-path', 'published-mismatch',
     'untrusted-store', 'invalid-store-payload', 'no-newer-store', 'repair-fails', 'repair-still-missing',
     'repair-still-broken', 'repair-reports-older', 'native-reboot', 'fresh-install', 'older-upgrade',
-    'validate-only', 'uninstall', 'optional-repair-failure',
+    'validate-only', 'uninstall', 'optional-repair-failure', 'optional-registry-failure',
     'health-timeout', 'signed-timeout', 'packages-timeout', 'post-health-timeout', 'optional-health-timeout',
     'retained-store-failure', 'missing-marker', 'duplicate-marker', 'malformed-result'
 )
@@ -42,7 +42,7 @@ try {
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($DriverScript, [ref]$tokens, [ref]$errors)
     Assert-That ($errors.Count -eq 0) 'Installer must parse'
-    foreach ($name in @('ConvertTo-DriverComponentVersion','Get-InfComponentVersion','Test-SafeDriverInstall','Get-DriverInstallSafetyInventory','Get-RetainedSunshineInventory','Invoke-DriverInstallSafetyQuery','Invoke-DriverInstallSafetyCommand','Invoke-DriverProcessCapture','ConvertTo-ProcessArgumentString','Get-SunshineDeviceHealth','Get-RetainedSunshinePackage','Repair-RetainedSunshineDevice')) {
+    foreach ($name in @('ConvertTo-DriverComponentVersion','Get-InfComponentVersion','Test-SafeDriverInstall','Get-DriverInstallSafetyInventory','Get-RetainedSunshineInventory','Invoke-DriverInstallSafetyQuery','Invoke-DriverInstallSafetyCommand','Invoke-DriverProcessCapture','ConvertTo-ProcessArgumentString','Get-SunshineDeviceHealth','Get-RetainedSunshinePackage','Repair-RetainedSunshineDevice','Initialize-DriverStateRegistryAccess')) {
         $function = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}.GetNewClosure(), $true)
         if ($function) { . ([scriptblock]::Create($function.Extent.Text)) }
     }
@@ -57,7 +57,7 @@ try {
     $script:packages = @(); $script:nodes = @(); $script:signed = @(); $script:calls = @(); $script:verified = @()
     $script:rebootRequired = $FixtureCase -eq 'sticky-reboot'; $script:continued = $false
     $Uninstall = $FixtureCase -eq 'uninstall'; $ValidateOnly = $FixtureCase -eq 'validate-only'
-    $InstallerBestEffort = $FixtureCase -in @('optional-repair-failure','optional-health-timeout')
+    $InstallerBestEffort = $FixtureCase -in @('optional-repair-failure','optional-registry-failure','optional-health-timeout')
     $version = if ($FixtureCase -in @('healthy-equal','missing-equal','fresh-install','older-upgrade')) { $target } else { $newer }
     function Add-Package([string]$Version, [string]$Name) {
         $dir = Join-Path $env:windir "System32/DriverStore/FileRepository/$Name"
@@ -155,7 +155,49 @@ try {
     function Assert-Administrator {}
     function Assert-Artifact { param($Path) }
     function Resolve-SystemToolPath { param($ToolName) $ToolName }
-    function Initialize-DriverStateRegistryAccess { $script:calls += 'registry' }
+    $fixtureRegistryRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
+    $fixtureDevicePath = "$fixtureRegistryRoot\0000"
+    $fixtureParametersPath = "$fixtureDevicePath\Device Parameters"
+    $userModeDriversSid = 'S-1-5-84-0-0-0-0-0'
+    $script:parametersExist = $FixtureCase -ne 'phantom-newer'
+    $script:registryAttempts = 0
+    function Get-ChildItem {
+        param($LiteralPath,$ErrorAction)
+        Assert-That ($LiteralPath -eq $fixtureRegistryRoot) 'Expected display registry enumeration'
+        foreach ($instance in @('0001','0000')) {
+            $name = "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\$instance"
+            [pscustomobject]@{ Name=$name; PSPath=$name; PSChildName=$instance }
+        }
+    }
+    function Get-ItemProperty {
+        param($LiteralPath,$ErrorAction)
+        Assert-That ($LiteralPath -eq "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\$($node.DeviceID)") 'Skip the stale device entry'
+        [pscustomobject]@{ HardwareID=@($hardwareId) }
+    }
+    function Test-Path {
+        param($LiteralPath,$PathType)
+        if ($LiteralPath -eq $fixtureParametersPath) { return $script:parametersExist }
+        if ($LiteralPath -eq $fixtureRegistryRoot) { return $true }
+        Assert-That ($LiteralPath -notlike 'HKLM:*') 'Unexpected registry path'
+        return Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+    }
+    function New-Item {
+        param($Path,$Name,[switch]$Force,$ErrorAction)
+        Assert-That ($Path -eq $fixtureDevicePath -and $Name -eq 'Device Parameters' -and !$Force) 'Only create the verified device parameters key'
+        $script:parametersExist = $true
+    }
+    function Grant-RegistryKeyAccess {
+        param($Path,$Identity,[switch]$InheritToChildKeys)
+        Assert-That ($Path -eq $fixtureParametersPath -and $Identity -eq $userModeDriversSid -and $InheritToChildKeys) 'Only grant access on the verified device'
+        $script:registryAttempts++
+        if ($FixtureCase -eq 'optional-registry-failure' -or ($FixtureCase -eq 'phantom-newer' -and $script:registryAttempts -eq 1)) {
+            $script:parametersExist = $false
+            throw [Management.Automation.ItemNotFoundException]::new('Fixture missing Device Parameters')
+        }
+        Assert-That $script:parametersExist 'Parameters must exist before the ACL update'
+        $script:calls += 'registry'
+    }
+    function Start-Sleep { param($Milliseconds) Assert-That ($Milliseconds -eq 500) 'Expected registry retry interval' }
     function Stop-SunshineForDriverInstall { $script:calls += 'stop-service' }
     function Stop-VirtualDisplayBrokerForDriverInstall { $script:calls += 'stop-broker' }
     function Start-VirtualDisplayBrokerIfNeeded { $script:calls += 'restore-broker' }
@@ -179,7 +221,7 @@ try {
     } catch { $failure=$_ } finally {
         $repairCases=@('missing-equal','missing-newer','phantom-newer','broken-10','broken-28','broken-31')
         $continueCases=@('fresh-install','older-upgrade','validate-only','uninstall')
-        $noErrorCases=@('healthy-equal','healthy-newer','healthy-active-only','reboot-pending','sticky-reboot','native-reboot','optional-repair-failure','optional-health-timeout') + $repairCases + $continueCases
+        $noErrorCases=@('healthy-equal','healthy-newer','healthy-active-only','reboot-pending','sticky-reboot','native-reboot','optional-repair-failure','optional-registry-failure','optional-health-timeout') + $repairCases + $continueCases
         Assert-That (($null -eq $failure) -eq ($FixtureCase -in $noErrorCases)) "Unexpected guard result: $failure"
         Assert-That ($script:continued -eq ($FixtureCase -in $continueCases)) 'Guard continued into bundled installation unexpectedly'
         Assert-That (-not ($script:calls -match 'delete-driver|remove-device|disable-device|enable-device')) 'Retained repair must not delete packages/nodes or change disabled policy'
@@ -188,6 +230,9 @@ try {
             Assert-That ($script:calls -contains "/add-driver|$selectedInf|/install") 'Must bind the highest equal/newer retained INF'
             Assert-That ($script:verified -contains $selectedInf) 'Selected retained payload must be independently verified'
             Assert-That ($script:calls -contains 'registry') 'Successful recovery must complete device-state initialization'
+            if ($FixtureCase -eq 'phantom-newer') {
+                Assert-That ($script:registryAttempts -eq 2) 'Retry when Device Parameters disappears during ACL setup'
+            }
             $creates=@($script:calls | Where-Object { $_.StartsWith('--create-device-node|') })
             Assert-That ($creates.Count -eq $(if ($FixtureCase.StartsWith('broken-')) {0} else {1})) 'Node creation must follow actual presence'
             Assert-That ((@($script:calls -match '^/restart-device\|').Count -gt 0) -eq $FixtureCase.StartsWith('broken-')) 'Only present failed devices may restart'
@@ -195,6 +240,9 @@ try {
             Assert-That ($script:calls -contains 'reboot-warning') 'Reboot must stop further repair and emit the established marker'
             Assert-That (-not ($script:calls -match '^/add-driver|^/restart-device|^/scan-devices')) 'No native work may follow a reboot-required result'
             Assert-That (-not ($script:calls -contains 'registry')) 'Reboot must defer device-state mutation'
+        } elseif ($FixtureCase -eq 'optional-registry-failure') {
+            Assert-That ($script:registryAttempts -eq 20 -and $script:calls -notcontains 'registry') 'Persistent registry failure must exhaust the retry budget'
+            Assert-That (@($script:warnings -match 'VIRTUAL_DISPLAY_DRIVER_WARNING.*Fixture missing Device Parameters').Count -eq 1) 'Preserve the registry error in the optional warning'
         } elseif ($FixtureCase -notin @('repair-fails','repair-still-missing','repair-still-broken','repair-reports-older','optional-repair-failure','post-health-timeout')) {
             Assert-That ($script:calls.Count -eq 0) 'Healthy, rejected or bypassed paths must not mutate devices'
         }
