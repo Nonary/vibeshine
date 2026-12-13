@@ -4381,6 +4381,94 @@ TEST(DisplayHelperV2StateMachine, ForcedDisarmSupersedesUnconfirmedRecoveryForSt
   EXPECT_TRUE(harness.state_machine.recovery_armed());
 }
 
+TEST(DisplayHelperV2StateMachine, RejectedStreamStartDisarmResumesCancelledRecovery) {
+  StateMachineHarness harness;
+  harness.seed_current_snapshot();
+  ASSERT_TRUE(harness.task_manager.create_restore_task(L""));
+  harness.state_machine.set_connection_epoch_provider([] { return 7; });
+  harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
+  ASSERT_TRUE(harness.dispatcher.recovery_completion);
+
+  std::optional<bool> disarmed;
+  std::uint64_t expected_request_id = 0;
+  harness.state_machine.set_disarm_result_callback([&](bool success, std::uint64_t epoch, std::uint64_t request_id) {
+    EXPECT_EQ(epoch, 7u);
+    EXPECT_EQ(request_id, expected_request_id);
+    disarmed = success;
+  });
+  const auto disarm = [&](std::uint64_t request_id) {
+    expected_request_id = request_id;
+    disarmed.reset();
+    harness.state_machine.handle_message(display_helper::v2::DisarmCommand {
+      .generation = harness.cancellation.current_generation(),
+      .connection_epoch = 7,
+      .force = true,
+      .request_id = request_id,
+    });
+  };
+
+  disarm(44);
+  EXPECT_FALSE(disarmed.has_value());
+  harness.state_machine.handle_message(display_helper::v2::ResetCommand {harness.cancellation.current_generation()});
+
+  display_helper::v2::RecoveryOutcome interrupted;
+  interrupted.display_may_have_changed = true;
+  harness.dispatcher.recovery_completion(interrupted);
+  harness.drain_messages();
+
+  EXPECT_EQ(disarmed, false);
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+  EXPECT_EQ(harness.task_manager.deleted, 0);
+  ASSERT_TRUE(harness.dispatcher.reset_completion);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  const auto retry_generation = harness.cancellation.current_generation();
+  disarm(45);
+  EXPECT_EQ(disarmed, false);
+  EXPECT_EQ(harness.cancellation.current_generation(), retry_generation);
+
+  harness.dispatcher.recovery_completion(interrupted);
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+
+  // A failed physical fallback can supersede the retry without clearing the
+  // uncertainty. The next stream-start attempt should make recovery runnable.
+  display_helper::v2::ApplyRequest request;
+  request.configuration = display_device::SingleDisplayConfiguration {};
+  harness.state_machine.handle_message(display_helper::v2::ApplyCommand {request, harness.cancellation.current_generation()});
+  ASSERT_TRUE(harness.dispatcher.apply_completion);
+  display_helper::v2::ApplyOutcome failed;
+  failed.status = display_helper::v2::ApplyStatus::Retryable;
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+  ASSERT_EQ(harness.apply_result, display_helper::v2::ApplyStatus::Retryable);
+
+  disarm(46);
+  EXPECT_EQ(disarmed, false);
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+
+  display_helper::v2::RecoveryOutcome restored;
+  restored.success = true;
+  restored.snapshot = make_snapshot("seed");
+  harness.dispatcher.recovery_completion(restored);
+  harness.drain_messages();
+  ASSERT_TRUE(harness.dispatcher.recovery_validation_completion);
+  harness.dispatcher.recovery_validation_completion(true);
+  harness.drain_messages();
+
+  EXPECT_FALSE(harness.state_machine.recovery_armed());
+  EXPECT_EQ(harness.task_manager.deleted, 1);
+  disarm(47);
+  EXPECT_EQ(disarmed, true);
+}
+
 TEST(DisplayHelperV2StateMachine, DuplicateDisconnectRevertJoinsActiveRecovery) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();

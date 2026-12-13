@@ -1461,6 +1461,16 @@ namespace display_helper::v2 {
       BOOST_LOG(debug) << "Display helper: ignoring DISARM from a retired IPC connection.";
       return;
     }
+
+    const bool reply_requested = command.request_id != 0 && disarm_result_callback_;
+    const bool mutation_unconfirmed = reply_requested && unconfirmed_cancelled_mutation_;
+    if (mutation_unconfirmed && scheduler_.armed() &&
+        (state_ == State::EventLoop || (recovery_worker_in_progress() && mutation_worker_active()))) {
+      // A retrying client must not cancel the recovery it is waiting on.
+      disarm_result_callback_(false, command.connection_epoch, command.request_id);
+      return;
+    }
+
     recovery_status_policy_.supersede();
     system_.clear_pending_hdr_blank();
     // A restore attempt that has not been confirmed yet must not be cancelled
@@ -1499,7 +1509,7 @@ namespace display_helper::v2 {
 
     system_.cancel_operations();
     if (unconfirmed_cancelled_mutation_) {
-      BOOST_LOG(warning) << "Display helper: keeping recovery guard after DISARM because a cancelled APPLY may have changed the desktop.";
+      BOOST_LOG(warning) << "Display helper: keeping recovery guard after DISARM because a cancelled worker may have changed the desktop.";
     } else {
       clear_recovery_state(true);
     }
@@ -1513,10 +1523,20 @@ namespace display_helper::v2 {
     resolved_target_.reset();
     reset_apply_verification_state();
 
-    transition(State::Waiting, ApplyAction::Disarm);
-    if (command.request_id != 0 && disarm_result_callback_) {
-      // A cancelled worker may have left a partial restore that still owns
-      // recovery. Do not authorize host-side display changes in that case.
+    if (mutation_unconfirmed && recovery_armed_ &&
+        (restore_pending() || snapshots_.tier_exists(SnapshotTier::Current) ||
+         snapshots_.tier_exists(SnapshotTier::Previous) || snapshots_.tier_exists(SnapshotTier::Golden))) {
+      // Resume bounded recovery while the host still expects restoration.
+      // Any ordered RESET finishes before the next attempt.
+      explicit_recovery_required_ = true;
+      system_.disarm_heartbeat();
+      scheduler_.arm_primary(system_.now());
+      transition(State::EventLoop, ApplyAction::Revert);
+    } else {
+      transition(State::Waiting, ApplyAction::Disarm);
+    }
+    if (reply_requested) {
+      // Authorize host-side changes only when the mutation fence is clear.
       disarm_result_callback_(
         !unconfirmed_cancelled_mutation_ && deferred_mutation_commands_.empty(),
         command.connection_epoch,
@@ -2610,17 +2630,17 @@ namespace display_helper::v2 {
     }
     recovery_event_feedback_quiet_until_.reset();
 
-    if (scheduler_.window_active(now)) {
+    if (scheduler_.window_active(now) || staged_state_reset_pending_) {
       // The open recovery window already owns a bounded retry schedule. A
       // restore can itself wake or re-enumerate a monitor, so allowing an
       // identity/power event to reset backoff inside that window recreates a
       // restore -> notification -> immediate restore feedback loop. External
       // evidence remains useful after the window expires, when it can open one
       // new bounded opportunity.
-      // Keep the evidence if the next backoff falls outside this window.
-      // An ordinary retry consumes it; otherwise reconcile at window expiry.
+      // Keep the evidence across an ordered RESET or a backoff that outlasts
+      // the window. An ordinary retry consumes it; otherwise reconcile at expiry.
       deferred_recovery_display_event_ = event;
-      BOOST_LOG(debug) << "Display helper: retaining recovery backoff despite a display event inside the active recovery window.";
+      BOOST_LOG(debug) << "Display helper: retaining the display event for recovery.";
       return;
     }
 
@@ -2720,12 +2740,12 @@ namespace display_helper::v2 {
   }
 
   void StateMachine::handle_tick() {
-    if (state_ != State::EventLoop || !recovery_armed_ || recovery_status_policy_.parked()) {
+    if (state_ != State::EventLoop || !recovery_armed_ || staged_state_reset_pending_ || recovery_status_policy_.parked()) {
       return;
     }
 
     const auto now = system_.now();
-    if (deferred_recovery_display_event_ && !mutation_worker_active() && !staged_state_reset_pending_ && !scheduler_.window_active(now) && (!recovery_event_feedback_quiet_until_ || now >= *recovery_event_feedback_quiet_until_)) {
+    if (deferred_recovery_display_event_ && !mutation_worker_active() && !scheduler_.window_active(now) && (!recovery_event_feedback_quiet_until_ || now >= *recovery_event_feedback_quiet_until_)) {
       const auto event = *deferred_recovery_display_event_;
       deferred_recovery_display_event_.reset();
       if (!is_stale(event.generation) && !is_stale_connection(event.connection_epoch) && recovery_baseline_present_devices_) {
