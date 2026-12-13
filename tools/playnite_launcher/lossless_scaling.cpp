@@ -46,7 +46,6 @@ namespace playnite_launcher::lossless {
   namespace {
 
     constexpr std::string_view k_lossless_profile_title = "Vibeshine";
-    constexpr size_t k_lossless_max_executables = 256;
     constexpr auto k_lossless_observation_duration = std::chrono::seconds(10);
     constexpr auto k_lossless_poll_interval = std::chrono::milliseconds(250);
     constexpr int k_sharpness_min = 1;
@@ -443,12 +442,6 @@ namespace playnite_launcher::lossless {
       }
     }
 
-    void lowercase_inplace(std::wstring &value) {
-      std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) {
-        return std::towlower(c);
-      });
-    }
-
     std::optional<std::filesystem::path> utf8_to_path(const std::string &input) {
       if (input.empty()) {
         return std::nullopt;
@@ -494,98 +487,6 @@ namespace playnite_launcher::lossless {
         return install_dir;
       }
       return parent_directory_from_utf8(exe_path_utf8);
-    }
-
-    bool lossless_path_within(const std::filesystem::path &candidate, const std::filesystem::path &base) {
-      if (candidate.empty() || base.empty()) {
-        return false;
-      }
-      std::error_code ec;
-      auto rel = std::filesystem::relative(candidate, base, ec);
-      if (ec) {
-        return false;
-      }
-      for (const auto &part : rel) {
-        if (part == L"..") {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    void add_executable(const std::filesystem::path &candidate, bool require_exists, std::unordered_set<std::wstring> &seen, std::vector<std::wstring> &executables) {
-      if (executables.size() >= k_lossless_max_executables) {
-        return;
-      }
-      if (require_exists) {
-        std::error_code ec;
-        if (!std::filesystem::exists(candidate, ec) || !std::filesystem::is_regular_file(candidate, ec)) {
-          return;
-        }
-      }
-      auto ext = candidate.extension().wstring();
-      lowercase_inplace(ext);
-      if (ext != L".exe") {
-        return;
-      }
-      auto name = candidate.filename().wstring();
-      if (name.empty()) {
-        return;
-      }
-      auto key = name;
-      lowercase_inplace(key);
-      if (seen.insert(key).second) {
-        executables.push_back(name);
-      }
-    }
-
-    void scan_directory_for_executables(const std::filesystem::path &base, std::unordered_set<std::wstring> &seen, std::vector<std::wstring> &executables) {
-      if (base.empty()) {
-        return;
-      }
-      std::error_code ec;
-      auto options = std::filesystem::directory_options::skip_permission_denied;
-      std::filesystem::recursive_directory_iterator it(base, options, ec);
-      std::filesystem::recursive_directory_iterator end;
-      for (; it != end && executables.size() < k_lossless_max_executables; it.increment(ec)) {
-        if (ec) {
-          ec.clear();
-          continue;
-        }
-        if (it->is_regular_file(ec)) {
-          add_executable(it->path(), true, seen, executables);
-        }
-      }
-    }
-
-    void add_explicit_executable(const std::optional<std::filesystem::path> &explicit_exe, const std::filesystem::path &base_dir, std::unordered_set<std::wstring> &seen, std::vector<std::wstring> &executables) {
-      if (!explicit_exe) {
-        return;
-      }
-      if (!base_dir.empty() && !lossless_path_within(*explicit_exe, base_dir)) {
-        return;
-      }
-      add_executable(*explicit_exe, true, seen, executables);
-    }
-
-    void sort_executable_names(std::vector<std::wstring> &executables) {
-      std::sort(executables.begin(), executables.end(), [](std::wstring a, std::wstring b) {
-        lowercase_inplace(a);
-        lowercase_inplace(b);
-        return a < b;
-      });
-    }
-
-    std::vector<std::wstring> lossless_collect_executable_names(const std::filesystem::path &base_dir, const std::optional<std::filesystem::path> &explicit_exe) {
-      std::vector<std::wstring> executables;
-      std::unordered_set<std::wstring> seen;
-      if (explicit_exe) {
-        add_explicit_executable(explicit_exe, base_dir, seen, executables);
-      } else {
-        scan_directory_for_executables(base_dir, seen, executables);
-      }
-      sort_executable_names(executables);
-      return executables;
     }
 
     std::string lossless_build_filter(const std::vector<std::wstring> &exe_names) {
@@ -1301,7 +1202,7 @@ namespace playnite_launcher::lossless {
     std::string build_executable_filter(const std::optional<std::filesystem::path> &base_dir, const std::optional<std::filesystem::path> &explicit_exe) {
       std::vector<std::wstring> names;
       if (base_dir || explicit_exe) {
-        names = lossless_collect_executable_names(base_dir.value_or(std::filesystem::path()), explicit_exe);
+        names = policy::collect_executable_names(base_dir.value_or(std::filesystem::path()), explicit_exe);
       }
       return lossless_build_filter(names);
     }
@@ -2105,7 +2006,7 @@ namespace playnite_launcher::lossless {
     if (!install_dir_utf8.empty() || !exe_path_utf8.empty()) {
       auto base_dir = lossless_resolve_base_dir(install_dir_utf8, exe_path_utf8);
       auto explicit_exe = resolve_explicit_executable(exe_path_utf8);
-      auto exe_names = lossless_collect_executable_names(base_dir.value_or(std::filesystem::path()), explicit_exe);
+      auto exe_names = policy::collect_executable_names(base_dir.value_or(std::filesystem::path()), explicit_exe);
 
       if (!exe_names.empty()) {
         const char *timeout_env = std::getenv("SUNSHINE_LOSSLESS_WAIT_TIMEOUT");
