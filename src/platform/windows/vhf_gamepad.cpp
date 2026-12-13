@@ -7,6 +7,9 @@
 // platform includes
 #include <WinSock2.h>
 #include <Windows.h>
+#include <cfg.h>
+#include <cfgmgr32.h>
+#include <powrprof.h>
 
 // standard includes
 #include <algorithm>
@@ -14,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cwchar>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -22,12 +26,14 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 // lib includes
 #include <libvirtualgamepad/client.h>
 
 // local includes
 #include "src/config.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/steam_controller_protocol.h"
 #include "src/utility.h"
@@ -45,6 +51,54 @@ namespace platf {
     // only bounds how quickly rumble reaches the client. 8ms keeps that under a frame at 120 FPS.
     constexpr auto k_feedback_poll_interval = 8ms;
     constexpr int k_feedback_drain_per_poll = 4;
+
+    void check_vhf_after_resume() {
+      constexpr auto flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+      constexpr std::wstring_view source_prefix = LR"(ROOT\VIBESHINEVIRTUALGAMEPAD\)";
+      ULONG count = 0;
+      if (CM_Get_Device_ID_List_SizeW(&count, L"ROOT", flags) != CR_SUCCESS || count == 0) {
+        return;
+      }
+
+      std::vector<wchar_t> instances(count);
+      if (CM_Get_Device_ID_ListW(L"ROOT", instances.data(), count, flags) != CR_SUCCESS) {
+        return;
+      }
+
+      bool found_source = false;
+      for (auto *id = instances.data(); *id; id += std::wcslen(id) + 1) {
+        if (_wcsnicmp(id, source_prefix.data(), source_prefix.size()) != 0) {
+          continue;
+        }
+        found_source = true;
+        DEVINST node {};
+        ULONG status = 0;
+        ULONG problem = 0;
+        if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS &&
+            CM_Get_DevNode_Status(&status, &problem, node, 0) == CR_SUCCESS &&
+            (status & DN_HAS_PROBLEM)) {
+          BOOST_LOG(warning) << "Vibeshine virtual gamepad source device has a PnP problem after system resume (code "sv
+                             << problem << ')';
+        }
+      }
+
+      if (!found_source) {
+        BOOST_LOG(warning) << "Vibeshine virtual gamepad source device is missing after system resume"sv;
+      }
+    }
+
+    ULONG CALLBACK on_vhf_power_event(PVOID, ULONG event, PVOID) noexcept {
+      if (event == PBT_APMRESUMEAUTOMATIC) {
+        try {
+          // Allow PnP to finish resuming. The check only reads devnode state and
+          // never opens the exclusive controller/keyboard/mouse control handle.
+          task_pool.pushDelayed(check_vhf_after_resume, 2s);
+        } catch (...) {
+          return ERROR_GEN_FAILURE;
+        }
+      }
+      return ERROR_SUCCESS;
+    }
 
     // The wire protocol reuses Vibeshine's normalized button values verbatim. Pin that here so a
     // change on either side breaks the build instead of silently remapping every controller.
@@ -360,6 +414,7 @@ namespace platf {
     std::atomic<bool> stopping {false};
     bool probed {false};
     bool driver_available {false};
+    HPOWERNOTIFY power_notification {};
     // The KM child belongs to the same exclusive control handle as the pads.
     // A failed submission is never replayed through another backend.
     bool keyboard_mouse_owned {false};
@@ -822,6 +877,10 @@ namespace platf {
   }
 
   vhf_gamepad_t::~vhf_gamepad_t() {
+    if (impl->power_notification) {
+      PowerUnregisterSuspendResumeNotification(impl->power_notification);
+    }
+
     impl->stopping.store(true, std::memory_order_release);
     {
       // Under the wait's mutex, or a notify between the predicate and the wait is lost
@@ -904,6 +963,15 @@ namespace platf {
                     << probe_client.maximum_controllers() << " controllers; offers "sv
                     << offered << ')';
     impl->driver_available = true;
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS subscription {};
+    subscription.Callback = on_vhf_power_event;
+    const DWORD notify_status = PowerRegisterSuspendResumeNotification(
+      DEVICE_NOTIFY_CALLBACK, &subscription, &impl->power_notification);
+    if (notify_status != ERROR_SUCCESS) {
+      impl->power_notification = nullptr;
+      BOOST_LOG(warning) << "Couldn't register VHF gamepad resume diagnostics ["sv
+                         << util::hex(notify_status).to_string_view() << ']';
+    }
     return true;
   }
 
