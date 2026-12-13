@@ -534,9 +534,12 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> expected_topology_;
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
-    // One post-settlement read can reconcile a return notification delivered
-    // during recovery/feedback suppression without making feedback a retry.
-    std::optional<DisplayEventMessage> deferred_recovery_display_event_;
+    struct DeferredRecoveryDisplayEvent {
+      DisplayEventMessage event;
+      // A qualifying post-window event only waits for the RESET barrier.
+      bool ready_after_reset = false;
+    };
+    std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;

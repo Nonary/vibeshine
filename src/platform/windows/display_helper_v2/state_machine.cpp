@@ -2606,7 +2606,7 @@ namespace display_helper::v2 {
       // Coalescing can leave DeviceRemoval last in a mixed monitor-return
       // burst. Preserve the opportunity; baseline presence decides whether
       // it was a physical return after the worker settles.
-      deferred_recovery_display_event_ = event;
+      deferred_recovery_display_event_ = DeferredRecoveryDisplayEvent {event};
       return;
     }
 
@@ -2624,22 +2624,20 @@ namespace display_helper::v2 {
       // member of a recovery-generated burst. A fixed deadline can expire
       // while WinEventPump's 500ms debounce is still being extended.
       recovery_event_feedback_quiet_until_ = now + kRecoveryFeedbackQuietPeriod;
-      deferred_recovery_display_event_ = event;
+      deferred_recovery_display_event_ = DeferredRecoveryDisplayEvent {event};
       BOOST_LOG(debug) << "Display helper: deferring topology reconciliation inside the post-recovery quiet period.";
       return;
     }
     recovery_event_feedback_quiet_until_.reset();
 
-    if (scheduler_.window_active(now) || staged_state_reset_pending_) {
-      // The open recovery window already owns a bounded retry schedule. A
-      // restore can itself wake or re-enumerate a monitor, so allowing an
-      // identity/power event to reset backoff inside that window recreates a
-      // restore -> notification -> immediate restore feedback loop. External
-      // evidence remains useful after the window expires, when it can open one
-      // new bounded opportunity.
-      // Keep the evidence across an ordered RESET or a backoff that outlasts
-      // the window. An ordinary retry consumes it; otherwise reconcile at expiry.
-      deferred_recovery_display_event_ = event;
+    if (const bool window_active = scheduler_.window_active(now); window_active || staged_state_reset_pending_) {
+      // Preserve backoff inside an active window because restore can generate
+      // its own monitor notifications. After expiry, a fresh event can open
+      // a new bounded window once the ordered RESET finishes.
+      deferred_recovery_display_event_ = DeferredRecoveryDisplayEvent {
+        .event = event,
+        .ready_after_reset = !window_active,
+      };
       BOOST_LOG(debug) << "Display helper: retaining the display event for recovery.";
       return;
     }
@@ -2746,9 +2744,14 @@ namespace display_helper::v2 {
 
     const auto now = system_.now();
     if (deferred_recovery_display_event_ && !mutation_worker_active() && !scheduler_.window_active(now) && (!recovery_event_feedback_quiet_until_ || now >= *recovery_event_feedback_quiet_until_)) {
-      const auto event = *deferred_recovery_display_event_;
+      const auto [event, ready_after_reset] = *deferred_recovery_display_event_;
       deferred_recovery_display_event_.reset();
-      if (!is_stale(event.generation) && !is_stale_connection(event.connection_epoch) && recovery_baseline_present_devices_) {
+      const bool event_is_current = !is_stale(event.generation) && !is_stale_connection(event.connection_epoch);
+      if (event_is_current && ready_after_reset) {
+        handle_display_event(event);
+        return;
+      }
+      if (event_is_current && recovery_baseline_present_devices_) {
         const auto present = snapshots_.present_physical_restore_baseline_devices(
           restore_state_.always_restore_from_golden.load(std::memory_order_acquire),
           exclusions_vector()

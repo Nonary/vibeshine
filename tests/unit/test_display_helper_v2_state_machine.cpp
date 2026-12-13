@@ -5162,6 +5162,69 @@ namespace {
   }
 }  // namespace
 
+TEST(DisplayHelperV2StateMachine, PostWindowDisplayEventReopensRecoveryAfterReset) {
+  for (const auto event : {display_helper::v2::DisplayEvent::DisplayChange, display_helper::v2::DisplayEvent::PowerResume}) {
+    for (const bool enumeration_available : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(event));
+      SCOPED_TRACE(enumeration_available);
+      StateMachineHarness harness;
+      harness.add_inactive_device(kReturnedPhysicalBaseline);
+      harness.display_settings.query_display_config_unavailable = !enumeration_available;
+      start_physical_baseline_recovery(harness);
+      fail_physical_baseline_recovery(harness);
+      harness.clock.advance(std::chrono::seconds(2));
+
+      harness.state_machine.handle_message(display_helper::v2::ResetCommand {harness.cancellation.current_generation()});
+      ASSERT_TRUE(harness.dispatcher.reset_completion);
+      harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {event, harness.cancellation.current_generation()});
+      // RESET can outlast the full event retry window.
+      harness.clock.advance(std::chrono::seconds(31));
+      harness.state_machine.handle_tick();
+      EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+      harness.dispatcher.reset_completion(true);
+      harness.drain_messages();
+      harness.state_machine.handle_tick();
+      ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+      EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+      EXPECT_EQ(harness.dispatcher.recovery_delay, std::chrono::milliseconds(0));
+
+      fail_physical_baseline_recovery(harness);
+      harness.clock.advance(std::chrono::seconds(31));
+      harness.state_machine.handle_tick();
+      EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+    }
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, InWindowDisplayEventDuringResetDoesNotReopenRecovery) {
+  StateMachineHarness harness;
+  harness.add_inactive_device(kReturnedPhysicalBaseline);
+  harness.seed_current_snapshot(kReturnedPhysicalBaseline);
+  harness.state_machine.handle_message(display_helper::v2::RevertCommand {
+    .generation = harness.cancellation.current_generation(),
+    .immediate = true,
+  });
+  ASSERT_TRUE(harness.dispatcher.recovery_completion);
+  fail_physical_baseline_recovery(harness);
+  harness.clock.advance(std::chrono::seconds(2));
+
+  harness.state_machine.handle_message(display_helper::v2::ResetCommand {harness.cancellation.current_generation()});
+  ASSERT_TRUE(harness.dispatcher.reset_completion);
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+    display_helper::v2::DisplayEvent::DisplayChange, harness.cancellation.current_generation()
+  });
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+  harness.clock.advance(std::chrono::minutes(2));
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+}
+
 TEST(DisplayHelperV2StateMachine, ReturnedPhysicalBaselineInsideQuietPeriodGetsDeferredRecovery) {
   StateMachineHarness harness;
   start_physical_baseline_recovery(harness);
