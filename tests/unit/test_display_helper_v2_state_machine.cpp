@@ -4180,8 +4180,18 @@ TEST(DisplayHelperV2StateMachine, DisarmAfterCancelledMutationRetainsRecoveryGua
   ASSERT_TRUE(harness.dispatcher.apply_completion);
   ASSERT_TRUE(harness.task_manager.create_restore_task(L""));  // worker boundary already crossed
 
-  harness.state_machine.handle_message(display_helper::v2::DisarmCommand {harness.cancellation.current_generation()});
+  std::optional<bool> disarmed;
+  harness.state_machine.set_disarm_result_callback([&](bool success, std::uint64_t, std::uint64_t request_id) {
+    EXPECT_EQ(request_id, 42u);
+    disarmed = success;
+  });
+  harness.state_machine.handle_message(display_helper::v2::DisarmCommand {
+    .generation = harness.cancellation.current_generation(),
+    .force = true,
+    .request_id = 42,
+  });
   EXPECT_EQ(harness.task_manager.deleted, 0);
+  EXPECT_FALSE(disarmed.has_value());
 
   display_helper::v2::ApplyOutcome cancelled;
   cancelled.status = display_helper::v2::ApplyStatus::Fatal;
@@ -4194,6 +4204,8 @@ TEST(DisplayHelperV2StateMachine, DisarmAfterCancelledMutationRetainsRecoveryGua
   EXPECT_TRUE(harness.state_machine.recovery_armed());
   EXPECT_EQ(harness.task_manager.created, 1);
   EXPECT_EQ(harness.task_manager.deleted, 0);
+  ASSERT_TRUE(disarmed.has_value());
+  EXPECT_FALSE(*disarmed);
 }
 
 TEST(DisplayHelperV2StateMachine, SupersedingApplyWaitsForCancelledWorkerCompletion) {
@@ -4316,11 +4328,18 @@ TEST(DisplayHelperV2StateMachine, ForcedDisarmSupersedesUnconfirmedRecoveryForSt
   ASSERT_TRUE(harness.dispatcher.recovery_completion);
   harness.restore_state.restore_attempted_unconfirmed.store(true, std::memory_order_release);
 
+  std::optional<bool> disarmed;
+  harness.state_machine.set_disarm_result_callback([&](bool success, std::uint64_t, std::uint64_t request_id) {
+    EXPECT_EQ(request_id, 43u);
+    disarmed = success;
+  });
   harness.state_machine.handle_message(display_helper::v2::DisarmCommand {
     .generation = harness.cancellation.current_generation(),
     .force = true,
+    .request_id = 43,
   });
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+  EXPECT_FALSE(disarmed.has_value());
 
   display_helper::v2::RecoveryOutcome cancelled;
   harness.dispatcher.recovery_completion(cancelled);
@@ -4329,6 +4348,8 @@ TEST(DisplayHelperV2StateMachine, ForcedDisarmSupersedesUnconfirmedRecoveryForSt
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Waiting);
   EXPECT_FALSE(harness.state_machine.recovery_armed());
   EXPECT_EQ(harness.task_manager.deleted, 1);
+  ASSERT_TRUE(disarmed.has_value());
+  EXPECT_TRUE(*disarmed);
 
   // Preserve the live scenario's final contract: the replacement session's
   // APPLY is accepted and verified after forced DISARM, and the superseded

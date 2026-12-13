@@ -182,6 +182,7 @@ namespace {
     ExportGolden = 4,  // no payload; export current settings snapshot as golden restore
     ApplyResult = 6,  // payload: [u8 success][optional message...]
     Disarm = 7,  // cancel any pending restore requests/watchdogs
+    DisarmResult = 21,  // response: [u8 success][u64 request ID]
     SnapshotCurrent = 8,  // snapshot current session state (rotate current->previous) without applying
     RecoveryStatus = 15,  // request: [u64 restore ticket][optional u8 park]
     RecoveryStatusResult = 16,  // response: [u64 restore ticket][u8 status][u64 event revision][u8 parked]
@@ -6090,6 +6091,13 @@ namespace {
         return;
       }
       state.disarm_restore_requests("DISARM command received");
+      const auto request_id = payload.size() == 9 ? read_u64_le(payload, 1).value_or(0) : 0;
+      if (request_id != 0) {
+        // The legacy disarm joins the restore worker before returning.
+        std::vector<uint8_t> result {1u};
+        append_u64_le(result, request_id);
+        send_framed_content(async_pipe, MsgType::DisarmResult, result);
+      }
     } else if (type == MsgType::SnapshotCurrent) {
       if (state.restore_requested.load(std::memory_order_acquire)) {
         BOOST_LOG(info) << "Skipping current session snapshot refresh while restore is pending.";

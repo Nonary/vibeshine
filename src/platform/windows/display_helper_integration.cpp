@@ -1515,12 +1515,21 @@ namespace {
              cancellation_requested(cancellation_predicate) ||
              operation_deadline_expired(operation_deadline);
     };
-    auto disarm_deadline = operation_deadline;
-    bool ok = platf::display_helper_client::send_disarm_restore_fast(
+    using platf::display_helper_client::DisarmDispatchResult;
+    const bool confirm_restore = reconnect_for_stream_start && restore_expected;
+    std::function<bool()> confirmation_cancelled;
+    if (confirm_restore) {
+      confirmation_cancelled = operation_cancelled;
+    }
+    auto disarm_deadline = confirm_restore ?
+      std::min(operation_deadline, std::chrono::steady_clock::now() + kStreamStartDisarmReconnectBudget) :
+      operation_deadline;
+    auto result = platf::display_helper_client::send_disarm_restore_fast(
       static_cast<int>(kDisarmRestoreBudget.count()),
-      operation_deadline
+      disarm_deadline,
+      confirmation_cancelled
     );
-    if (!ok && reconnect_for_stream_start && restore_expected && !operation_cancelled()) {
+    if (result == DisarmDispatchResult::Failed && confirm_restore && !operation_cancelled()) {
       BOOST_LOG(info) << "Display helper: reconnecting restore IPC before virtual display startup.";
       const auto reconnect_deadline = std::min(
         operation_deadline,
@@ -1528,9 +1537,10 @@ namespace {
       );
       disarm_deadline = reconnect_deadline;
       if (platf::display_helper_client::reset_connection_cancellable(operation_cancelled, reconnect_deadline) && platf::display_helper_client::send_ping_cancellable(static_cast<int>(kStreamStartDisarmReconnectBudget.count()), operation_cancelled, reconnect_deadline) && !operation_cancelled() && !operation_deadline_expired(reconnect_deadline)) {
-        ok = platf::display_helper_client::send_disarm_restore_fast(
+        result = platf::display_helper_client::send_disarm_restore_fast(
           static_cast<int>(kDisarmRestoreBudget.count()),
-          reconnect_deadline
+          reconnect_deadline,
+          confirmation_cancelled
         );
       }
     }
@@ -1539,11 +1549,13 @@ namespace {
       return false;
     }
 
-    if (ok) {
+    if (result == DisarmDispatchResult::Succeeded) {
       g_last_disarm_success_us.store(now_us, std::memory_order_relaxed);
       g_disarm_generation_sent.store(restore_generation, std::memory_order_relaxed);
       g_restore_expected.store(false, std::memory_order_relaxed);
-      BOOST_LOG(info) << "Display helper: DISARM dispatched (fast).";
+      BOOST_LOG(info) << (confirm_restore ?
+        "Display helper: restore disarm confirmed." :
+        "Display helper: DISARM dispatched (fast).");
       return true;
     }
 

@@ -123,14 +123,16 @@ namespace platf::display_helper_client {
   // Best-effort cancel of any pending restore/watchdog activity on the helper
   bool send_disarm_restore();
 
-  // Fast, best-effort DISARM using only an already-connected cached pipe. It
-  // never starts anonymous/named-pipe connection setup; lock acquisition and
-  // send initiation use timeout_ms as their budget. Intended for stream-start
-  // paths where helper activity must be stopped promptly.
-  bool send_disarm_restore_fast(
+  enum class DisarmDispatchResult { Failed, Unconfirmed, Succeeded };
+
+  // Use only the cached pipe, with timeout_ms for the send stage. Passing a
+  // cancellation predicate for confirmation also requires the helper's reply
+  // by operation_deadline. Unconfirmed means the write succeeded but did not
+  // establish that the restore stopped safely.
+  DisarmDispatchResult send_disarm_restore_fast(
     int timeout_ms,
-    std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max());
+    std::chrono::steady_clock::time_point operation_deadline,
+    const std::function<bool()> &confirmation_cancelled = {});
 
   // Save the current OS display state to session_current (rotate current->previous) without applying config.
   bool send_snapshot_current(const std::string &json_payload = {});

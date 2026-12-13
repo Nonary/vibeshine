@@ -1021,6 +1021,10 @@ namespace display_helper::v2 {
     verification_result_callback_ = std::move(callback);
   }
 
+  void StateMachine::set_disarm_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback) {
+    disarm_result_callback_ = std::move(callback);
+  }
+
   void StateMachine::set_snapshot_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback) {
     snapshot_result_callback_ = std::move(callback);
   }
@@ -1510,6 +1514,14 @@ namespace display_helper::v2 {
     reset_apply_verification_state();
 
     transition(State::Waiting, ApplyAction::Disarm);
+    if (command.request_id != 0 && disarm_result_callback_) {
+      // A cancelled worker may have left a partial restore that still owns
+      // recovery. Do not authorize host-side display changes in that case.
+      disarm_result_callback_(
+        !unconfirmed_cancelled_mutation_ && deferred_mutation_commands_.empty(),
+        command.connection_epoch,
+        command.request_id);
+    }
   }
 
   void StateMachine::handle_export_golden(const ExportGoldenCommand &command) {

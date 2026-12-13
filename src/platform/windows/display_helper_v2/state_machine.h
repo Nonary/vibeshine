@@ -344,6 +344,7 @@ namespace display_helper::v2 {
     void set_state_observer(StateObserver observer);
     void set_apply_result_callback(std::function<void(ApplyStatus, std::uint64_t, std::uint64_t)> callback);
     void set_verification_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
+    void set_disarm_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
     void set_snapshot_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
     void set_refresh_rate_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
     void set_recovery_status_result_callback(
@@ -576,6 +577,7 @@ namespace display_helper::v2 {
     StateObserver observer_;
     std::function<void(ApplyStatus, std::uint64_t, std::uint64_t)> apply_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> verification_result_callback_;
+    std::function<void(bool, std::uint64_t, std::uint64_t)> disarm_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> snapshot_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> refresh_rate_result_callback_;
     std::function<void(std::uint64_t, RecoveryStatus, std::uint64_t, bool, std::uint64_t)> recovery_status_result_callback_;

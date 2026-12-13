@@ -222,6 +222,7 @@ int fast_calls = 0, reset_calls = 0, ping_calls = 0, killed = 0;
 int fast_delay = 1, reset_delay = 10, ping_delay = 10, probe_delay = 0;
 bool first_send_ok = false, second_send_ok = true, reset_ok = true, ping_ok = true;
 bool accept_late_send = false;
+int confirmation_delay = 0;
 Time reconnect_limit {};
 long long now_steady_us() { return std::chrono::duration_cast<std::chrono::microseconds>(fake_now.time_since_epoch()).count(); }
 bool shutdown_requested() { return shutting_down; }
@@ -260,11 +261,25 @@ bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std:
   lock.lock(); return true;
 }
 namespace platf::display_helper_client {
-  bool send_disarm_restore_fast(int timeout, Time deadline) {
+  enum class DisarmDispatchResult { Failed, Unconfirmed, Succeeded };
+  DisarmDispatchResult send_disarm_restore_fast(
+    int timeout, Time deadline, const std::function<bool()> &confirmation_cancelled) {
     ++fast_calls;
     const int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - fake_now).count());
     advance(std::max(0, std::min({timeout, fast_delay, remaining})));
-    return (fast_calls == 1 ? first_send_ok : second_send_ok) && (accept_late_send || fake_now < deadline);
+    if (!(fast_calls == 1 ? first_send_ok : second_send_ok) || (!accept_late_send && fake_now >= deadline)) {
+      return DisarmDispatchResult::Failed;
+    }
+    if (confirmation_cancelled && confirmation_delay > 0) {
+      require(g_restore_expected, "pipe write cleared the guard before confirmation");
+      const auto ready_at = fake_now + std::chrono::milliseconds(confirmation_delay);
+      fake_now = std::min(ready_at, deadline);
+      if (fake_now >= deadline || confirmation_cancelled()) return DisarmDispatchResult::Unconfirmed;
+    }
+    return DisarmDispatchResult::Succeeded;
+  }
+  bool send_disarm_restore_fast(int timeout, Time deadline) {
+    return send_disarm_restore_fast(timeout, deadline, {}) == DisarmDispatchResult::Succeeded;
   }
   bool reset_connection_cancellable(const std::function<bool()> &cancelled, Time deadline) {
     ++reset_calls; reconnect_limit = deadline;
@@ -328,6 +343,7 @@ void reset() {
   fast_delay = 1; reset_delay = ping_delay = 10; probe_delay = 0;
   first_send_ok = false; second_send_ok = reset_ok = ping_ok = helper_live = true;
   shutting_down = false; accept_late_send = false; cancelled_by_probe = false;
+  confirmation_delay = 0;
   helper_probe_calls = interrupt_on_probe = 0; interrupted_probe_live = false;
 }
 int main() {
@@ -336,6 +352,15 @@ int main() {
   require(first_launch_tv_off(fake_now + 2s), "TV-off first launch did not recover its stale pipe");
   require(fast_calls == 2 && reset_calls == 1 && ping_calls == 1 && !g_restore_expected && killed == 0,
           "successful reconnect did not dispatch exactly one retry and clear restore guard");
+  reset(); first_send_ok = true; confirmation_delay = 25;
+  const auto start = fake_now;
+  require(admit(fake_now + 2s, [] { return false; }) && fake_now >= start + 25ms && !g_restore_expected,
+          "startup did not wait for DISARM confirmation");
+  reset(); first_send_ok = true; confirmation_delay = 1000;
+  const auto confirmation_limit = fake_now + 750ms;
+  require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected &&
+            fake_now <= confirmation_limit && fast_calls == 1 && reset_calls == 0 && killed == 0,
+          "unconfirmed DISARM admitted mutation or reset the live helper");
   reset(); ping_ok = false; g_last_revert_us = now_steady_us();
   require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && killed == 0,
           "failed admission erased guard or killed a restoring helper");
