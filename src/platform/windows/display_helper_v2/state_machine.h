@@ -563,6 +563,7 @@ namespace display_helper::v2 {
     std::optional<ApplyCommand> active_reactivation_;
     bool unconfirmed_cancelled_mutation_ = false;
     bool staged_state_reset_pending_ = false;
+    bool recovery_retry_due_during_reset_ = false;
     // Recovery normally exits the helper after a confirmed restore. If RESET
     // was queued behind that recovery, retain the helper until the ordered
     // backend reset completes.

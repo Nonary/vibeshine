@@ -448,6 +448,7 @@ namespace display_helper::v2 {
     // queued work must not toggle the topology recovery is about to own.
     system_.clear_pending_hdr_blank();
     recovery_staged_state_reset_succeeded_.reset();
+    recovery_retry_due_during_reset_ = false;
     deferred_recovery_display_event_.reset();
     recovery_baseline_present_devices_ = snapshots_.present_physical_restore_baseline_devices(
       restore_state_.always_restore_from_golden.load(std::memory_order_acquire),
@@ -1466,7 +1467,10 @@ namespace display_helper::v2 {
     const bool mutation_unconfirmed = reply_requested && unconfirmed_cancelled_mutation_;
     if (mutation_unconfirmed && scheduler_.armed() &&
         (state_ == State::EventLoop || (recovery_worker_in_progress() && mutation_worker_active()))) {
-      // A retrying client must not cancel the recovery it is waiting on.
+      // Renew an exhausted window without interrupting a worker or resetting active backoff.
+      if (const auto now = system_.now(); state_ == State::EventLoop && !scheduler_.window_active(now)) {
+        scheduler_.arm_primary(now);
+      }
       disarm_result_callback_(false, command.connection_epoch, command.request_id);
       return;
     }
@@ -2222,6 +2226,9 @@ namespace display_helper::v2 {
       return;
     }
     resume_transient_disconnect_settlement_after_staged_reset();
+    if (!staged_state_reset_pending_ && recovery_retry_due_during_reset_) {
+      handle_tick();
+    }
   }
 
   void StateMachine::handle_refresh_rate_completed(const RefreshRateCompleted &completed) {
@@ -2738,11 +2745,19 @@ namespace display_helper::v2 {
   }
 
   void StateMachine::handle_tick() {
-    if (state_ != State::EventLoop || !recovery_armed_ || staged_state_reset_pending_ || recovery_status_policy_.parked()) {
+    if (state_ != State::EventLoop || !recovery_armed_ || recovery_status_policy_.parked()) {
+      recovery_retry_due_during_reset_ = false;
       return;
     }
 
     const auto now = system_.now();
+    if (staged_state_reset_pending_) {
+      // Honor a retry that became due before the window expired during RESET.
+      recovery_retry_due_during_reset_ = recovery_retry_due_during_reset_ || scheduler_.should_attempt(now);
+      return;
+    }
+
+    const bool retry_due_during_reset = std::exchange(recovery_retry_due_during_reset_, false);
     if (deferred_recovery_display_event_ && !mutation_worker_active() && !scheduler_.window_active(now) && (!recovery_event_feedback_quiet_until_ || now >= *recovery_event_feedback_quiet_until_)) {
       const auto [event, ready_after_reset] = *deferred_recovery_display_event_;
       deferred_recovery_display_event_.reset();
@@ -2772,13 +2787,13 @@ namespace display_helper::v2 {
         }
       }
     }
+    if ((retry_due_during_reset && scheduler_.armed()) || scheduler_.should_attempt(now)) {
+      start_recovery(std::chrono::milliseconds(0), ApplyAction::Revert);
+      return;
+    }
     if (scheduler_.window_just_expired(now)) {
       BOOST_LOG(info) << "Restore polling: window exhausted; pausing attempts until next event.";
       golden_health_.register_unresolved("restore window exhausted");
-      return;
-    }
-    if (scheduler_.should_attempt(now)) {
-      start_recovery(std::chrono::milliseconds(0), ApplyAction::Revert);
     }
   }
 

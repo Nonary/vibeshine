@@ -4437,6 +4437,24 @@ TEST(DisplayHelperV2StateMachine, RejectedStreamStartDisarmResumesCancelledRecov
   harness.drain_messages();
   ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
 
+  // A physical fallback can skip display preparation entirely, leaving
+  // DISARM as the only new command after the retry window expires.
+  harness.clock.advance(std::chrono::minutes(2) + std::chrono::milliseconds(1));
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+
+  disarm(46);
+  EXPECT_EQ(disarmed, false);
+  EXPECT_EQ(harness.cancellation.current_generation(), retry_generation);
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+  EXPECT_EQ(harness.task_manager.deleted, 0);
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+
+  harness.dispatcher.recovery_completion(interrupted);
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+
   // A failed physical fallback can supersede the retry without clearing the
   // uncertainty. The next stream-start attempt should make recovery runnable.
   display_helper::v2::ApplyRequest request;
@@ -4449,10 +4467,10 @@ TEST(DisplayHelperV2StateMachine, RejectedStreamStartDisarmResumesCancelledRecov
   harness.drain_messages();
   ASSERT_EQ(harness.apply_result, display_helper::v2::ApplyStatus::Retryable);
 
-  disarm(46);
+  disarm(47);
   EXPECT_EQ(disarmed, false);
   harness.state_machine.handle_tick();
-  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 4);
 
   display_helper::v2::RecoveryOutcome restored;
   restored.success = true;
@@ -4465,7 +4483,7 @@ TEST(DisplayHelperV2StateMachine, RejectedStreamStartDisarmResumesCancelledRecov
 
   EXPECT_FALSE(harness.state_machine.recovery_armed());
   EXPECT_EQ(harness.task_manager.deleted, 1);
-  disarm(47);
+  disarm(48);
   EXPECT_EQ(disarmed, true);
 }
 
@@ -5092,6 +5110,39 @@ TEST(DisplayHelperV2StateMachine, TickDrivesScheduledRestoreRetries) {
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
 }
 
+TEST(DisplayHelperV2StateMachine, DueRecoveryRetrySurvivesResetPastWindow) {
+  StateMachineHarness harness;
+  harness.seed_current_snapshot();
+  harness.state_machine.handle_message(display_helper::v2::RevertCommand {
+    .generation = harness.cancellation.current_generation(),
+    .immediate = true,
+  });
+  ASSERT_TRUE(harness.dispatcher.recovery_completion);
+  display_helper::v2::RecoveryOutcome failed;
+  harness.dispatcher.recovery_completion(failed);
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+
+  harness.state_machine.handle_message(display_helper::v2::ResetCommand {harness.cancellation.current_generation()});
+  ASSERT_TRUE(harness.dispatcher.reset_completion);
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.state_machine.handle_tick();
+  harness.clock.advance(std::chrono::minutes(2));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+
+  harness.dispatcher.recovery_completion(failed);
+  harness.drain_messages();
+  harness.clock.advance(std::chrono::seconds(30));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+}
+
 TEST(DisplayHelperV2StateMachine, DisconnectRearmsAnExhaustedRestoreWindow) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();
@@ -5214,10 +5265,12 @@ TEST(DisplayHelperV2StateMachine, InWindowDisplayEventDuringResetDoesNotReopenRe
   harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
     display_helper::v2::DisplayEvent::DisplayChange, harness.cancellation.current_generation()
   });
-  harness.state_machine.handle_tick();
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 
+  // With no tick inside the window, the event alone cannot carry a retry.
   harness.clock.advance(std::chrono::minutes(2));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
   harness.dispatcher.reset_completion(true);
   harness.drain_messages();
   harness.state_machine.handle_tick();
