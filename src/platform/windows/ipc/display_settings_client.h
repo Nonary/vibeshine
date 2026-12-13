@@ -125,10 +125,11 @@ namespace platf::display_helper_client {
 
   enum class DisarmDispatchResult { Failed, Unconfirmed, Succeeded };
 
-  // Use only the cached pipe, with timeout_ms for the send stage. Passing a
-  // cancellation predicate for confirmation also requires the helper's reply
-  // by operation_deadline. Unconfirmed means a safe stop could not be confirmed
-  // after dispatch or because the current session's reader was unavailable.
+  // Use only the cached pipe, with timeout_ms for control setup and dispatch.
+  // Passing a cancellation predicate enables confirmation: the reader wait,
+  // dispatch, and helper reply must all fit within operation_deadline.
+  // Unconfirmed means a safe stop could not be verified after dispatch or
+  // within the time available on the current session.
   DisarmDispatchResult send_disarm_restore_fast(
     int timeout_ms,
     std::chrono::steady_clock::time_point operation_deadline,

@@ -2018,16 +2018,22 @@ namespace platf::display_helper_client {
              std::chrono::steady_clock::now() >= operation_deadline;
     };
     std::unique_lock<std::timed_mutex> response_lock;
-    if (!lock_response_reader_until(session, response_lock, deadline, cancelled)) {
-      // A busy reader can still be observing recovery on the current session.
+    // Recovery status can hold the reader longer than the fast send budget.
+    if (!lock_response_reader_until(session, response_lock, operation_deadline, cancelled)) {
       return session_is_current(session) ? Result::Unconfirmed : Result::Failed;
     }
+    const auto send_deadline = std::min(
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms),
+      operation_deadline
+    );
     const auto request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
     append_u64_le(payload, request_id);
     if (!send_serialized_within(
-          session, MsgType::Disarm, payload, deadline, *wait_generation,
+          session, MsgType::Disarm, payload, send_deadline, *wait_generation,
           timeout_ms, nullptr, false, cancelled)) {
-      return Result::Failed;
+      // Exhausting the confirmation budget on the current session needs no reconnect.
+      return session_is_current(session) && remaining_timeout_ms(operation_deadline) <= 0 ?
+        Result::Unconfirmed : Result::Failed;
     }
     const auto acknowledged = wait_for_correlated_result_locked(
       session, MsgType::DisarmResult, remaining_timeout_ms(operation_deadline), request_id, cancelled);

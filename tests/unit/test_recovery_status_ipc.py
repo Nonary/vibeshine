@@ -114,6 +114,9 @@ namespace platf::display_helper_client {
     bool current_session = true;
     Time now;
     Time reader_busy_until;
+    Time sent_at;
+    std::optional<Time> disarm_ack_at;
+    int send_budget_ms = 0;
     int cached_session_lookups = 0;
     int reconnect_attempts = 0;
     int helper_starts = 0;
@@ -123,6 +126,9 @@ namespace platf::display_helper_client {
       current_session = true;
       now = {};
       reader_busy_until = {};
+      sent_at = {};
+      disarm_ack_at.reset();
+      send_budget_ms = 0;
       cached_session_lookups = reconnect_attempts = helper_starts = sends = 0;
       sent_payload.clear();
       session = std::make_shared<Session>();
@@ -160,21 +166,36 @@ namespace platf::display_helper_client {
     static std::atomic<std::uint64_t> request_id {1};
     return request_id;
   }
-  std::optional<bool> wait_for_correlated_result_locked(
-    const SessionPtr &, MsgType, int, std::uint64_t, const std::function<bool()> &) {
-    return std::nullopt;
-  }
   void append_u64_le(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
     for (unsigned int i = 0; i < 8; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+  }
+  std::optional<bool> wait_for_correlated_result_locked(
+    const SessionPtr &session, MsgType type, int timeout_ms, std::uint64_t request_id,
+    const std::function<bool()> &cancelled) {
+    assert(session_is_current(session) && type == MsgType::DisarmResult && request_id != 0);
+    std::vector<std::uint8_t> expected_payload {1u};
+    append_u64_le(expected_payload, request_id);
+    assert(fake::sent_payload == expected_payload);
+    if (timeout_ms <= 0 || cancelled()) return std::nullopt;
+    const auto deadline = fake::now + std::chrono::milliseconds(timeout_ms);
+    const auto ready_at = std::max(fake::now, fake::disarm_ack_at.value_or(deadline));
+    fake::now = std::min(ready_at, deadline);
+    if (fake::now == deadline || cancelled()) return std::nullopt;
+    return true;
   }
   int remaining_timeout_ms(Time deadline) {
     return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - fake::now).count());
   }
   bool send_serialized_within(
-    const SessionPtr &, MsgType, const std::vector<std::uint8_t> &payload,
-    Time, std::optional<std::uint64_t>, std::optional<int> = std::nullopt,
-    std::uint64_t * = nullptr, bool = false, const std::function<bool()> & = {}) {
+    const SessionPtr &session, MsgType, const std::vector<std::uint8_t> &payload,
+    Time deadline, std::optional<std::uint64_t>, std::optional<int> timeout_cap = std::nullopt,
+    std::uint64_t * = nullptr, bool = false, const std::function<bool()> &cancelled = {}) {
+    const int remaining = remaining_timeout_ms(deadline);
+    const int timeout_ms = std::min(remaining, timeout_cap.value_or(remaining));
+    if (!session_is_current(session) || (cancelled && cancelled()) || timeout_ms <= 0) return false;
     ++fake::sends;
+    fake::sent_at = fake::now;
+    fake::send_budget_ms = timeout_ms;
     fake::sent_payload = payload;
     return true;
   }
@@ -295,13 +316,44 @@ namespace platf::display_helper_client {
     assert(fake::sends == 0 && fake::cached_session_lookups == 0);
   }
 
+  void test_confirmed_disarm_waits_for_recovery_status_reader() {
+    fake::reset();
+    const auto start = fake::now;
+    fake::reader_busy_until = start + 250ms;
+    fake::disarm_ack_at = start + 450ms;
+
+    const auto disarm = send_disarm_restore_fast(150, start + 750ms, [] { return false; });
+    assert(disarm == DisarmDispatchResult::Succeeded);
+    assert(fake::sends == 1 && fake::sent_at == start + 250ms && fake::send_budget_ms == 150);
+    assert(fake::now == start + 450ms);
+    assert_no_reconnect_or_start();
+  }
+
+  void test_confirmed_disarm_stays_within_operation_deadline() {
+    fake::reset();
+    const auto start = fake::now;
+    const auto deadline = start + 300ms;
+    fake::reader_busy_until = start + 250ms;
+    fake::disarm_ack_at = start + 450ms;
+    const auto disarm = send_disarm_restore_fast(150, deadline, [] { return false; });
+    assert(disarm == DisarmDispatchResult::Unconfirmed && fake::now == deadline);
+    assert(fake::sends == 1 && fake::sent_at == start + 250ms && fake::send_budget_ms == 50);
+    assert_no_reconnect_or_start();
+
+    fake::reset();
+    fake::reader_busy_until = deadline - 500us;
+    const auto expired_before_write = send_disarm_restore_fast(150, deadline, [] { return false; });
+    assert(expired_before_write == DisarmDispatchResult::Unconfirmed && fake::sends == 0);
+    assert_no_reconnect_or_start();
+  }
+
   void test_confirmed_disarm_preserves_recovery_status_on_reader_contention() {
     fake::reset();
     const auto start = fake::now;
     fake::reader_busy_until = start + 250ms;
-    const auto disarm = send_disarm_restore_fast(150, start + 750ms, [] { return false; });
+    const auto disarm = send_disarm_restore_fast(150, start + 200ms, [] { return false; });
     assert(disarm == DisarmDispatchResult::Unconfirmed);
-    assert(fake::sends == 0 && fake::now == start + 150ms);
+    assert(fake::sends == 0 && fake::now == start + 200ms);
 
     fake::now = fake::reader_busy_until;
     fake::session->pipe->frames.push_back(frame(500, static_cast<std::uint8_t>(RecoveryStatus::Failed), 3, 0));
@@ -326,6 +378,8 @@ int main() {
   test_short_truncated_and_invalid_ack_frames_remain_unknown();
   test_timeout_and_disconnect_use_only_the_cached_session();
   test_event_receive_is_passive_and_never_acknowledges_parking();
+  test_confirmed_disarm_waits_for_recovery_status_reader();
+  test_confirmed_disarm_stays_within_operation_deadline();
   test_confirmed_disarm_preserves_recovery_status_on_reader_contention();
   test_confirmed_disarm_still_fails_on_a_retired_session();
 }
