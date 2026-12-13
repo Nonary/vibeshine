@@ -624,7 +624,8 @@ namespace platf::display_helper_client {
       MsgType response_type,
       int timeout_ms,
       std::uint64_t expected_request_id,
-      const std::function<bool()> &cancellation_predicate
+      const std::function<bool()> &cancellation_predicate,
+      bool *response_read_failed = nullptr
     ) {
       using namespace std::chrono;
 
@@ -671,6 +672,9 @@ namespace platf::display_helper_client {
           return std::nullopt;
         }
         if (result != platf::dxgi::PipeResult::Success || bytes_read == 0) {
+          if (response_read_failed) {
+            *response_read_failed = true;
+          }
           BOOST_LOG(error) << "Display helper IPC: read failed waiting for result type=" << static_cast<int>(response_type);
           return std::nullopt;
         }
@@ -2035,8 +2039,12 @@ namespace platf::display_helper_client {
       return session_is_current(session) && remaining_timeout_ms(operation_deadline) <= 0 ?
         Result::Unconfirmed : Result::Failed;
     }
+    bool response_read_failed = false;
     const auto acknowledged = wait_for_correlated_result_locked(
-      session, MsgType::DisarmResult, remaining_timeout_ms(operation_deadline), request_id, cancelled);
+      session, MsgType::DisarmResult, remaining_timeout_ms(operation_deadline), request_id, cancelled, &response_read_failed);
+    if (response_read_failed && !cancelled()) {
+      return Result::Failed;
+    }
     return acknowledged.value_or(false) && !cancelled() ? Result::Succeeded : Result::Unconfirmed;
   }
 

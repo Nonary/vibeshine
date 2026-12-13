@@ -27,13 +27,15 @@ def function(text, signature):
     while depth:
         depth += (text[end] == "{") - (text[end] == "}")
         end += 1
-    return text[start:end].replace("std::chrono::steady_clock::now()", "fake::now")
+    return re.sub(r"(?:std::chrono::)?steady_clock::now\(\)", "fake::now", text[start:end])
 
 
 query = function(
     source,
     "std::optional<RecoveryStatusResult> query_recovery_status(const std::uint64_t ticket",
 )
+response_request_id = function(source, "std::optional<std::uint64_t> response_request_id(")
+wait_for_result = function(source, "std::optional<bool> wait_for_correlated_result_locked(")
 disarm = function(source, "DisarmDispatchResult send_disarm_restore_fast(")
 
 program = r'''
@@ -45,6 +47,7 @@ program = r'''
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,8 +55,10 @@ program = r'''
 #include <utility>
 #include <vector>
 
+#define BOOST_LOG(level) std::clog
+
 namespace platf::dxgi {
-  enum class PipeResult { Success, Timeout, Disconnected, Error };
+  enum class PipeResult { Success, Timeout, Disconnected, BrokenPipe, Error };
 }
 
 namespace platf::display_helper_client {
@@ -81,8 +86,16 @@ namespace platf::display_helper_client {
     std::deque<std::vector<std::uint8_t>> frames;
     std::deque<platf::dxgi::PipeResult> failures;
     bool disconnect_after_read = false;
+    Time frames_ready_at {};
     platf::dxgi::PipeResult receive(std::array<std::uint8_t, 65536> &buffer, std::size_t &bytes_read, int timeout_ms) {
+      bytes_read = 0;
       if (!frames.empty()) {
+        const auto deadline = fake::now + std::chrono::milliseconds(timeout_ms);
+        if (frames_ready_at >= deadline) {
+          fake::now = deadline;
+          return platf::dxgi::PipeResult::Timeout;
+        }
+        fake::now = std::max(fake::now, frames_ready_at);
         const auto frame = std::move(frames.front());
         frames.pop_front();
         bytes_read = std::min(frame.size(), buffer.size());
@@ -90,7 +103,6 @@ namespace platf::display_helper_client {
         if (disconnect_after_read) fake::current_session = false;
         return platf::dxgi::PipeResult::Success;
       }
-      bytes_read = 0;
       if (!failures.empty()) {
         const auto result = failures.front();
         failures.pop_front();
@@ -115,7 +127,6 @@ namespace platf::display_helper_client {
     Time now;
     Time reader_busy_until;
     Time sent_at;
-    std::optional<Time> disarm_ack_at;
     int send_budget_ms = 0;
     int cached_session_lookups = 0;
     int reconnect_attempts = 0;
@@ -127,7 +138,6 @@ namespace platf::display_helper_client {
       now = {};
       reader_busy_until = {};
       sent_at = {};
-      disarm_ack_at.reset();
       send_budget_ms = 0;
       cached_session_lookups = reconnect_attempts = helper_starts = sends = 0;
       sent_payload.clear();
@@ -169,20 +179,6 @@ namespace platf::display_helper_client {
   void append_u64_le(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
     for (unsigned int i = 0; i < 8; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
   }
-  std::optional<bool> wait_for_correlated_result_locked(
-    const SessionPtr &session, MsgType type, int timeout_ms, std::uint64_t request_id,
-    const std::function<bool()> &cancelled) {
-    assert(session_is_current(session) && type == MsgType::DisarmResult && request_id != 0);
-    std::vector<std::uint8_t> expected_payload {1u};
-    append_u64_le(expected_payload, request_id);
-    assert(fake::sent_payload == expected_payload);
-    if (timeout_ms <= 0 || cancelled()) return std::nullopt;
-    const auto deadline = fake::now + std::chrono::milliseconds(timeout_ms);
-    const auto ready_at = std::max(fake::now, fake::disarm_ack_at.value_or(deadline));
-    fake::now = std::min(ready_at, deadline);
-    if (fake::now == deadline || cancelled()) return std::nullopt;
-    return true;
-  }
   int remaining_timeout_ms(Time deadline) {
     return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - fake::now).count());
   }
@@ -200,7 +196,10 @@ namespace platf::display_helper_client {
     return true;
   }
   bool consume_mutation_frame(const SessionPtr &, std::span<const std::uint8_t>) { return false; }
-  bool is_bufferable_response(std::uint8_t type) { return type == static_cast<std::uint8_t>(MsgType::RecoveryStatusResult); }
+  bool is_bufferable_response(std::uint8_t type) {
+    return type == static_cast<std::uint8_t>(MsgType::RecoveryStatusResult) ||
+           type == static_cast<std::uint8_t>(MsgType::DisarmResult);
+  }
   void buffer_response(const SessionPtr &session, std::span<const std::uint8_t> bytes) {
     if (bytes.empty() || !is_bufferable_response(bytes.front())) return;
     std::lock_guard lock(session->response_inbox_mutex);
@@ -223,7 +222,13 @@ namespace platf::display_helper_client {
   std::optional<RecoveryStatusResult> query_recovery_status(
     std::uint64_t, std::uint64_t, bool, std::chrono::milliseconds, bool receive_only = false);
 
-''' + query + "\n\n" + disarm + r'''
+''' + "\n\n".join((query, response_request_id, wait_for_result, disarm)) + r'''
+
+  std::vector<std::uint8_t> disarm_reply(std::uint64_t request_id, bool success) {
+    std::vector<std::uint8_t> reply {static_cast<std::uint8_t>(MsgType::DisarmResult), static_cast<std::uint8_t>(success)};
+    append_u64_le(reply, request_id);
+    return reply;
+  }
 
   std::vector<std::uint8_t> frame(std::uint64_t ticket, std::uint8_t status, std::uint64_t revision, std::uint8_t parked) {
     std::vector<std::uint8_t> result {static_cast<std::uint8_t>(MsgType::RecoveryStatusResult)};
@@ -320,9 +325,14 @@ namespace platf::display_helper_client {
     fake::reset();
     const auto start = fake::now;
     fake::reader_busy_until = start + 250ms;
-    fake::disarm_ack_at = start + 450ms;
+    const auto request_id = next_auxiliary_request_id().load();
+    fake::session->pipe->frames.push_back(disarm_reply(request_id, true));
+    fake::session->pipe->frames_ready_at = start + 450ms;
 
     const auto disarm = send_disarm_restore_fast(150, start + 750ms, [] { return false; });
+    std::vector<std::uint8_t> expected_payload {1u};
+    append_u64_le(expected_payload, request_id);
+    assert(fake::sent_payload == expected_payload);
     assert(disarm == DisarmDispatchResult::Succeeded);
     assert(fake::sends == 1 && fake::sent_at == start + 250ms && fake::send_budget_ms == 150);
     assert(fake::now == start + 450ms);
@@ -334,7 +344,8 @@ namespace platf::display_helper_client {
     const auto start = fake::now;
     const auto deadline = start + 300ms;
     fake::reader_busy_until = start + 250ms;
-    fake::disarm_ack_at = start + 450ms;
+    fake::session->pipe->frames.push_back(disarm_reply(next_auxiliary_request_id().load(), true));
+    fake::session->pipe->frames_ready_at = start + 450ms;
     const auto disarm = send_disarm_restore_fast(150, deadline, [] { return false; });
     assert(disarm == DisarmDispatchResult::Unconfirmed && fake::now == deadline);
     assert(fake::sends == 1 && fake::sent_at == start + 250ms && fake::send_budget_ms == 50);
@@ -363,6 +374,30 @@ namespace platf::display_helper_client {
     assert(fake::sends == 0);
   }
 
+  void test_confirmed_disarm_reports_reply_read_errors_after_dispatch() {
+    using platf::dxgi::PipeResult;
+    for (auto error : {PipeResult::BrokenPipe, PipeResult::Disconnected, PipeResult::Error}) {
+      fake::reset();
+      fake::session->pipe->failures.push_back(error);
+      const auto deadline = fake::now + 750ms;
+      const auto disarm = send_disarm_restore_fast(150, deadline, [] { return false; });
+      assert(fake::sends == 1 && fake::session->pipe->failures.empty() && fake::now < deadline);
+      assert(disarm == DisarmDispatchResult::Failed);
+      assert_no_reconnect_or_start();
+    }
+  }
+
+  void test_confirmed_disarm_requires_a_positive_reply_for_its_request() {
+    fake::reset();
+    const auto stale_request_id = next_auxiliary_request_id().fetch_add(1);
+    fake::session->pipe->frames.push_back(disarm_reply(stale_request_id, true));
+    fake::session->pipe->frames.push_back(disarm_reply(stale_request_id + 1, false));
+    const auto start = fake::now;
+    const auto disarm = send_disarm_restore_fast(150, start + 750ms, [] { return false; });
+    assert(disarm == DisarmDispatchResult::Unconfirmed && fake::now == start && fake::sends == 1);
+    assert_no_reconnect_or_start();
+  }
+
   void test_confirmed_disarm_still_fails_on_a_retired_session() {
     fake::reset();
     fake::current_session = false;
@@ -381,6 +416,8 @@ int main() {
   test_confirmed_disarm_waits_for_recovery_status_reader();
   test_confirmed_disarm_stays_within_operation_deadline();
   test_confirmed_disarm_preserves_recovery_status_on_reader_contention();
+  test_confirmed_disarm_reports_reply_read_errors_after_dispatch();
+  test_confirmed_disarm_requires_a_positive_reply_for_its_request();
   test_confirmed_disarm_still_fails_on_a_retired_session();
 }
 '''
