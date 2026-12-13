@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <vector>
 
 #include <src/utility.h>
 #include <tools/playnite_launcher/lossless_scaling_policy.h>
@@ -75,10 +76,11 @@ namespace {
     );
   }
 
-  TEST(LosslessScalingFilter, UsesResolvedGameOutsideWorkingDirectory) {
+  TEST(LosslessScalingFilter, KeepsResolvedOutsideExecutableInProfileFilterOnly) {
     namespace fs = std::filesystem;
     using playnite_launcher::lossless::policy::build_executable_filter;
     using playnite_launcher::lossless::policy::collect_executable_names;
+    using playnite_launcher::lossless::policy::collect_executable_names_for_wait;
 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto root = fs::temp_directory_path() / ("lossless-scaling-filter-" + std::to_string(stamp));
@@ -97,6 +99,11 @@ namespace {
 
     EXPECT_EQ(build_executable_filter(collect_executable_names(working_dir, game_exe)), L"game.exe");
     EXPECT_EQ(build_executable_filter(collect_executable_names(working_dir, std::nullopt)), L"launcher.exe");
+
+    EXPECT_TRUE(collect_executable_names_for_wait(working_dir, game_exe).empty());
+    const std::vector<std::wstring> installed_names {L"Launcher.exe"};
+    EXPECT_EQ(collect_executable_names_for_wait(working_dir, working_dir / "Launcher.exe"), installed_names);
+    EXPECT_EQ(collect_executable_names_for_wait(working_dir, std::nullopt), installed_names);
   }
 
   TEST(LosslessScalingLaunchExe, GameTargetDoesNotOverrideLosslessScalingPath) {

@@ -92,6 +92,18 @@ namespace playnite_launcher::lossless::policy {
     return executables;
   }
 
+  std::vector<std::wstring> collect_executable_names_for_wait(const std::filesystem::path &base_dir, const std::optional<std::filesystem::path> &explicit_exe) {
+    // An action outside the install directory may be a launcher that has already exited.
+    if (explicit_exe && !base_dir.empty()) {
+      std::error_code ec;
+      const auto relative = std::filesystem::relative(*explicit_exe, base_dir, ec);
+      if (ec || std::find(relative.begin(), relative.end(), L"..") != relative.end()) {
+        return {};
+      }
+    }
+    return collect_executable_names(base_dir, explicit_exe);
+  }
+
   std::wstring build_executable_filter(const std::vector<std::wstring> &executable_names) {
     std::wstring filter;
     for (const auto &name : executable_names) {

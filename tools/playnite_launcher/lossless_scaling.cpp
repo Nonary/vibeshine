@@ -2006,7 +2006,7 @@ namespace playnite_launcher::lossless {
     if (!install_dir_utf8.empty() || !exe_path_utf8.empty()) {
       auto base_dir = lossless_resolve_base_dir(install_dir_utf8, exe_path_utf8);
       auto explicit_exe = resolve_explicit_executable(exe_path_utf8);
-      auto exe_names = policy::collect_executable_names(base_dir.value_or(std::filesystem::path()), explicit_exe);
+      auto exe_names = policy::collect_executable_names_for_wait(base_dir.value_or(std::filesystem::path()), explicit_exe);
 
       if (!exe_names.empty()) {
         const char *timeout_env = std::getenv("SUNSHINE_LOSSLESS_WAIT_TIMEOUT");

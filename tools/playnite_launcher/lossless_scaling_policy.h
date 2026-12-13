@@ -27,6 +27,7 @@ namespace playnite_launcher::lossless::policy {
   [[nodiscard]] bool should_accept_focus_candidate(bool has_filter, bool path_matches, bool has_main_window);
   [[nodiscard]] std::optional<std::wstring> select_launch_executable(const launch_executables &executables);
   [[nodiscard]] std::vector<std::wstring> collect_executable_names(const std::filesystem::path &base_dir, const std::optional<std::filesystem::path> &explicit_exe);
+  [[nodiscard]] std::vector<std::wstring> collect_executable_names_for_wait(const std::filesystem::path &base_dir, const std::optional<std::filesystem::path> &explicit_exe);
   [[nodiscard]] std::wstring build_executable_filter(const std::vector<std::wstring> &executable_names);
 
 }  // namespace playnite_launcher::lossless::policy
