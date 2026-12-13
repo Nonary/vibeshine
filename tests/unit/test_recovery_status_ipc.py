@@ -1,8 +1,7 @@
-"""Compile the production recovery-status IPC query with deterministic pipes.
+"""Compile the production recovery-status and confirmed DISARM IPC paths.
 
-This extracts query_recovery_status unchanged and replaces its cached transport
-collaborators. The fixture verifies frame admission, park acknowledgement, and
-that the observer never creates or reconnects a helper session.
+The fixture uses a fake clock and cached transport to test frame admission,
+park acknowledgement, and response-reader contention on a recovery session.
 """
 import pathlib
 import re
@@ -28,17 +27,19 @@ def function(text, signature):
     while depth:
         depth += (text[end] == "{") - (text[end] == "}")
         end += 1
-    return text[start:end]
+    return text[start:end].replace("std::chrono::steady_clock::now()", "fake::now")
 
 
 query = function(
     source,
     "std::optional<RecoveryStatusResult> query_recovery_status(const std::uint64_t ticket",
 )
+disarm = function(source, "DisarmDispatchResult send_disarm_restore_fast(")
 
 program = r'''
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -48,7 +49,6 @@ program = r'''
 #include <mutex>
 #include <optional>
 #include <span>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,6 +57,9 @@ namespace platf::dxgi {
 }
 
 namespace platf::display_helper_client {
+  using namespace std::chrono_literals;
+  using Time = std::chrono::steady_clock::time_point;
+
   enum class RecoveryStatus : std::uint8_t { Unknown = 0, Active = 1, Failed = 2, Restored = 3 };
   struct RecoveryStatusResult {
     std::uint64_t ticket = 0;
@@ -65,14 +68,20 @@ namespace platf::display_helper_client {
     std::uint64_t event_revision = 0;
     bool parked = false;
   };
-  enum class MsgType : std::uint8_t { RecoveryStatus = 15, RecoveryStatusResult = 16, Ping = 0xfe };
-  namespace fake { extern bool current_session; }
+  enum class MsgType : std::uint8_t {
+    Disarm = 7, RecoveryStatus = 15, RecoveryStatusResult = 16, DisarmResult = 21, Ping = 0xfe,
+  };
+  enum class DisarmDispatchResult { Failed, Unconfirmed, Succeeded };
+  namespace fake {
+    extern bool current_session;
+    extern Time now;
+  }
 
   struct FakePipe {
     std::deque<std::vector<std::uint8_t>> frames;
     std::deque<platf::dxgi::PipeResult> failures;
     bool disconnect_after_read = false;
-    platf::dxgi::PipeResult receive(std::array<std::uint8_t, 65536> &buffer, std::size_t &bytes_read, int) {
+    platf::dxgi::PipeResult receive(std::array<std::uint8_t, 65536> &buffer, std::size_t &bytes_read, int timeout_ms) {
       if (!frames.empty()) {
         const auto frame = std::move(frames.front());
         frames.pop_front();
@@ -87,7 +96,7 @@ namespace platf::display_helper_client {
         failures.pop_front();
         return result;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      fake::now += std::chrono::milliseconds(timeout_ms);
       return platf::dxgi::PipeResult::Timeout;
     }
   };
@@ -103,6 +112,8 @@ namespace platf::display_helper_client {
   namespace fake {
     SessionPtr session;
     bool current_session = true;
+    Time now;
+    Time reader_busy_until;
     int cached_session_lookups = 0;
     int reconnect_attempts = 0;
     int helper_starts = 0;
@@ -110,6 +121,8 @@ namespace platf::display_helper_client {
     std::vector<std::uint8_t> sent_payload;
     void reset(std::uint64_t generation = 7) {
       current_session = true;
+      now = {};
+      reader_busy_until = {};
       cached_session_lookups = reconnect_attempts = helper_starts = sends = 0;
       sent_payload.clear();
       session = std::make_shared<Session>();
@@ -118,7 +131,9 @@ namespace platf::display_helper_client {
     }
   }
 
-  bool session_is_current(const SessionPtr &) { return fake::current_session; }
+  bool session_is_current(const SessionPtr &session) {
+    return session && session == fake::session && fake::current_session;
+  }
   SessionPtr cached_connected_session_within(std::chrono::steady_clock::time_point) {
     ++fake::cached_session_lookups;
     return fake::session;
@@ -126,27 +141,39 @@ namespace platf::display_helper_client {
   bool lock_response_reader_until(
     const SessionPtr &session,
     std::unique_lock<std::timed_mutex> &lock,
-    std::chrono::steady_clock::time_point deadline,
+    Time deadline,
     const std::function<bool()> &cancelled) {
-    while (!cancelled() && std::chrono::steady_clock::now() < deadline) {
-      if (session->response_mutex.try_lock()) {
-        lock = std::unique_lock<std::timed_mutex>(session->response_mutex, std::adopt_lock);
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
+    if (cancelled() || fake::now >= deadline) return false;
+    fake::now = std::min(deadline, std::max(fake::now, fake::reader_busy_until));
+    if (cancelled() || fake::now >= deadline) return false;
+    lock = std::unique_lock<std::timed_mutex>(session->response_mutex, std::try_to_lock);
+    return lock.owns_lock();
+  }
+  std::atomic<std::uint64_t> &apply_wait_generation() {
+    static std::atomic<std::uint64_t> generation {0};
+    return generation;
+  }
+  std::optional<std::uint64_t> cancel_or_begin_apply_wait_within(Time, const std::function<bool()> &) {
+    return ++apply_wait_generation();
+  }
+  std::atomic<std::uint64_t> &next_auxiliary_request_id() {
+    static std::atomic<std::uint64_t> request_id {1};
+    return request_id;
+  }
+  std::optional<bool> wait_for_correlated_result_locked(
+    const SessionPtr &, MsgType, int, std::uint64_t, const std::function<bool()> &) {
+    return std::nullopt;
   }
   void append_u64_le(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
     for (unsigned int i = 0; i < 8; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
   }
-  int remaining_timeout_ms(std::chrono::steady_clock::time_point deadline) {
-    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+  int remaining_timeout_ms(Time deadline) {
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - fake::now).count());
   }
   bool send_serialized_within(
     const SessionPtr &, MsgType, const std::vector<std::uint8_t> &payload,
-    std::chrono::steady_clock::time_point, std::optional<std::uint64_t>, int,
-    void *, bool, const std::function<bool()> &) {
+    Time, std::optional<std::uint64_t>, std::optional<int> = std::nullopt,
+    std::uint64_t * = nullptr, bool = false, const std::function<bool()> & = {}) {
     ++fake::sends;
     fake::sent_payload = payload;
     return true;
@@ -175,7 +202,7 @@ namespace platf::display_helper_client {
   std::optional<RecoveryStatusResult> query_recovery_status(
     std::uint64_t, std::uint64_t, bool, std::chrono::milliseconds, bool receive_only = false);
 
-''' + query + r'''
+''' + query + "\n\n" + disarm + r'''
 
   std::vector<std::uint8_t> frame(std::uint64_t ticket, std::uint8_t status, std::uint64_t revision, std::uint8_t parked) {
     std::vector<std::uint8_t> result {static_cast<std::uint8_t>(MsgType::RecoveryStatusResult)};
@@ -267,6 +294,29 @@ namespace platf::display_helper_client {
     assert(!query_recovery_status(400, 7, true, std::chrono::milliseconds(50), true));
     assert(fake::sends == 0 && fake::cached_session_lookups == 0);
   }
+
+  void test_confirmed_disarm_preserves_recovery_status_on_reader_contention() {
+    fake::reset();
+    const auto start = fake::now;
+    fake::reader_busy_until = start + 250ms;
+    const auto disarm = send_disarm_restore_fast(150, start + 750ms, [] { return false; });
+    assert(disarm == DisarmDispatchResult::Unconfirmed);
+    assert(fake::sends == 0 && fake::now == start + 150ms);
+
+    fake::now = fake::reader_busy_until;
+    fake::session->pipe->frames.push_back(frame(500, static_cast<std::uint8_t>(RecoveryStatus::Failed), 3, 0));
+    const auto status = query_recovery_status(500, 7, false, 250ms, true);
+    assert(status && status->connection_generation == 7 && status->ticket == 500);
+    assert(status->status == RecoveryStatus::Failed && status->event_revision == 3);
+    assert(fake::sends == 0);
+  }
+
+  void test_confirmed_disarm_still_fails_on_a_retired_session() {
+    fake::reset();
+    fake::current_session = false;
+    const auto disarm = send_disarm_restore_fast(150, fake::now + 750ms, [] { return false; });
+    assert(disarm == DisarmDispatchResult::Failed && fake::sends == 0);
+  }
 }
 
 int main() {
@@ -276,6 +326,8 @@ int main() {
   test_short_truncated_and_invalid_ack_frames_remain_unknown();
   test_timeout_and_disconnect_use_only_the_cached_session();
   test_event_receive_is_passive_and_never_acknowledges_parking();
+  test_confirmed_disarm_preserves_recovery_status_on_reader_contention();
+  test_confirmed_disarm_still_fails_on_a_retired_session();
 }
 '''
 

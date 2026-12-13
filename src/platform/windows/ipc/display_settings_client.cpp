@@ -2019,7 +2019,8 @@ namespace platf::display_helper_client {
     };
     std::unique_lock<std::timed_mutex> response_lock;
     if (!lock_response_reader_until(session, response_lock, deadline, cancelled)) {
-      return Result::Failed;
+      // A busy reader can still be observing recovery on the current session.
+      return session_is_current(session) ? Result::Unconfirmed : Result::Failed;
     }
     const auto request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
     append_u64_le(payload, request_id);

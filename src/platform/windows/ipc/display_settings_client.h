@@ -127,8 +127,8 @@ namespace platf::display_helper_client {
 
   // Use only the cached pipe, with timeout_ms for the send stage. Passing a
   // cancellation predicate for confirmation also requires the helper's reply
-  // by operation_deadline. Unconfirmed means the write succeeded but did not
-  // establish that the restore stopped safely.
+  // by operation_deadline. Unconfirmed means a safe stop could not be confirmed
+  // after dispatch or because the current session's reader was unavailable.
   DisarmDispatchResult send_disarm_restore_fast(
     int timeout_ms,
     std::chrono::steady_clock::time_point operation_deadline,
