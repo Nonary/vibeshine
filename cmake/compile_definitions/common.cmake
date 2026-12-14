@@ -70,6 +70,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/sptp_server.h"
         "${CMAKE_SOURCE_DIR}/src/sptp_clock_sync.cpp"
         "${CMAKE_SOURCE_DIR}/src/sptp_clock_sync.h"
+        "${CMAKE_SOURCE_DIR}/src/sptp_frame_timing.cpp"
+        "${CMAKE_SOURCE_DIR}/src/sptp_frame_timing.h"
         "${CMAKE_SOURCE_DIR}/src/cbs.cpp"
         "${CMAKE_SOURCE_DIR}/src/utility.h"
         "${CMAKE_SOURCE_DIR}/src/uuid.h"

@@ -66,6 +66,10 @@ namespace stream {
 
     uint32_t encryptionFlagsEnabled;
 
+    // x-ml-video.enableFrameTiming, normalized: 0 (off), 1 (every frame) or an interval in ms.
+    // See sptp_frame_timing.h.
+    std::uint32_t frameTimingSetting = 0;
+
     std::optional<int> gcmap;
     bool gcpersist = false;
     input::guide_button_config_t guide_button;

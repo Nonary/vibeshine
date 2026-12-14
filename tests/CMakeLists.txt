@@ -472,6 +472,16 @@ sunshine_add_test_target(
 )
 
 sunshine_add_test_target(
+    NAME test_fast_sptp_frame_timing
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_sptp_frame_timing.cpp"
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/sptp_frame_timing.cpp"
+    LINK_LIBRARIES GTest::gtest
+)
+
+sunshine_add_test_target(
     NAME test_fast_update_release
     CATEGORY fast
     TEST_SOURCES unit/test_update_release_standalone.cpp
