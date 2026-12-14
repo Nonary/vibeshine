@@ -66,6 +66,7 @@ extern "C" {
 #include "steam_controller_protocol.h"
 #include "stream.h"
 #include "stream_broadcast_runtime.h"
+#include "sptp_frame_timing.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
@@ -576,9 +577,13 @@ namespace stream {
     }
 
     int send(const std::string_view &payload, net::peer_t peer, bool haptics = false) {
-      auto packet = enet_packet_create(payload.data(), payload.size(), haptics ? 0 : ENET_PACKET_FLAG_RELIABLE);
+      return haptics ? send_on_channel(payload, peer, ML_HAPTICS_CHANNEL, false) : send_on_channel(payload, peer, 0, true);
+    }
+
+    int send_on_channel(const std::string_view &payload, net::peer_t peer, std::uint8_t channel, bool reliable) {
+      auto packet = enet_packet_create(payload.data(), payload.size(), reliable ? ENET_PACKET_FLAG_RELIABLE : 0);
       if (!packet) return -1;
-      if (enet_peer_send(peer, haptics ? ML_HAPTICS_CHANNEL : 0, packet)) {
+      if (enet_peer_send(peer, channel, packet)) {
         enet_packet_destroy(packet);
 
         return -1;
@@ -732,6 +737,11 @@ namespace stream {
       std::array<std::atomic_bool, platf::MAX_GAMEPADS> vigem_rumble_send_success_logged {};
       std::array<std::atomic_bool, platf::MAX_GAMEPADS> vigem_rumble_send_failure_logged {};
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
+
+      // Frame capture time <-> RTP timestamp mappings, recorded by the video thread and sent by the control thread.
+      // Null unless the client asked for them with x-ml-video.enableFrameTiming.
+      std::unique_ptr<sptp::frame_timing::recorder_t> frame_timing;
+      std::uint64_t frame_timing_dropped_logged = 0;
     } control;
 
     std::uint32_t launch_session_id;
@@ -1552,6 +1562,40 @@ namespace stream {
   }
 
   /**
+   * @brief Send the frame timing entries that are due. Called by the control thread.
+   * @param session Session with a connected peer.
+   * @param now Current time.
+   */
+  static void send_frame_timing(session_t *session, std::chrono::steady_clock::time_point now) {
+    auto &recorder = session->control.frame_timing;
+    if (!recorder) {
+      return;
+    }
+
+    const auto entries = recorder->take(now);
+    for (std::size_t first = 0; first < entries.size(); first += sptp::frame_timing::MAX_ENTRIES) {
+      const auto count = std::min(entries.size() - first, sptp::frame_timing::MAX_ENTRIES);
+      const auto plaintext = sptp::frame_timing::encode_packet(std::span {entries}.subspan(first, count));
+
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sptp::frame_timing::MAX_PACKET_SIZE) + crypto::cipher::tag_size>
+        encrypted_payload;
+      auto payload = encode_control(session, std::string_view {(const char *) plaintext.data(), plaintext.size()}, encrypted_payload);
+      if (payload.empty() ||
+          session->broadcast_ref->control_server.send_on_channel(payload, session->control.peer, sptp::frame_timing::CHANNEL, false)) {
+        BOOST_LOG(verbose) << "Couldn't send frame timing"sv;
+        return;
+      }
+    }
+
+    const auto dropped = recorder->dropped();
+    if (dropped != session->control.frame_timing_dropped_logged) {
+      BOOST_LOG(warning) << "Frame timing: dropped "sv << dropped - session->control.frame_timing_dropped_logged
+                         << " entries the control stream could not keep up with"sv;
+      session->control.frame_timing_dropped_logged = dropped;
+    }
+  }
+
+  /**
    * @brief Log adaptive pacing decisions. Called only when something changed, never per frame.
    * @param events What the controller reports since its last call.
    * @param snapshot The controller state after the change.
@@ -2082,6 +2126,8 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            send_frame_timing(session, now);
 
             // The sample period (500 ms) is longer than this loop's ENet wait.
             tick_adaptive_pacing(session, now);
@@ -2969,6 +3015,14 @@ namespace stream {
           }
         }
 #endif
+        if (!frame_is_dupe && session->control.frame_timing) {
+          session->control.frame_timing->record({
+            .frame_index = (std::uint32_t) packet->frame_index(),
+            .rtp_timestamp = timestamp,
+            .capture_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(packet->frame_timestamp->time_since_epoch()).count(),
+          });
+        }
+
         if (!frame_is_dupe) {
           const wire_timeline_frame_t current_wire_frame {
             .frame_index = packet->frame_index(),
@@ -4283,6 +4337,9 @@ namespace stream {
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY, false);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
+      if (session->config.frameTimingSetting) {
+        session->control.frame_timing = std::make_unique<sptp::frame_timing::recorder_t>(session->config.frameTimingSetting);
+      }
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
         launch_session.gcm_key,
