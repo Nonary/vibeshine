@@ -426,7 +426,7 @@ namespace platf::audio {
     return audio_client;
   }
 
-  device_t default_device(device_enum_t &device_enum, ERole role = eConsole) {
+  device_t default_device(device_enum_t &device_enum, ERole role = eConsole, HRESULT *result = nullptr) {
     device_t device;
     HRESULT status;
     status = device_enum->GetDefaultAudioEndpoint(
@@ -434,6 +434,9 @@ namespace platf::audio {
       role,
       &device
     );
+    if (result) {
+      *result = status;
+    }
 
     if (FAILED(status)) {
       BOOST_LOG(error) << "Couldn't get default audio endpoint [0x"sv << util::hex(status).to_string_view() << ']';
@@ -985,14 +988,18 @@ namespace platf::audio {
       },
     }} {}
 
-    std::optional<sink_t> sink_info() override {
+    std::optional<sink_t> sink_info(bool *default_missing) override {
       sink_t sink;
 
       // Capture each render role before the virtual sink replaces them. The
       // console path below retains its existing pending-restore behavior.
-      auto default_device_ids = current_default_device_ids();
+      HRESULT console_status = S_OK;
+      auto default_device_ids = current_default_device_ids(&console_status);
       auto &host_id = default_device_ids[role_index(eConsole)];
       if (host_id.empty()) {
+        if (default_missing) {
+          *default_missing = console_status == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        }
         return std::nullopt;
       }
 
@@ -1256,11 +1263,11 @@ namespace platf::audio {
       }
     }
 
-    role_device_ids_t current_default_device_ids() {
+    role_device_ids_t current_default_device_ids(HRESULT *console_status = nullptr) {
       role_device_ids_t device_ids;
       for (int x = 0; x < static_cast<int>(ERole_enum_count); ++x) {
         const auto role = static_cast<ERole>(x);
-        auto device = default_device(device_enum, role);
+        auto device = default_device(device_enum, role, role == eConsole ? console_status : nullptr);
         if (!device) {
           continue;
         }

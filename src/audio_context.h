@@ -7,7 +7,9 @@
 #include "platform/audio.h"
 #include "thread_safe.h"
 
+#include <chrono>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -17,6 +19,7 @@ namespace audio {
     std::unique_ptr<platf::audio_control_t> control;
     bool restore_sink {false};
     platf::sink_t sink;
+    bool needs_sink_snapshot {false};
   };
 
   using audio_ctx_ref_t = safe::shared_t<audio_ctx_t>::ptr_t;
@@ -37,7 +40,7 @@ namespace audio {
     context_manager_t(const context_manager_t &) = delete;
     context_manager_t &operator=(const context_manager_t &) = delete;
 
-    audio_ctx_ref_t acquire();
+    audio_ctx_ref_t acquire(safe::signal_t *shutdown = nullptr, std::chrono::milliseconds retry_delay = std::chrono::seconds {5});
     std::shared_ptr<void> before_display_change(bool audio_enabled);
     int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only);
     void app_started();
@@ -53,6 +56,7 @@ namespace audio {
     };
 
     int start(audio_ctx_t &ctx);
+    bool prepare_sink_snapshot(audio_ctx_t &ctx);
     void stop(audio_ctx_t &ctx);
     void restore(audio_ctx_t &ctx);
     void log(std::string_view message);
@@ -60,6 +64,7 @@ namespace audio {
     context_environment_t environment_;
     lifecycle::state_t<retained_t> state_;
     safe::shared_t<audio_ctx_t> shared_;
+    std::mutex snapshot_mutex_;
   };
 
   // Both transports use this boundary for blocking joins. A failed join keeps

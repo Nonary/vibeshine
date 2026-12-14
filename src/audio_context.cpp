@@ -23,8 +23,19 @@ namespace audio {
     }
   }
 
-  audio_ctx_ref_t context_manager_t::acquire() {
-    return shared_.ref();
+  audio_ctx_ref_t context_manager_t::acquire(safe::signal_t *shutdown, std::chrono::milliseconds retry_delay) {
+    auto ref = shared_.ref();
+    while (ref && (!shutdown || (shutdown->running() && !shutdown->peek()))) {
+      if (prepare_sink_snapshot(*ref.get())) {
+        return ref;
+      }
+      // Display preparation takes one snapshot attempt. Capture can wait
+      // without blocking other users of the context.
+      if (!shutdown || shutdown->view(retry_delay)) {
+        break;
+      }
+    }
+    return {};
   }
 
   std::shared_ptr<void> context_manager_t::before_display_change(bool audio_enabled) {
@@ -68,15 +79,30 @@ namespace audio {
     }
     ctx.restore_sink = false;
     ctx.control = environment_.create_control();
-    if (ctx.control) {
-      if (auto sink = ctx.control->sink_info()) {
-        ctx.sink = std::move(*sink);
-        return 0;
-      }
-      ctx.control.reset();
+    ctx.needs_sink_snapshot = static_cast<bool>(ctx.control);
+    if (!ctx.control) {
+      log("There will be no audio");
     }
-    log("There will be no audio");
     return 0;
+  }
+
+  bool context_manager_t::prepare_sink_snapshot(audio_ctx_t &ctx) {
+    std::lock_guard lock {snapshot_mutex_};
+    if (!ctx.needs_sink_snapshot) {
+      return true;
+    }
+
+    bool default_missing = false;
+    if (auto sink = ctx.control->sink_info(&default_missing)) {
+      ctx.sink = std::move(*sink);
+    } else if (default_missing) {
+      return false;
+    } else {
+      ctx.control.reset();
+      log("There will be no audio");
+    }
+    ctx.needs_sink_snapshot = false;
+    return true;
   }
 
   void context_manager_t::restore(audio_ctx_t &ctx) {

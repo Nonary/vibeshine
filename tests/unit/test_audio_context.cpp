@@ -41,6 +41,7 @@ namespace {
     std::vector<std::string> events;
     std::function<void(role_e, const std::wstring &)> before_write;
     std::function<void()> during_resolve;
+    std::function<void()> on_missing_default;
     int writes {}, captures {}, created {}, destroyed {}, pinned {};
     bool format_failure {}, factory_failure {}, info_failure {};
 
@@ -100,7 +101,7 @@ namespace {
   public:
     explicit device_control_t(fixture_t &fixture);
     ~device_control_t() override;
-    std::optional<platf::sink_t> sink_info() override;
+    std::optional<platf::sink_t> sink_info(bool *default_missing = nullptr) override;
     int set_sink(const std::string &) override;
 
     int restore_sink(const std::string &) override {
@@ -249,11 +250,20 @@ namespace {
     ++fixture_.os.destroyed;
   }
 
-  std::optional<platf::sink_t> device_control_t::sink_info() {
+  std::optional<platf::sink_t> device_control_t::sink_info(bool *default_missing) {
     if (fixture_.os.info_failure) {
       return std::nullopt;
     }
     const auto ids = fixture_.os.read();
+    if (ids[0].empty()) {
+      if (default_missing) {
+        *default_missing = true;
+      }
+      if (fixture_.os.on_missing_default) {
+        fixture_.os.on_missing_default();
+      }
+      return std::nullopt;
+    }
     roles_.capture(ids);
     fixture_.os.events.push_back("capture");
     ++fixture_.os.captures;
@@ -479,6 +489,36 @@ namespace {
     require(f.os.read()[0] == L"user", "aborted launch restored a stale snapshot");
   }
 
+  void missing_default_recovers() {
+    fixture_t f;
+    f.os.user(role_e::console, L"");
+    f.os.on_missing_default = [&] {
+      f.os.user(role_e::console, original[0]);
+    };
+
+    safe::signal_t shutdown;
+    auto ref = f.manager.acquire(&shutdown, std::chrono::milliseconds::zero());
+    require(ref && ref->control && ref->sink.host == "dp", "startup did not recover the returned default endpoint");
+    require(f.os.created == 1 && f.os.captures == 1, "retry recreated the audio control or took an incomplete snapshot");
+    require(f.manager.assign(*ref.get(), "stream", false) == 0, "routing failed after endpoint recovery");
+    ref.release();
+    require(f.os.read() == original, "teardown did not restore the recovered role defaults");
+  }
+
+  void missing_default_shutdown() {
+    fixture_t f;
+    f.os.user(role_e::console, L"");
+    safe::signal_t shutdown;
+    int lookups = 0;
+    f.os.on_missing_default = [&] {
+      ++lookups;
+      shutdown.raise(true);
+    };
+
+    require(!f.manager.acquire(&shutdown), "capture acquired a context after shutdown");
+    require(lookups == 1 && f.os.destroyed == 1 && f.os.writes == 0, "cancelled snapshot retried, leaked its control, or changed routing");
+  }
+
   void failures_and_capture_only() {
     fixture_t f;
     f.os.factory_failure = true;
@@ -487,6 +527,9 @@ namespace {
     f.os.info_failure = true;
     require(!f.manager.before_display_change(true), "failed endpoint enumeration produced a hold");
     f.os.info_failure = false;
+    f.os.user(role_e::console, L"");
+    require(!f.manager.before_display_change(true), "missing default produced a pre-display hold");
+    f.os.user(role_e::console, original[0]);
     {
       auto hold = f.manager.before_display_change(false);
       require(!hold, "disabled audio captured endpoints");
@@ -1161,6 +1204,8 @@ int main(int argc, char **argv) {
     {"roles.scheduler_failure", scheduler_failure},
     {"context.aborted_launch", aborted_launch},
     {"context.failures_capture_only", failures_and_capture_only},
+    {"context.missing_default_recovers", missing_default_recovers},
+    {"context.missing_default_shutdown", missing_default_shutdown},
     {"context.partial_assignment", partial_assignment},
     {"context.pause_resume", [] {
        pause_resume(false, true);

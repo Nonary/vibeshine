@@ -58,7 +58,9 @@ namespace platf {
      */
     virtual bool is_sink_available(const std::string &sink) = 0;
 
-    virtual std::optional<sink_t> sink_info() = 0;
+    // On a missing default endpoint, a backend can set default_missing to true
+    // to request another snapshot attempt before capture starts.
+    virtual std::optional<sink_t> sink_info(bool *default_missing = nullptr) = 0;
 
     /**
      * @brief Restores the host audio sink after streaming stops.

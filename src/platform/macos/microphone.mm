@@ -110,7 +110,7 @@ namespace platf {
       return true;
     }
 
-    std::optional<sink_t> sink_info() override {
+    std::optional<sink_t> sink_info(bool *) override {
       sink_t sink;
 
       return sink;

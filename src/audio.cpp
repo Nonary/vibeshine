@@ -343,7 +343,7 @@ namespace audio {
       apply_surround_params(stream, config.customStreamParams);
     }
 
-    auto ref = get_audio_ctx_ref();
+    auto ref = context_manager().acquire(shutdown_event.get());
     if (!ref) {
       return;
     }

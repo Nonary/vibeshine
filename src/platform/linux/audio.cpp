@@ -284,7 +284,7 @@ namespace platf {
         return false;
       }
 
-      std::optional<sink_t> sink_info() override {
+      std::optional<sink_t> sink_info(bool *) override {
         const auto default_sink = run_session_command({"audio-get-default"});
         if (!default_sink.success) {
           BOOST_LOG(error) << "Couldn't read session default sink: " << default_sink.stderr_text;
@@ -591,7 +591,7 @@ namespace platf {
         return 0;
       }
 
-      std::optional<sink_t> sink_info() override {
+      std::optional<sink_t> sink_info(bool *) override {
         constexpr auto stereo = "sink-sunshine-stereo";
         constexpr auto surround51 = "sink-sunshine-surround51";
         constexpr auto surround71 = "sink-sunshine-surround71";
