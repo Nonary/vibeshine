@@ -20,6 +20,7 @@ export interface MetaInfo {
     dedicated_video_memory?: number | string;
   }>;
   has_nvidia_gpu?: boolean;
+  auto_hdr_supported?: boolean;
   has_amd_gpu?: boolean;
   has_intel_gpu?: boolean;
   windows_display_version?: string;

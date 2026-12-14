@@ -21,8 +21,8 @@ Selection and fallback, decided once at session start and logged:
   request the D3D12 conversion.
 - `VIBESHINE_PYROWAVE_CONVERSION=d3d11` in the host's environment forces the
   D3D11 conversion for the session and logs a warning saying so.
-- RTX HDR sessions use D3D11 (the transform produces its own RGB texture);
-  the log says so.
+- Auto HDR and RTX HDR sessions use D3D11 because each transform produces
+  its own RGB texture. The session log reports this choice.
 - If the D3D12 device or queue cannot be created, or the driver lacks shared
   fences, the host logs a warning with the failing HRESULT and converts with
   D3D11 for the whole session. This is not a silent per-frame fallback.
@@ -116,7 +116,7 @@ returns a failed frame before output publication, retains the exact disarmed
 mutex plus all source/fallback owners, and permanently poisons that full LUID.
 No later same-LUID sink may acquire after poison.
 
-A session that does not request the conversion (RTX HDR, the environment
+A session that does not request D3D12 conversion (Auto HDR, RTX HDR, the environment
 override, or a build with the option OFF) keeps the local D3D11 guard
 behavior. These retention guarantees describe a session that requested the
 conversion. They do not establish native API failure frequency,

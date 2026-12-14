@@ -12,6 +12,16 @@
 
 namespace platf::rtx_hdr {
 
+  enum class provider_e { rtx, auto_hdr };
+
+  constexpr provider_e select_provider(bool request_auto_hdr, bool nvidia_adapter) {
+    return request_auto_hdr || !nvidia_adapter ? provider_e::auto_hdr : provider_e::rtx;
+  }
+
+  constexpr const char *provider_name(provider_e provider) {
+    return provider == provider_e::auto_hdr ? "Auto HDR" : "RTX HDR";
+  }
+
   enum class profile_source_e { none, application, global, config };
 
   struct profile_values_t {

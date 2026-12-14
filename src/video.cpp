@@ -3972,7 +3972,7 @@ namespace video {
       last_hdr_info,
       std::make_unique<hdr_info_raw_t>(true, metadata)
     );
-    BOOST_LOG(info) << "RTX HDR: updated live HDR10 metadata to peak " << peak_nits << " nits; forcing IDR.";
+    BOOST_LOG(info) << "HDR conversion: updated live HDR10 metadata to peak " << peak_nits << " nits; forcing IDR.";
     return true;
   }
 #endif
@@ -5874,7 +5874,7 @@ namespace video {
           // SDR source + TrueHDR: report the conversion's target peak, not the capture panel's.
           result->hdr_metadata = synthesize_rtx_hdr_metadata(config.rtx_hdr_peak_nits);
           result->hdr_metadata_valid = true;
-          BOOST_LOG(info) << "RTX HDR: synthesized HDR10 metadata (peak " << result->hdr_metadata.maxDisplayLuminance << " nits) for SDR source";
+          BOOST_LOG(info) << "HDR conversion: synthesized HDR10 metadata (peak " << result->hdr_metadata.maxDisplayLuminance << " nits) for SDR source";
         } else
 #endif
         if (display_is_hdr && disp.get_hdr_metadata(result->hdr_metadata)) {

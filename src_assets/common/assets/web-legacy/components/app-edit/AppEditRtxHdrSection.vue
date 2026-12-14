@@ -5,17 +5,25 @@
     <div class="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
       <div class="space-y-1">
         <h3 class="text-base font-semibold text-dark dark:text-light">
-          {{ $t('config.rtx_hdr') }}
+          {{ $t(linux ? 'config.rtx_hdr' : 'config.hdr_conversion') }}
         </h3>
         <p class="text-[12px] leading-relaxed opacity-70">
-          {{ $t('config.rtx_hdr_intro') }}
+          {{ $t(linux ? 'config.rtx_hdr_intro' : 'config.hdr_conversion_intro') }}
         </p>
-        <a v-if="linux" href="/v2/integrations#integration-rtx-hdr" target="_blank" rel="noopener noreferrer">
+        <a
+          v-if="linux"
+          href="/v2/integrations#integration-rtx-hdr"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
           {{ $t('config.rtx_hdr_setup') }} →
         </a>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <n-tag v-if="rtxHdrEnabled" size="small" type="primary">{{
+      <div
+        v-if="(linux && rtxHdrEnabled) || liveStatus !== 'idle'"
+        class="flex flex-wrap items-center gap-2"
+      >
+        <n-tag v-if="linux && rtxHdrEnabled" size="small" type="primary">{{
           $t('_common.enabled')
         }}</n-tag>
         <n-tag v-if="liveStatus !== 'idle'" size="small" :type="liveStatusTagType">
@@ -25,10 +33,37 @@
     </div>
 
     <n-alert v-if="liveStatus === 'error'" type="error" size="small" :bordered="false">
-      {{ liveError || $t('apps.rtx_hdr_live_update_failed') }}
+      {{ liveError || $t('config.hdr_conversion_failed') }}
     </n-alert>
 
-    <label :class="cardClass(rtxHdrEnabled)">
+    <fieldset v-if="!linux" class="min-w-0 space-y-2">
+      <legend class="sr-only">{{ t('config.hdr_conversion') }}</legend>
+      <div
+        class="grid grid-cols-1 gap-2"
+        :class="choices.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'"
+      >
+        <label
+          v-for="choice in choices"
+          :key="choice.mode"
+          :class="cardClass(selected === choice.mode)"
+        >
+          <input
+            v-model="selected"
+            class="mt-1 shrink-0 accent-primary"
+            type="radio"
+            name="app-hdr-mode"
+            :aria-label="choice.label"
+            :value="choice.mode"
+          />
+          <span class="min-w-0 space-y-1">
+            <strong class="block text-sm font-semibold">{{ choice.label }}</strong>
+            <span class="block text-xs opacity-75">{{ choice.description }}</span>
+          </span>
+        </label>
+      </div>
+      <p v-if="!autoHdrSupported" class="text-xs">{{ t('config.hdr_conversion_unavailable') }}</p>
+    </fieldset>
+    <label v-else :class="cardClass(rtxHdrEnabled)">
       <n-switch v-model:value="rtxHdrEnabled" />
       <div class="min-w-0 space-y-1">
         <div class="text-sm font-semibold leading-snug">{{ $t('config.rtx_hdr') }}</div>
@@ -38,15 +73,31 @@
       </div>
     </label>
 
-    <div v-if="rtxHdrEnabled" class="space-y-4">
+    <div v-if="rtxHdrEnabled && (!usingAutoHdr || autoHdrSupported)" class="space-y-4">
       <label :class="cardClass(form.rtxHdrValuesOverride)">
         <n-switch v-model:value="form.rtxHdrValuesOverride" />
         <div class="min-w-0 space-y-1">
           <div class="text-sm font-semibold leading-snug">
-            {{ $t('apps.overrides.title') }}
+            {{
+              $t(
+                linux
+                  ? 'apps.overrides.title'
+                  : usingAutoHdr
+                    ? 'config.hdr_conversion_override'
+                    : 'config.hdr_conversion_rtx_override',
+              )
+            }}
           </div>
           <p class="text-[12px] leading-relaxed opacity-70">
-            {{ $t('config.rtx_hdr_intro') }}
+            {{
+              $t(
+                linux
+                  ? 'config.rtx_hdr_intro'
+                  : usingAutoHdr
+                    ? 'config.hdr_conversion_inherit'
+                    : 'config.hdr_conversion_rtx_inherit',
+              )
+            }}
           </p>
         </div>
       </label>
@@ -56,21 +107,33 @@
           setting-key="rtx_hdr_peak_brightness"
           v-model="form.rtxHdrPeakBrightness"
           size="small"
-          :desc="t('config.rtx_hdr_peak_brightness_desc')"
+          :desc="
+            t(linux ? 'config.rtx_hdr_peak_brightness_desc' : 'config.hdr_conversion_peak_desc')
+          "
         />
         <ConfigFieldRenderer
+          v-if="!linux"
+          setting-key="rtx_hdr_sdr_brightness"
+          v-model="form.rtxHdrSdrBrightness"
+          size="small"
+          :desc="t('config.hdr_conversion_sdr_desc')"
+        />
+        <ConfigFieldRenderer
+          v-if="!usingAutoHdr"
           setting-key="rtx_hdr_middle_gray"
           v-model="form.rtxHdrMiddleGray"
           size="small"
           :desc="t('config.rtx_hdr_middle_gray_desc')"
         />
         <ConfigFieldRenderer
+          v-if="!usingAutoHdr"
           setting-key="rtx_hdr_contrast"
           v-model="form.rtxHdrContrast"
           size="small"
           :desc="t('config.rtx_hdr_contrast_desc')"
         />
         <ConfigFieldRenderer
+          v-if="!usingAutoHdr"
           setting-key="rtx_hdr_saturation"
           v-model="form.rtxHdrSaturation"
           size="small"
@@ -78,6 +141,7 @@
         />
       </div>
     </div>
+    <p v-if="!linux" class="text-xs opacity-75">{{ t('config.hdr_conversion_live') }}</p>
   </section>
 </template>
 
@@ -86,7 +150,7 @@ import ConfigFieldRenderer from '@/ConfigFieldRenderer.vue';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { NAlert, NSwitch, NTag } from 'naive-ui';
-import type { AppForm } from './types';
+import type { AppForm, RtxHdrMode } from './types';
 
 const form = defineModel<AppForm>('form', { required: true });
 const props = withDefaults(
@@ -94,6 +158,8 @@ const props = withDefaults(
     liveStatus?: 'idle' | 'queued' | 'applying' | 'applied' | 'error';
     liveError?: string;
     linux?: boolean;
+    nvidia: boolean;
+    autoHdrSupported: boolean;
   }>(),
   {
     liveStatus: 'idle',
@@ -103,8 +169,48 @@ const props = withDefaults(
 );
 const { t } = useI18n();
 
+const selected = computed<RtxHdrMode>({
+  get: () =>
+    !props.linux && !props.nvidia && form.value.rtxHdrMode === 'enabled'
+      ? 'auto_hdr'
+      : form.value.rtxHdrMode,
+  set: (value) => {
+    form.value.rtxHdrMode = value;
+  },
+});
+const usingAutoHdr = computed(() => selected.value === 'auto_hdr');
+const choices = computed(() => {
+  const options: { mode: RtxHdrMode; label: string; description: string }[] = [
+    {
+      mode: 'inherit',
+      label: t('config.hdr_conversion_default'),
+      description: t('config.hdr_conversion_default_desc'),
+    },
+    {
+      mode: 'disabled',
+      label: t('config.hdr_conversion_off'),
+      description: t('config.hdr_conversion_off_desc'),
+    },
+  ];
+  if (props.autoHdrSupported) {
+    options.push({
+      mode: 'auto_hdr',
+      label: t('config.hdr_conversion_auto'),
+      description: t('config.hdr_conversion_auto_desc'),
+    });
+  }
+  if (props.nvidia) {
+    options.push({
+      mode: 'enabled',
+      label: t('config.rtx_hdr'),
+      description: t('config.hdr_conversion_rtx_desc'),
+    });
+  }
+  return options;
+});
+
 const rtxHdrEnabled = computed({
-  get: () => form.value.rtxHdrMode === 'enabled',
+  get: () => usingAutoHdr.value || selected.value === 'enabled',
   set: (enabled: boolean) => {
     form.value.rtxHdrMode = enabled ? 'enabled' : 'disabled';
     if (!enabled) {
@@ -120,7 +226,7 @@ const liveStatusLabel = computed(() => {
     case 'applying':
       return t('_common.loading');
     case 'applied':
-      return t('_common.success');
+      return t('config.hdr_conversion_applied');
     case 'error':
       return t('_common.error');
     default:
@@ -146,7 +252,7 @@ function cardClass(active: boolean): string[] {
   return [
     'flex cursor-pointer items-start gap-3 rounded-xl border px-3 py-3 transition-colors',
     active
-      ? 'border-primary/35 bg-primary/10 text-primary'
+      ? 'border-primary/60 bg-primary/10 text-dark dark:text-light'
       : 'border-dark/10 bg-white/50 hover:border-primary/25 dark:border-light/10 dark:bg-white/5',
   ];
 }

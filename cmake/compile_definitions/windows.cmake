@@ -255,6 +255,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_base.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_output_monitor.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/hdr_converter.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/hdr_converter.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nv_truehdr.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nv_truehdr.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/rtx_hdr_policy.h"
@@ -342,6 +344,7 @@ list(PREPEND PLATFORM_LIBRARIES
         avrt
         cfgmgr32
         d3d11
+        bcrypt
         D3DCompiler
         dwmapi
         dxgi

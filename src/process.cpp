@@ -158,7 +158,8 @@ namespace proc {
     constexpr const char *ENV_LOSSLESS_LEGACY_AUTO_DETECT = "SUNSHINE_LOSSLESS_SCALING_LEGACY_AUTO_DETECT";
 
 #if defined(_WIN32) || defined(__linux__)
-    constexpr std::array<std::string_view, 6> RTX_HDR_LIVE_KEYS {
+    constexpr std::array<std::string_view, 7> RTX_HDR_LIVE_KEYS {
+      "hdr_provider"sv,
       "rtx_hdr"sv,
       "rtx_hdr_sdr_brightness"sv,
       "rtx_hdr_contrast"sv,
@@ -1859,7 +1860,7 @@ namespace proc {
       auto runtime = compute_lossless_runtime(_app, wants_lossless_framegen);
       if (rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
         runtime.hdr_enabled = false;
-        BOOST_LOG(info) << "Lossless Scaling: disabling HDR support because RTX HDR conversion is active.";
+        BOOST_LOG(info) << "Lossless Scaling: disabling HDR support because SDR to HDR conversion is active.";
       }
 #ifdef _WIN32
       bool has_launch_commands = !_app.cmd.empty() || !_app.detached.empty();

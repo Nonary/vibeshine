@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <d3d11.h>
+#include <wrl/client.h>
 
 namespace platf::rtx_hdr {
   namespace {
@@ -44,6 +46,15 @@ namespace platf::rtx_hdr {
           return;
         }
       }
+    }
+
+    bool is_nvidia_device(ID3D11Device *device) {
+      Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+      DXGI_ADAPTER_DESC desc {};
+      return device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) &&
+             SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)) &&
+             desc.VendorId == 0x10de;
     }
 
     runtime_values_t config_runtime_values() {
@@ -140,6 +151,8 @@ namespace platf::rtx_hdr {
 
     std::optional<RECT> latest_capture_rect;
     frame_state_t cached_frame_state;
+    std::optional<bool> nvidia_adapter;
+    provider_e provider {provider_e::rtx};
     std::optional<resolved_profile_t> last_successful_profile;
     std::uint64_t cached_live_settings_generation {live_settings_generation()};
 
@@ -241,7 +254,7 @@ namespace platf::rtx_hdr {
 
       if (foreground.source != state->cached_frame_state.foreground_source ||
           foreground.matches_active_app != state->cached_frame_state.foreground_matches) {
-        BOOST_LOG(debug) << "RTX HDR: foreground '" << foreground.source << "'"
+        BOOST_LOG(debug) << provider_name(state->provider) << ": foreground '" << foreground.source << "'"
                          << " matches=" << (foreground.matches_active_app ? "1" : "0")
                          << " fg_exe='" << foreground.foreground_exe << "'"
                          << " active='" << foreground.active_app_name << "'"
@@ -292,7 +305,8 @@ namespace platf::rtx_hdr {
           state->last_successful_profile && state->last_successful_profile->lookup_available;
       }
 
-      if (identity_changed || now >= state->next_profile_refresh) {
+      // Auto HDR always uses the app/client/host values, never NVIDIA DRS profiles.
+      if (state->provider == provider_e::rtx && (identity_changed || now >= state->next_profile_refresh)) {
         enqueue_profile_lookup_locked(*state, key, executable, state->current_generation, now);
       }
     }
@@ -465,17 +479,30 @@ namespace platf::rtx_hdr {
     };
   }
 
-  frame_state_t runtime_t::update_for_frame(const std::optional<RECT> &capture_rect) {
+  frame_state_t runtime_t::update_for_frame(const std::optional<RECT> &capture_rect, ID3D11Device *device) {
     frame_state_t frame;
     {
       std::scoped_lock lk(state->mutex);
       state->latest_capture_rect = capture_rect;
       const auto settings_generation = live_settings_generation();
-      if (state->cached_live_settings_generation != settings_generation) {
+      if (!state->nvidia_adapter || state->cached_live_settings_generation != settings_generation) {
+        if (!state->nvidia_adapter) {
+          state->nvidia_adapter = is_nvidia_device(device);
+        }
+        const auto selected = select_provider(config::video.rtx_hdr.auto_hdr, *state->nvidia_adapter);
+        if (state->provider != selected) {
+          state->provider = selected;
+          ++state->current_generation;  // Discard any in-flight DRS result.
+          state->pending_profile_job.reset();
+          state->last_successful_profile.reset();
+          state->cached_frame_state.lookup_available = false;
+          state->next_profile_refresh = {};
+        }
         state->cached_live_settings_generation = settings_generation;
         recompute_live_settings_locked(*state);
       }
       frame = state->cached_frame_state;
+      frame.provider = state->provider;
     }
 
     publish_live_output_peak(frame.peak_brightness);

@@ -60,6 +60,7 @@
   #include "platform/linux/rtx_hdr_runtime.h"
 #endif
 #ifdef _WIN32
+  #include "src/platform/windows/hdr_converter.h"
   #include "src/platform/windows/image_convert.h"
 
 #endif
@@ -390,7 +391,7 @@ namespace confighttp {
     }
 
     bool is_rtx_hdr_live_key(std::string_view key) {
-      return key == "rtx_hdr" ||
+      return key == "rtx_hdr" || key == "hdr_provider" ||
              key == "rtx_hdr_sdr_brightness" ||
              key == "rtx_hdr_contrast" ||
              key == "rtx_hdr_saturation" ||
@@ -2992,6 +2993,7 @@ namespace confighttp {
       driver_metadata["active"] = nullptr;
     }
     output_tree["virtual_display_driver"] = std::move(driver_metadata);
+    output_tree["auto_hdr_supported"] = platf::dxgi::auto_hdr_supported();
     try {
       const auto gpus = platf::enumerate_gpus();
       if (!gpus.empty()) {

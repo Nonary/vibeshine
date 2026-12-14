@@ -137,7 +137,7 @@ namespace config {
       int rc_mode;  // 0=driver, 1=cqp, 2=cbr, 4=vbr
     } vk;
 
-    // NVIDIA TrueHDR (RTX HDR) SDR->HDR synthesis. Conversion is opt-in per app via
+    // SDR to HDR synthesis. Both Windows providers share the legacy rtx_hdr opt-in via
     // runtime overrides.
     // Tuning dials mirror the NVIDIA App RTX HDR overlay. Per-app overrides live in apps.json
     // (see proc::ctx_t).
@@ -149,6 +149,7 @@ namespace config {
       int saturation;  ///< -100..100 (overlay "Saturation", default 0 = neutral)
       int middle_gray;  ///< 10..100 (overlay "Middle Gray", default 50)
       int peak_brightness;  ///< 400..2000 nits (overlay "Peak Brightness", default 1000)
+      bool auto_hdr {false};  ///< Windows Auto HDR conversion. Existing NVIDIA configurations default to RTX HDR.
     } rtx_hdr;
 
     std::string capture;

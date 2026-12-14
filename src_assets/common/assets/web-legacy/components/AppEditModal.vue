@@ -360,7 +360,9 @@
           </div>
 
           <AppEditRtxHdrSection
-            v-if="(isWindows || isLinux) && hasNvidia && (!isLinux || rtxHdrSupported)"
+            v-if="isWindows || (isLinux && hasNvidia && rtxHdrSupported)"
+            :nvidia="hasNvidia"
+            :auto-hdr-supported="autoHdrSupported"
             v-model:form="form"
             :live-status="liveRtxHdrStatus"
             :live-error="liveRtxHdrError"
@@ -584,6 +586,7 @@ function fresh(): AppForm {
     rtxHdrValuesOverride: false,
     rtxHdrForceSdr: false,
     rtxHdrPeakBrightness: 1000,
+    rtxHdrSdrBrightness: 0,
     rtxHdrMiddleGray: 50,
     rtxHdrContrast: 0,
     rtxHdrSaturation: 0,
@@ -606,19 +609,20 @@ const APP_VIRTUAL_DISPLAY_LAYOUTS: AppVirtualDisplayLayout[] = [
 ];
 const RTX_HDR_OVERRIDE_KEYS = [
   'rtx_hdr',
+  'hdr_provider',
+  'rtx_hdr_sdr_brightness',
   'rtx_hdr_force_sdr',
   'rtx_hdr_peak_brightness',
   'rtx_hdr_middle_gray',
   'rtx_hdr_contrast',
   'rtx_hdr_saturation',
 ] as const;
-const RTX_HDR_LIVE_KEYS = [
-  'rtx_hdr',
-  'rtx_hdr_peak_brightness',
-  'rtx_hdr_middle_gray',
-  'rtx_hdr_contrast',
-  'rtx_hdr_saturation',
-] as const;
+// On Linux the generic override picker still owns SDR brightness.
+function appHdrKeys() {
+  return RTX_HDR_OVERRIDE_KEYS.filter(
+    (key) => isWindows.value || (key !== 'rtx_hdr_sdr_brightness' && key !== 'hdr_provider'),
+  );
+}
 const RTX_HDR_LIVE_DEBOUNCE_MS = 200;
 
 function clonePlainRecord(value: unknown): Record<string, unknown> {
@@ -651,21 +655,20 @@ function parseNumberOverride(value: unknown, fallback: number, min: number, max:
 
 function extractRtxHdrOverrides(overrides: Record<string, unknown>) {
   const rest = { ...overrides };
-  const hasRtxHdrOverride = RTX_HDR_OVERRIDE_KEYS.some((key) =>
-    Object.prototype.hasOwnProperty.call(rest, key),
+  const keys = appHdrKeys();
+  const present = keys.filter((key) => Object.prototype.hasOwnProperty.call(rest, key));
+  const hasRtxHdrOverride = present.length > 0;
+  const hasRtxHdrValueOverride = present.some(
+    (key) => key !== 'rtx_hdr' && key !== 'hdr_provider' && key !== 'rtx_hdr_force_sdr',
   );
-  const hasRtxHdrValueOverride = [
-    'rtx_hdr_peak_brightness',
-    'rtx_hdr_middle_gray',
-    'rtx_hdr_contrast',
-    'rtx_hdr_saturation',
-  ].some((key) => Object.prototype.hasOwnProperty.call(rest, key));
   const rawEnabled = rest['rtx_hdr'];
   let mode: RtxHdrMode = 'inherit';
   if (hasRtxHdrOverride) {
-    mode = parseBooleanOverride(rawEnabled, true) ? 'enabled' : 'disabled';
+    mode = !parseBooleanOverride(rawEnabled, true)
+      ? 'disabled'
+      : rest['hdr_provider'] === 'auto_hdr' ? 'auto_hdr' : 'enabled';
   }
-  for (const key of RTX_HDR_OVERRIDE_KEYS) {
+  for (const key of keys) {
     delete rest[key];
   }
 
@@ -674,6 +677,7 @@ function extractRtxHdrOverrides(overrides: Record<string, unknown>) {
     mode,
     valuesOverride: hasRtxHdrValueOverride,
     forceSdr: parseBooleanOverride(overrides['rtx_hdr_force_sdr'], false),
+    sdrBrightness: parseNumberOverride(overrides['rtx_hdr_sdr_brightness'], 0, 0, 100),
     peakBrightness: parseNumberOverride(overrides['rtx_hdr_peak_brightness'], 1000, 400, 2000),
     middleGray: parseNumberOverride(overrides['rtx_hdr_middle_gray'], 50, 10, 100),
     contrast: parseNumberOverride(overrides['rtx_hdr_contrast'], 0, -100, 100),
@@ -683,20 +687,10 @@ function extractRtxHdrOverrides(overrides: Record<string, unknown>) {
 
 function buildConfigOverridesPayload(f: AppForm): Record<string, unknown> {
   const overrides = clonePlainRecord(f.configOverrides);
-  for (const key of RTX_HDR_OVERRIDE_KEYS) {
+  for (const key of appHdrKeys()) {
     delete overrides[key];
   }
-  if (f.rtxHdrMode === 'enabled') {
-    overrides['rtx_hdr'] = true;
-    if (f.rtxHdrValuesOverride) {
-      overrides['rtx_hdr_peak_brightness'] = f.rtxHdrPeakBrightness;
-      overrides['rtx_hdr_middle_gray'] = f.rtxHdrMiddleGray;
-      overrides['rtx_hdr_contrast'] = f.rtxHdrContrast;
-      overrides['rtx_hdr_saturation'] = f.rtxHdrSaturation;
-    }
-  } else if (f.rtxHdrMode === 'disabled') {
-    overrides['rtx_hdr'] = false;
-  }
+  Object.assign(overrides, buildRtxHdrLiveOverridesPayload(f));
   return Object.fromEntries(
     Object.entries(overrides).filter(
       ([key, value]) =>
@@ -705,7 +699,23 @@ function buildConfigOverridesPayload(f: AppForm): Record<string, unknown> {
   );
 }
 
+function hdrFormKey(f: AppForm): string {
+  return JSON.stringify([
+    f.rtxHdrMode,
+    f.rtxHdrValuesOverride,
+    f.rtxHdrPeakBrightness,
+    f.rtxHdrSdrBrightness,
+    f.rtxHdrMiddleGray,
+    f.rtxHdrContrast,
+    f.rtxHdrSaturation,
+  ]);
+}
+
 function buildRtxHdrLiveOverridesPayload(f: AppForm): Record<string, unknown> {
+  // Preserve sparse overrides and the saved provider when the GPU changes.
+  if (isWindows.value && hdrFormKey(f) === originalHdrFormKey) {
+    return clonePlainRecord(originalRtxHdrLiveOverrides.value);
+  }
   if (f.rtxHdrMode === 'inherit') {
     return {};
   }
@@ -715,11 +725,16 @@ function buildRtxHdrLiveOverridesPayload(f: AppForm): Record<string, unknown> {
   }
 
   const overrides: Record<string, unknown> = { rtx_hdr: true };
+  const autoHdr = isWindows.value && (!hasNvidia.value || f.rtxHdrMode === 'auto_hdr');
+  if (isWindows.value) overrides['hdr_provider'] = autoHdr ? 'auto_hdr' : 'rtx_hdr';
   if (f.rtxHdrValuesOverride) {
-    overrides.rtx_hdr_peak_brightness = f.rtxHdrPeakBrightness;
-    overrides.rtx_hdr_middle_gray = f.rtxHdrMiddleGray;
-    overrides.rtx_hdr_contrast = f.rtxHdrContrast;
-    overrides.rtx_hdr_saturation = f.rtxHdrSaturation;
+    overrides['rtx_hdr_peak_brightness'] = f.rtxHdrPeakBrightness;
+    if (isWindows.value) overrides['rtx_hdr_sdr_brightness'] = f.rtxHdrSdrBrightness;
+    if (!autoHdr) {
+      overrides['rtx_hdr_middle_gray'] = f.rtxHdrMiddleGray;
+      overrides['rtx_hdr_contrast'] = f.rtxHdrContrast;
+      overrides['rtx_hdr_saturation'] = f.rtxHdrSaturation;
+    }
   }
   return overrides;
 }
@@ -727,7 +742,8 @@ function buildRtxHdrLiveOverridesPayload(f: AppForm): Record<string, unknown> {
 function extractRtxHdrLiveOverrides(src?: ServerApp | null): Record<string, unknown> {
   const rawConfigOverrides = clonePlainRecord((src as any)?.['config-overrides']);
   const result: Record<string, unknown> = {};
-  for (const key of RTX_HDR_LIVE_KEYS) {
+  for (const key of appHdrKeys()) {
+    if (key === 'rtx_hdr_force_sdr') continue;
     if (Object.prototype.hasOwnProperty.call(rawConfigOverrides, key)) {
       result[key] = rawConfigOverrides[key];
     }
@@ -915,6 +931,7 @@ function fromServerApp(src?: ServerApp | null): AppForm {
     rtxHdrValuesOverride: rtxHdrOverrides.valuesOverride,
     rtxHdrForceSdr: rtxHdrOverrides.forceSdr,
     rtxHdrPeakBrightness: rtxHdrOverrides.peakBrightness,
+    rtxHdrSdrBrightness: rtxHdrOverrides.sdrBrightness,
     rtxHdrMiddleGray: rtxHdrOverrides.middleGray,
     rtxHdrContrast: rtxHdrOverrides.contrast,
     rtxHdrSaturation: rtxHdrOverrides.saturation,
@@ -1110,6 +1127,7 @@ type RtxHdrLiveStatus = 'idle' | 'queued' | 'applying' | 'applied' | 'error';
 const liveRtxHdrStatus = ref<RtxHdrLiveStatus>('idle');
 const liveRtxHdrError = ref('');
 let liveRtxHdrTimer: ReturnType<typeof setTimeout> | null = null;
+let originalHdrFormKey = '';
 let liveRtxHdrLastSentKey = '';
 let liveRtxHdrQueue: Promise<void> = Promise.resolve();
 let liveRtxHdrProgrammaticClose = false;
@@ -1130,6 +1148,7 @@ function clearLiveRtxHdrTimer() {
 }
 
 function primeLiveRtxHdrState() {
+  originalHdrFormKey = hdrFormKey(form.value);
   originalRtxHdrLiveOverrides.value = extractRtxHdrLiveOverrides(props.app ?? undefined);
   liveRtxHdrLastSentKey = currentRtxHdrLiveKey();
   liveRtxHdrStatus.value = 'idle';
@@ -1165,13 +1184,13 @@ async function postRtxHdrLiveOverrides(
     const errorMessage =
       typeof responseData?.error === 'string'
         ? responseData.error
-        : `Live RTX HDR update failed with HTTP ${response.status}.`;
+        : `Live HDR update failed with HTTP ${response.status}.`;
     liveRtxHdrStatus.value = 'error';
     liveRtxHdrError.value = errorMessage;
     throw new Error(errorMessage);
   }
   liveRtxHdrLastSentKey = key;
-  liveRtxHdrStatus.value = 'applied';
+  liveRtxHdrStatus.value = responseData?.applied === false ? 'idle' : 'applied';
 }
 
 function enqueueRtxHdrLivePost(overrides: Record<string, unknown>, key: string): Promise<void> {
@@ -1183,7 +1202,7 @@ function enqueueRtxHdrLivePost(overrides: Record<string, unknown>, key: string):
       liveRtxHdrError.value =
         error instanceof Error && error.message
           ? error.message
-          : t('apps.rtx_hdr_live_update_failed');
+          : t('config.hdr_conversion_failed');
     });
   return liveRtxHdrQueue;
 }
@@ -1908,6 +1927,7 @@ const isWindows = computed(
 const isLinux = computed(() => configStore.metadata?.platform?.toLowerCase() === 'linux');
 // Linux runs elevated commands as root through the machine service.
 const supportsElevation = computed(() => isWindows.value || isLinux.value);
+const autoHdrSupported = computed(() => configStore.metadata?.auto_hdr_supported !== false);
 const rtxHdrSupported = computed(() => (configStore.metadata as any)?.rtx_hdr_supported === true);
 const gpuList = computed(() => {
   const raw = (configStore.metadata as any)?.gpus;
@@ -1921,7 +1941,7 @@ const hasNvidia = computed(() => {
       (gpu: any) => Number(gpu?.vendor_id ?? gpu?.vendorId ?? 0) === 0x10de,
     );
   }
-  return true;
+  return !isWindows.value;
 });
 const captureMethod = computed(() => (configStore.config as any)?.capture ?? '');
 const globalOutputName = computed(() => {
@@ -2277,14 +2297,7 @@ watch(open, (o) => {
 });
 
 watch(
-  () => [
-    form.value.rtxHdrMode,
-    form.value.rtxHdrValuesOverride,
-    form.value.rtxHdrPeakBrightness,
-    form.value.rtxHdrMiddleGray,
-    form.value.rtxHdrContrast,
-    form.value.rtxHdrSaturation,
-  ],
+  () => hdrFormKey(form.value),
   () => scheduleRtxHdrLiveUpdate(),
 );
 

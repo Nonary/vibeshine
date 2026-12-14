@@ -5411,15 +5411,21 @@ Sets the real-time statistics polling interval in milliseconds. Lower values ref
 
 ### rtx_hdr
 
-Enables RTX HDR processing when the active NVIDIA environment supports it.
+An app or client override of `true` enables SDR-to-HDR conversion for HDR streams. The source display stays in SDR. SDR streams bypass conversion. In the Windows app editor, choose **HDR conversion** to set the provider, choose **Off** to disable conversion, or choose **Default** to follow the client.
+
+### hdr_provider
+
+On Windows, set `hdr_provider` alongside `rtx_hdr = true` in the app or client overrides. Choose `auto_hdr` for Auto HDR or `rtx_hdr` for NVIDIA RTX HDR. Existing configurations without a provider keep RTX HDR on NVIDIA. Other adapters use Auto HDR.
+
+Auto HDR applies the local Windows tone mapping to captured SDR game frames, including frames from a virtual display. It leaves the Windows Auto HDR switch and game settings alone. Availability depends on the Windows build and the conversion device's D3D11 capabilities. If the transform is unavailable, the stream uses neutral SDR-to-PQ mapping. Both providers share the brightness controls. Only RTX HDR uses contrast, saturation and middle gray.
 
 ### rtx_hdr_force_sdr
 
-Forces the source display to remain SDR while RTX HDR performs the SDR-to-HDR conversion.
+Legacy compatibility setting. Both providers keep the source display in SDR automatically.
 
 ### rtx_hdr_sdr_brightness
 
-Sets the RTX HDR SDR brightness control.
+Adjusts the brightness of desktop and other non-game frames during conversion. The range is 0 to 100, with 0 for neutral brightness.
 
 ### rtx_hdr_contrast
 
@@ -5435,7 +5441,7 @@ Sets the RTX HDR middle-gray control.
 
 ### rtx_hdr_peak_brightness
 
-Sets the RTX HDR peak-brightness control.
+Sets the target peak brightness of the HDR client display in nits for both providers. The range is 400 to 2000 and the default is 1000.
 
 ### session_history_enabled
 

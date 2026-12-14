@@ -33,6 +33,16 @@ namespace {
   }
 }
 
+TEST(HdrConversion, ExistingNvidiaAppsKeepRtxUnlessAutoHdrIsSelected) {
+  EXPECT_EQ(select_provider(false, true), provider_e::rtx);
+  EXPECT_EQ(select_provider(true, true), provider_e::auto_hdr);
+}
+
+TEST(HdrConversion, NonNvidiaAdaptersAlwaysUseAutoHdr) {
+  EXPECT_EQ(select_provider(false, false), provider_e::auto_hdr);
+  EXPECT_EQ(select_provider(true, false), provider_e::auto_hdr);
+}
+
 TEST(RtxHdrProfileResolution, ApplicationProfileSettingsDoNotActivateConversion) { EXPECT_FALSE(policy::materialize(application_profile(), config_values(), {}).enabled); }
 TEST(RtxHdrProfileResolution, EmptyApplicationProfileDoesNotActivateConversion) { EXPECT_FALSE(policy::materialize({}, config_values(), {}).enabled); }
 TEST(RtxHdrProfileResolution, AppOverrideInheritsGlobalAndApplicationProfileDials) { resolved_profile_t p; p.global.contrast = 95; p.global.saturation = 105; auto v = policy::materialize(p, config_values(), {true}); EXPECT_EQ(v.contrast, 95); p.application.contrast = 140; EXPECT_EQ(policy::materialize(p, config_values(), {true}).contrast, 140); }

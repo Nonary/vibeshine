@@ -21,6 +21,8 @@ export interface HostMetadata extends ReadinessMetadata {
   prerelease?: string;
   channel?: 'stable' | 'nightly' | 'prerelease' | 'legacy';
   rtx_hdr_supported?: boolean;
+  auto_hdr_supported?: boolean;
+  has_nvidia_gpu?: boolean;
   windows_build_number?: number;
   windows_major_version?: number;
   platform?: string;

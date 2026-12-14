@@ -1843,6 +1843,11 @@ namespace config {
     int_f(vars, "vk_rc_mode", video.vk.rc_mode);
 
     bool_f(vars, "rtx_hdr", video.rtx_hdr.enabled);
+#ifdef _WIN32
+    generic_f(vars, "hdr_provider", video.rtx_hdr.auto_hdr, [](std::string_view name) {
+      return name == "auto_hdr";
+    });
+#endif
     bool_f(vars, "rtx_hdr_force_sdr", video.rtx_hdr.force_sdr);
     int_between_f(vars, "rtx_hdr_sdr_brightness", video.rtx_hdr.sdr_brightness, {0, 100});
     int_between_f(vars, "rtx_hdr_contrast", video.rtx_hdr.contrast, {-100, 100});
@@ -2619,7 +2624,7 @@ namespace config {
 
 #ifdef _WIN32
     bool is_rtx_hdr_live_key(std::string_view key) {
-      return key == "rtx_hdr" ||
+      return key == "rtx_hdr" || key == "hdr_provider" ||
              key == "rtx_hdr_sdr_brightness" ||
              key == "rtx_hdr_contrast" ||
              key == "rtx_hdr_saturation" ||
@@ -2631,7 +2636,7 @@ namespace config {
       const std::unordered_map<std::string, std::string> &before,
       const std::unordered_map<std::string, std::string> &after
     ) {
-      for (const auto key : {"rtx_hdr"sv, "rtx_hdr_sdr_brightness"sv, "rtx_hdr_contrast"sv, "rtx_hdr_saturation"sv, "rtx_hdr_middle_gray"sv, "rtx_hdr_peak_brightness"sv}) {
+      for (const auto key : {"rtx_hdr"sv, "hdr_provider"sv, "rtx_hdr_sdr_brightness"sv, "rtx_hdr_contrast"sv, "rtx_hdr_saturation"sv, "rtx_hdr_middle_gray"sv, "rtx_hdr_peak_brightness"sv}) {
         const auto before_it = before.find(std::string(key));
         const auto after_it = after.find(std::string(key));
         if (before_it == before.end() && after_it == after.end()) {
@@ -2774,6 +2779,9 @@ namespace config {
         "vk_tune",
         "vk_rc_mode",
         "rtx_hdr",
+#ifdef _WIN32
+        "hdr_provider",
+#endif
         "rtx_hdr_force_sdr",
         "rtx_hdr_sdr_brightness",
         "rtx_hdr_contrast",
@@ -3254,6 +3262,7 @@ namespace config {
       const auto prev_dd_snapshot_exclude_devices = video.dd.snapshot_exclude_devices;
       const auto prev_dd_dummy_plug = video.dd.wa.dummy_plug_hdr10;
 #ifdef _WIN32
+      const auto prev_auto_hdr = video.rtx_hdr.auto_hdr;
       const auto prev_rtx_hdr_enabled = video.rtx_hdr.enabled;
       const auto prev_rtx_hdr_sdr_brightness = video.rtx_hdr.sdr_brightness;
       const auto prev_rtx_hdr_contrast = video.rtx_hdr.contrast;
@@ -3298,6 +3307,7 @@ namespace config {
 #ifdef _WIN32
         const bool rtx_hdr_live_changed =
           prev_rtx_hdr_enabled != video.rtx_hdr.enabled ||
+          prev_auto_hdr != video.rtx_hdr.auto_hdr ||
           prev_rtx_hdr_sdr_brightness != video.rtx_hdr.sdr_brightness ||
           prev_rtx_hdr_contrast != video.rtx_hdr.contrast ||
           prev_rtx_hdr_saturation != video.rtx_hdr.saturation ||

@@ -339,6 +339,18 @@ const categoryDescription = computed(() =>
     : t(`ui.settings.categories.${category.value.id}.description`),
 );
 
+const hasNvidia = computed(() => hostMetadata.value.has_nvidia_gpu ??
+  hostMetadata.value.gpus?.some((gpu) => Number(gpu.vendor_id) === 0x10de) ?? false);
+
+function conversionField(field: SettingsField): SettingsField | null {
+  if (!isWindowsHost.value || !field.key.startsWith('rtx_hdr')) return field;
+  // Enabling a provider belongs to an app. Peak and desktop brightness apply to both.
+  if (field.key === 'rtx_hdr' || field.key === 'rtx_hdr_force_sdr') return null;
+  const shared = field.key === 'rtx_hdr_peak_brightness' || field.key === 'rtx_hdr_sdr_brightness';
+  if (!shared && !hasNvidia.value) return null;
+  return { ...field, encoderFamily: undefined };
+}
+
 const filteredGroups = computed(() => {
   const query = search.value.trim().toLocaleLowerCase(locale.value);
   const categories = query ? settingsCategories : [category.value];
@@ -355,8 +367,9 @@ const filteredGroups = computed(() => {
         ...group,
         categoryId: settingsCategory.id,
         fields: group.fields
-          .map((field) => fieldForPlatform(field, hostPlatform.value))
-          .filter((field) => {
+          .map((field) => conversionField(fieldForPlatform(field, hostPlatform.value)))
+          .filter((field): field is SettingsField => {
+            if (!field) return false;
             const matches =
               !query ||
               `${categoryLabel(settingsCategory.id)} ${groupTitle(group.id)} ${fieldLabel(field)} ${fieldDescription(field)} ${field.key}`
@@ -488,10 +501,12 @@ function categoryLabel(id: string): string {
 }
 
 function groupTitle(id: string): string {
+  if (id === 'video_rtx_hdr' && isWindowsHost.value) return t('config.hdr_conversion');
   return t(`ui.settings.groups.${id}.title`);
 }
 
 function groupDescription(id: string): string {
+  if (id === 'video_rtx_hdr' && isWindowsHost.value) return t('config.hdr_conversion_defaults');
   const platform = String(hostMetadata.value.platform ?? '').toLocaleLowerCase();
   const candidates = [
     platform.includes('windows') ? `ui.settings.groups.${id}.description_windows` : '',
@@ -504,6 +519,9 @@ function groupDescription(id: string): string {
 }
 
 function fieldLabel(field: SettingsField): string {
+  if (isWindowsHost.value && ['rtx_hdr_middle_gray', 'rtx_hdr_contrast', 'rtx_hdr_saturation'].includes(field.key)) {
+    return `${t('config.rtx_hdr')} · ${t(`config.${field.key}`)}`;
+  }
   const configKey = `config.${field.key}`;
   const key =
     field.labelKey ??
@@ -512,6 +530,8 @@ function fieldLabel(field: SettingsField): string {
 }
 
 function fieldDescription(field: SettingsField): string {
+  if (isWindowsHost.value && field.key === 'rtx_hdr_peak_brightness') return t('config.hdr_conversion_peak_desc');
+  if (isWindowsHost.value && field.key === 'rtx_hdr_sdr_brightness') return t('config.hdr_conversion_sdr_desc');
   if (field.key === 'system_tray' && machineHostTrayUnavailable.value)
     return t('config.system_tray_desc_machine_host');
   if (activeCategory.value === 'everyday' && !isSearching.value) {
