@@ -605,16 +605,6 @@ namespace {
     return result;
   }
 
-  std::uint64_t current_boot_ticks() {
-    const long ticks_per_sec = sysconf(_SC_CLK_TCK);
-    if (ticks_per_sec <= 0) return 0;
-    timespec boot {};
-    if (clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return 0;
-    return static_cast<std::uint64_t>(boot.tv_sec) * static_cast<std::uint64_t>(ticks_per_sec) +
-           static_cast<std::uint64_t>(boot.tv_nsec) *
-             static_cast<std::uint64_t>(ticks_per_sec) / 1000000000ULL;
-  }
-
   int lock_big_picture_state(const char *path) {
     const int state = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (state < 0) return -1;
@@ -685,7 +675,7 @@ namespace {
           }
         }
         if (close_games) {
-          const auto started_after_ticks = current_boot_ticks();
+          const auto started_after_ticks = platf::steam::lifecycle::current_boot_ticks();
           const auto baseline = big_picture_snapshot();
           if (!baseline) throw std::runtime_error("baseline unavailable");
           if (!started_after_ticks && !baseline->complete) {

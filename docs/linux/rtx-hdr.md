@@ -27,8 +27,8 @@ passes GPU buffers to native CUDA TrueHDR and converts its packed BT.2020/PQ
 output to the negotiated YUV planes. Explicit GPU ownership transfers and
 timeline semaphores order Vulkan and CUDA work without intermediate CPU
 waits (CPU fences remain the fallback when external semaphores are unavailable).
-Unchanged cursor and LUT textures are reused. Desktop/non-matching app fallback stays in
-the HDR stream, using SDR Brightness. The capture/encode GPU must be NVIDIA;
+Unchanged cursor and LUT textures are reused. Frames outside the selected scope
+stay in the HDR stream, using SDR Brightness. The capture/encode GPU must be NVIDIA;
 failed conversion ends the stream.
 
 App tuning overrides global values. Contrast and saturation use the UI's
@@ -47,17 +47,39 @@ or below 1000 and the SDR fallback bypass this pass. This covers both NVENC
 paths and PyroWave; metadata alone cannot correct the pixel values. See the
 [peak investigation](rtx-hdr-peak-investigation.md) for measurements and limits.
 
-On KDE, a bounded read-only helper observes the selected desktop's foreground
-window. Steam identity, Lutris catalog ownership, or a custom command's
-executable identifies the application. Desktop, unrelated windows, unknown or
-stale observations, and live-disabled conversion use a neutral SDR-to-PQ
-fallback with the SDR Brightness setting. Conversion remains opted into the
-HDR pipeline so it can resume without restarting the stream. Custom launchers
+## Desktop and game detection
+
+In either web interface, edit **Desktop**, enable **RTX HDR**, choose when to
+apply it, and save before launching Desktop with HDR enabled on the client.
+
+- **Detected games only** (default) uses KDE Plasma's KWin to check whether a
+  game started during this Desktop session has focus on the streamed display.
+  You can launch the game yourself, including through Steam, Proton or Lutris.
+  Switching away from the game pauses conversion. Games already running when
+  Desktop launched do not qualify.
+- **Always** converts the entire streamed display, including the desktop,
+  launchers and other apps. It does not require a foreground-window check.
+
+Detection uses the focused process's launch time, game environment markers and
+loaded libraries. It can miss games without recognizable markers. Fullscreen
+alone is not enough. A match enables conversion for the whole captured frame,
+not just the game window. Use **Always** for unrecognized games or desktops
+without KWin.
+
+Individually launched applications still match by Steam identity, Lutris
+catalog ownership or the configured command's executable. Custom launchers
 whose foreground executable differs from the configured command cannot be
-identified by this fallback matcher; prefer a Steam/Lutris catalog entry or
-the game's executable. This observer does not activate or unminimize windows
-and never runs on an encode thread. Linux has no NVIDIA App profile source;
-Vibeshine's saved app/client/global settings are authoritative.
+identified by this matcher; prefer a Steam/Lutris catalog entry or the game's
+executable. The bounded read-only observer never activates or unminimizes
+windows and never runs on an encode thread.
+
+When a required match is absent, unknown or stale, or conversion is disabled
+live, Vibeshine uses neutral SDR-to-PQ with the SDR Brightness setting. The
+HDR pipeline stays active so conversion can resume without restarting the
+stream. Linux has no NVIDIA App profile source; Vibeshine's saved
+app/client/global settings are authoritative.
+
+## Runtime and validation
 
 The downloaded runtime and its license files are stored in service-owned state,
 under `/var/lib/vibeshine/truehdr-runtime` for the machine host. Missing libraries, failed SDK startup or

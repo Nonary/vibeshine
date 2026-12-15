@@ -621,6 +621,9 @@ namespace platf {
 
     video::sunshine_colorspace_t colorspace;
     bool rtx_hdr_active = false;
+#ifdef __linux__
+    std::string rtx_hdr_output;  ///< KWin connector captured by this encoder.
+#endif
 
     virtual bool supports_rtx_hdr() const {
 #ifdef _WIN32

@@ -474,7 +474,7 @@ namespace cuda {
       if (rtx_hdr_active) {
         try {
           truehdr = std::make_unique<platf::linux_truehdr::gl_converter_t>(gl::ctx, *cdf, stream.get(), platf::rtx_hdr::runtime_path(), width, height);
-          foreground = std::make_unique<platf::rtx_hdr::foreground_t>();
+          foreground = std::make_unique<platf::rtx_hdr::foreground_t>(rtx_hdr_output);
         } catch (const std::exception &exception) {
           BOOST_LOG(error) << exception.what();
           return -1;
@@ -524,7 +524,7 @@ namespace cuda {
       if (truehdr) {
         try {
           const auto settings = platf::rtx_hdr::frame_settings();
-          sws.loaded_texture = truehdr->convert(sws.loaded_texture, sws.output_lut[0], settings->enabled && foreground->matches(), settings->sdr_brightness, settings->values);
+          sws.loaded_texture = truehdr->convert(sws.loaded_texture, sws.output_lut[0], foreground->matches(*settings), settings->sdr_brightness, settings->values);
           sws.apply_output_lut({}, 0);
         } catch (const std::exception &exception) {
           BOOST_LOG(error) << exception.what();
@@ -760,7 +760,7 @@ namespace cuda {
       if (rtx_hdr_active) {
         try {
           truehdr = std::make_unique<platf::linux_truehdr::gl_converter_t>(gl::ctx, *cdf, stream, platf::rtx_hdr::runtime_path(), width, height);
-          foreground = std::make_unique<platf::rtx_hdr::foreground_t>();
+          foreground = std::make_unique<platf::rtx_hdr::foreground_t>(rtx_hdr_output);
         } catch (const std::exception &exception) {
           BOOST_LOG(error) << exception.what();
           return false;
@@ -856,7 +856,7 @@ namespace cuda {
       if (truehdr) {
         try {
           const auto settings = platf::rtx_hdr::frame_settings();
-          sws.loaded_texture = truehdr->convert(sws.loaded_texture, sws.output_lut[0], settings->enabled && foreground->matches(), settings->sdr_brightness, settings->values);
+          sws.loaded_texture = truehdr->convert(sws.loaded_texture, sws.output_lut[0], foreground->matches(*settings), settings->sdr_brightness, settings->values);
           sws.apply_output_lut({}, 0);
         } catch (const std::exception &exception) {
           BOOST_LOG(error) << exception.what();

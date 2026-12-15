@@ -98,6 +98,11 @@ namespace platf::steam::lifecycle {
   // Linux reads /proc and Windows uses the Toolhelp process snapshot API.
   // Other platforms provide an empty successful snapshot.
   std::optional<process_snapshot> snapshot_processes();
+#ifdef __linux__
+  // Linux boot ticks match /proc/<pid>/stat, including time spent suspended.
+  std::uint64_t current_boot_ticks();
+  std::optional<process_info> snapshot_process(process_id_t pid);
+#endif
 
   class tracker {
   public:

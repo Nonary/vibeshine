@@ -1329,6 +1329,9 @@ static bool managed_focus_arguments_are_safe(int argc, char **argv) {
 
 static bool rtx_hdr_foreground_arguments_are_safe(int argc, char **argv) {
   unsigned long id = 0;
+  // Desktop game detection takes a launch watermark and a connector, not a PID.
+  if (argc == 5 && !strcmp(argv[2], "game"))
+    return parse_number(argv[3], 1, ULONG_MAX, &id) && safe_identifier(argv[4]);
   if (argc != 4) return false;
   if (!strcmp(argv[2], "steam") || !strcmp(argv[2], "lutris"))
     return parse_number(argv[3], 1, !strcmp(argv[2], "steam") ? UINT32_MAX : LONG_MAX, &id);
@@ -1715,7 +1718,7 @@ static int execute_request(int argc, char **argv,
       // KWin must read a temporary script from the desktop runtime directory.
       // ProtectHome=read-only in this broker namespace prevents creating it;
       // observe through the same supervised user boundary as managed focus.
-      char *const arguments[] = {"/usr/libexec/vibeshine/vibeshine-app-focus", "--foreground", argv[2], argv[3], NULL};
+      char *const arguments[] = {"/usr/libexec/vibeshine/vibeshine-app-focus", "--foreground", argv[2], argv[3], argv[4], NULL};
       return exec_user_service(identity, NULL, arguments, false, false, 0, NULL);
     }
     case LUTRIS:

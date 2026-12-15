@@ -10,11 +10,12 @@ async function mockHost(
   trueHdrSupported = platform === 'linux' && nvidia,
   autoHdrSupported = true,
   overrides: Record<string, unknown> = { rtx_hdr: true, rtx_hdr_peak_brightness: 1000 },
+  cmd = '/usr/bin/game',
 ) {
   let app = {
     uuid,
     name,
-    cmd: '/usr/bin/game',
+    cmd,
     'config-overrides': overrides,
   };
   const live: Array<Record<string, any>> = [];
@@ -65,6 +66,49 @@ async function open(page: Page, ui: 'classic' | 'v2') {
 }
 
 for (const ui of ['classic', 'v2'] as const) {
+  for (const platform of ['linux', 'windows'] as const) {
+    test(`${ui} ${platform} Desktop RTX HDR defaults to detected games, previews both scopes and saves`, async ({ page }) => {
+      const { live, saved } = await mockHost(page, platform, true, true, true, {}, '');
+      await open(page, ui);
+      const games = page.getByRole('radio', { name: 'Detected games only' });
+      const always = page.getByRole('radio', { name: 'Always', exact: true });
+      await expect(games).toHaveCount(0);
+      if (platform === 'windows') await page.getByRole('radio', { name: 'RTX HDR', exact: true }).check();
+      else if (ui === 'v2') await page.getByText('Enable for this app', { exact: true }).click();
+      else await page.getByRole('heading', { name: 'RTX HDR', exact: true })
+        .locator('xpath=ancestor::section[1]').getByRole('switch').first().click();
+      await expect(games).toBeChecked();
+      const expected = (all: boolean) => ({
+        rtx_hdr: true, rtx_hdr_desktop_always: all,
+        ...(platform === 'windows' ? { hdr_provider: 'rtx_hdr' } : {}),
+      });
+      await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual(expected(false));
+      await page.getByText('Always', { exact: true }).click();
+      await expect(always).toBeChecked();
+      await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual(expected(true));
+      if (platform === 'windows') {
+        await expect(page.getByText(/Requires KDE Plasma/)).toHaveCount(0);
+        await page.getByRole('radio', { name: 'Auto HDR', exact: true }).check();
+        await expect(always).toHaveCount(0);
+        await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual({ rtx_hdr: true, hdr_provider: 'auto_hdr' });
+        await page.getByRole('radio', { name: 'RTX HDR', exact: true }).check();
+        await expect(always).toBeChecked();
+        await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual(expected(true));
+      }
+      await page.getByRole('button', { name: ui === 'v2' ? 'Save application' : /Save$/, exact: true })
+        .last().click();
+      await expect.poll(() => saved.at(-1)?.['config-overrides']).toEqual(expected(true));
+      await page.reload();
+      await open(page, ui);
+      await expect(always).toBeChecked();
+      await page.getByText('Detected games only', { exact: true }).click();
+      await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual(expected(false));
+      page.on('dialog', (dialog) => dialog.accept());
+      await page.getByRole('button', { name: 'Cancel', exact: true }).last().click();
+      await expect.poll(() => live.at(-1)?.['config-overrides']).toEqual(expected(true));
+    });
+  }
+
   test(`${ui} exposes Linux NVIDIA RTX HDR, sends live tuning and persists it`, async ({
     page,
   }) => {
@@ -77,6 +121,7 @@ for (const ui of ['classic', 'v2'] as const) {
             .locator('section')
             .filter({ has: page.getByRole('heading', { name: 'RTX HDR', exact: true }) });
     await expect(section).toBeVisible();
+    await expect(section.getByRole('radio', { name: 'Detected games only' })).toHaveCount(0);
     await expect(section.getByRole('link', { name: /Check RTX HDR setup/ })).toHaveAttribute(
       'href',
       '/v2/integrations#integration-rtx-hdr',
@@ -153,6 +198,7 @@ for (const ui of ['classic', 'v2'] as const) {
       await expect(heading).toBeVisible();
       const radio = (name: string) => section.getByRole('radio', { name, exact: true });
       await expect(radio('RTX HDR')).toHaveCount(nvidia ? 1 : 0);
+      await expect(radio('Detected games only')).toHaveCount(0);
       await expect(radio(nvidia ? 'RTX HDR' : 'Auto HDR')).toBeChecked();
       await expect(section.getByText('Middle Gray', { exact: true })).toHaveCount(nvidia ? 1 : 0);
       await section.getByText('Off', { exact: true }).click();

@@ -89,10 +89,18 @@ std::cout<<"production Windows discovery/focus helpers with OS ports: passed\n";
 def linux_rtx_hdr_foreground(root, compiler):
     source = (root / 'packaging/linux/vibeshine-session-broker.c').read_text()
     route = block(source, 'case RTX_HDR_FOREGROUND:')
+    validation = '\n'.join(block(source, 'static bool ' + key + '(') for key in (
+        'parse_number', 'safe_text', 'safe_identifier', 'rtx_hdr_foreground_arguments_are_safe'))
     harness = r"""
 #include <cassert>
 #include <cstring>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cerrno>
+#include <cctype>
+#include <climits>
+VALIDATION
 struct session_identity {};
 static int user_calls=0, direct_calls=0;
 int execv(const char *, char *const[]) { ++direct_calls; return -1; }
@@ -102,8 +110,13 @@ int exec_user_service(const session_identity *identity, const char *directory,
   assert(stream_environment_count == 0 && stream_environment == nullptr);
   assert(!std::strcmp(args[0],"/usr/libexec/vibeshine/vibeshine-app-focus"));
   assert(!std::strcmp(args[1],"--foreground"));
-  assert(!std::strcmp(args[2],"steam") && !std::strcmp(args[3],"2679460"));
-  assert(!args[4]); ++user_calls; return 37;
+  if (!user_calls) {
+    assert(!std::strcmp(args[2],"steam") && !std::strcmp(args[3],"2679460") && !args[4]);
+  } else {
+    assert(!std::strcmp(args[2],"game") && !std::strcmp(args[3],"101"));
+    assert(!std::strcmp(args[4],"Virtual-1") && !args[5]);
+  }
+  ++user_calls; return 37;
 }
 int route(const session_identity *identity, char **argv) {
   constexpr int RTX_HDR_FOREGROUND=1;
@@ -115,9 +128,17 @@ int main() {
   char a0[]="broker", a1[]="rtx-hdr-foreground", a2[]="steam", a3[]="2679460";
   char *args[]={a0,a1,a2,a3,nullptr};
   assert(route(&identity,args)==37);
-  assert(user_calls==1 && direct_calls==0);
+  char game[]="game", start[]="101", zero[]="0", output[]="Virtual-1", bad[]="bad/output";
+  char *query[]={a0,a1,game,start,output,nullptr};
+  assert(rtx_hdr_foreground_arguments_are_safe(4,args));
+  assert(!rtx_hdr_foreground_arguments_are_safe(4,query));
+  assert(rtx_hdr_foreground_arguments_are_safe(5,query));
+  assert(route(&identity,query)==37);
+  query[4]=bad; assert(!rtx_hdr_foreground_arguments_are_safe(5,query));
+  query[4]=output; query[3]=zero; assert(!rtx_hdr_foreground_arguments_are_safe(5,query));
+  assert(user_calls==2 && direct_calls==0);
 }
-""".replace('PRODUCTION', route)
+""".replace('PRODUCTION', route).replace('VALIDATION', validation)
     with tempfile.TemporaryDirectory(prefix='rtx-hdr-foreground-route-') as directory:
         directory = Path(directory)
         cpp = directory / 'route.cpp'
@@ -266,7 +287,7 @@ def main():
 const assert=require('assert'),vm=require('vm');
 const production=PRODUCTION;
 function run(windows,pids,activate,accept=()=>true,initial=null) {
- const workspace={windowList:()=>windows}; let active=initial;
+ const workspace={windowList:()=>windows,screens:[{}]}; let active=initial;
  Object.defineProperty(workspace,'activeWindow',{get:()=>active,set:w=>{if(accept(w))active=w;}});
  const context={workspace,pids,activate};vm.runInNewContext(production,context);
  return {result:JSON.parse(JSON.stringify(context.result)),active};
@@ -283,11 +304,17 @@ assert.deepStrictEqual(run([native,xwayland],[],[]).result.windows,[]);
 assert.deepStrictEqual(run([], [7],[]).result.windows,[]);
 let fallback=run([xwayland,native],[7,8],['8:xwayland-game','7:wayland-game'],w=>w===native);assert.strictEqual(fallback.active,native);assert.strictEqual(fallback.result.focused,true);
 // Read-only HDR observations must not unminimize or activate any window.
-native.minimized=false;
+native.minimized=false;native.output={name:'Virtual-1'};
 let observe=run([native,xwayland],[1],[],()=>{throw Error('read-only query attempted activation');},native);
 assert.strictEqual(observe.result.foreground_pid,7);assert.strictEqual(observe.active,native);
 assert.strictEqual(run([native],[1],[],()=>true,{pid:99,normalWindow:false}).result.foreground_pid,0);
 assert.strictEqual(run([native],[1],[],()=>true,{pid:7,normalWindow:true,minimized:true}).result.foreground_pid,0);
+assert.strictEqual(observe.result.foreground_output,'Virtual-1');
+assert.strictEqual(observe.result.single_output,true);
+assert.strictEqual(observe.result.foreground_fullscreen,false);
+for (const flags of [{hidden:true},{minimized:true},{skipTaskbar:true},{normalWindow:false}]) {
+ assert.strictEqual(run([native],[1],[],()=>true,{...native,...flags}).result.foreground_output,undefined);
+}
 console.log('production KWin script: passed');
 '''.replace('PRODUCTION', json.dumps(script))
     subprocess.run([args.node, '-e', js], check=True)

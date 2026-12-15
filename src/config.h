@@ -150,6 +150,7 @@ namespace config {
       int middle_gray;  ///< 10..100 (overlay "Middle Gray", default 50)
       int peak_brightness;  ///< 400..2000 nits (overlay "Peak Brightness", default 1000)
       bool auto_hdr {false};  ///< Windows Auto HDR conversion. Existing NVIDIA configurations default to RTX HDR.
+      bool desktop_always {false};  ///< Desktop: convert every frame instead of detecting foreground games.
     } rtx_hdr;
 
     std::string capture;

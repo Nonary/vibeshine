@@ -137,6 +137,7 @@ interface EditorForm {
   losslessProfileExtras: Record<LosslessProfileKey, Record<string, unknown>>;
   losslessScalingLaunchDelay: string;
   rtxHdrMode: RtxHdrMode;
+  rtxHdrDesktopAlways: boolean;
   rtxHdrValuesOverride: boolean;
   rtxHdrSdrBrightness: number;
   rtxHdrPeakBrightness: number;
@@ -280,6 +281,7 @@ interface VirtualDisplayResolution {
 interface RtxHdrOverrideState {
   rest: Record<string, unknown>;
   mode: RtxHdrMode;
+  desktopAlways: boolean;
   valuesOverride: boolean;
   sdrBrightness: number;
   peakBrightness: number;
@@ -295,6 +297,7 @@ type FrameGenRequirementStatus = 'pass' | 'configured' | 'warn' | 'fail' | 'unkn
 const RTX_HDR_OVERRIDE_KEYS = [
   'hdr_provider',
   'rtx_hdr',
+  'rtx_hdr_desktop_always',
   'rtx_hdr_sdr_brightness',
   'rtx_hdr_peak_brightness',
   'rtx_hdr_middle_gray',
@@ -657,11 +660,19 @@ const showRtxHdrSection = computed(
   () => isWindowsHost.value ||
     (isLinuxHost.value && hasNvidiaGpu.value && overrideMetadata.value.rtx_hdr_supported === true),
 );
+const desktopHdr = computed(() => (isLinuxHost.value || isWindowsHost.value) && !isRemoteMonitor.value &&
+  !sourceApp.value?.['playnite-fullscreen'] &&
+  !form.cmd.trim() && !form.detachedText.trim() && !isSteamLinked.value &&
+  !isLutrisLinked.value && !isPlayniteLinked.value);
 const hdrChoice = computed<RtxHdrMode>({
   get: () => isWindowsHost.value && !hasNvidiaGpu.value && form.rtxHdrMode === 'enabled'
     ? 'auto_hdr' : form.rtxHdrMode,
   set: (mode) => { form.rtxHdrMode = mode; },
 });
+const desktopHdrChoices = computed(() => [
+  { always: false, label: t('config.rtx_hdr_desktop_games'), description: t(isWindowsHost.value ? 'config.rtx_hdr_desktop_games_windows_desc' : 'config.rtx_hdr_desktop_games_desc') },
+  { always: true, label: t('config.rtx_hdr_desktop_always'), description: t('config.rtx_hdr_desktop_always_desc') },
+]);
 const usingAutoHdr = computed(() => hdrChoice.value === 'auto_hdr');
 const hdrEnabled = computed(() => usingAutoHdr.value || hdrChoice.value === 'enabled');
 const rtxHdrModeLabel = computed(() => {
@@ -859,6 +870,7 @@ function buildRtxHdrConfigOverrides(overrides: Record<string, unknown>): Record<
 function hdrFormKey(f: EditorForm): string {
   return JSON.stringify([
     f.rtxHdrMode,
+    f.rtxHdrDesktopAlways,
     f.rtxHdrValuesOverride,
     f.rtxHdrSdrBrightness,
     f.rtxHdrPeakBrightness,
@@ -877,6 +889,7 @@ function buildRtxHdrLiveOverridesPayload(): Record<string, unknown> {
   if (form.rtxHdrMode === 'disabled') return { rtx_hdr: false };
 
   const overrides: Record<string, unknown> = { rtx_hdr: true };
+  if (desktopHdr.value && !usingAutoHdr.value) overrides.rtx_hdr_desktop_always = form.rtxHdrDesktopAlways;
   if (isWindowsHost.value) overrides.hdr_provider = usingAutoHdr.value ? 'auto_hdr' : 'rtx_hdr';
   if (form.rtxHdrValuesOverride) {
     overrides.rtx_hdr_sdr_brightness = form.rtxHdrSdrBrightness;
@@ -1400,6 +1413,7 @@ function emptyForm(): EditorForm {
     losslessProfileExtras: { recommended: {}, custom: {} },
     losslessScalingLaunchDelay: '',
     rtxHdrMode: 'inherit',
+    rtxHdrDesktopAlways: false,
     rtxHdrValuesOverride: false,
     rtxHdrSdrBrightness: 0,
     rtxHdrPeakBrightness: 1000,
@@ -1661,9 +1675,9 @@ function parseNumberOverride(value: unknown, fallback: number, min: number, max:
 function extractRtxHdrOverrides(overrides: Record<string, unknown>): RtxHdrOverrideState {
   const rest = { ...overrides };
   const hasRtxHdrOverride = RTX_HDR_OVERRIDE_KEYS.some((key) =>
-    Object.prototype.hasOwnProperty.call(rest, key),
+    key !== 'rtx_hdr_desktop_always' && Object.prototype.hasOwnProperty.call(rest, key),
   );
-  const hasRtxHdrValueOverride = RTX_HDR_OVERRIDE_KEYS.filter((key) => key !== 'rtx_hdr' && key !== 'hdr_provider').some(
+  const hasRtxHdrValueOverride = RTX_HDR_OVERRIDE_KEYS.filter((key) => key !== 'rtx_hdr' && key !== 'rtx_hdr_desktop_always' && key !== 'hdr_provider').some(
     (key) => Object.prototype.hasOwnProperty.call(rest, key),
   );
   const mode: RtxHdrMode = !hasRtxHdrOverride
@@ -1682,6 +1696,7 @@ function extractRtxHdrOverrides(overrides: Record<string, unknown>): RtxHdrOverr
   return {
     rest,
     mode,
+    desktopAlways: parseBooleanOverride(overrides.rtx_hdr_desktop_always, false),
     valuesOverride: hasRtxHdrValueOverride,
     sdrBrightness,
     peakBrightness,
@@ -1852,6 +1867,7 @@ function hydrate(app: AppRecord): void {
     losslessProfileExtras: profileExtras,
     losslessScalingLaunchDelay: asNumberText(app['lossless-scaling-launch-delay']),
     rtxHdrMode: rtxHdrOverrides.mode,
+    rtxHdrDesktopAlways: rtxHdrOverrides.desktopAlways,
     rtxHdrValuesOverride: rtxHdrOverrides.valuesOverride,
     rtxHdrSdrBrightness: rtxHdrOverrides.sdrBrightness,
     rtxHdrPeakBrightness: rtxHdrOverrides.peakBrightness,
@@ -4097,6 +4113,28 @@ onBeforeUnmount(() => {
                 <span class="rtx-hdr__mode-copy">
                   <strong>{{ option.label }}</strong>
                   <span>{{ option.description }}</span>
+                </span>
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset v-if="desktopHdr && hdrChoice === 'enabled'" class="rtx-hdr__mode-fieldset">
+            <legend>{{ t('config.rtx_hdr_desktop_scope') }}</legend>
+            <div class="rtx-hdr__mode-grid rtx-hdr__mode-grid--four">
+              <label
+                v-for="choice in desktopHdrChoices"
+                :key="choice.label"
+                class="rtx-hdr__mode"
+                :class="{ 'rtx-hdr__mode--active': form.rtxHdrDesktopAlways === choice.always }"
+              >
+                <input v-model="form.rtxHdrDesktopAlways" name="app-hdr-scope" type="radio"
+                  :aria-label="choice.label" :value="choice.always" />
+                <span class="rtx-hdr__mode-icon" aria-hidden="true">
+                  <UiIcon :name="choice.always ? 'devices' : 'gamepad'" :size="18" />
+                </span>
+                <span class="rtx-hdr__mode-copy">
+                  <strong>{{ choice.label }}</strong>
+                  <span>{{ choice.description }}</span>
                 </span>
               </label>
             </div>

@@ -69,10 +69,10 @@ namespace pyrowave::host {
           }
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
           if (!foreground) {
-            foreground = std::make_unique<platf::rtx_hdr::foreground_t>();
+            foreground = std::make_unique<platf::rtx_hdr::foreground_t>(display->input_output_name);
           }
           const auto settings = platf::rtx_hdr::frame_settings();
-          source.truehdr_enabled = settings->enabled && foreground->matches();
+          source.truehdr_enabled = foreground->matches(*settings);
           source.sdr_brightness = settings->sdr_brightness;
           source.truehdr_settings = settings->values;
 #else

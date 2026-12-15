@@ -5862,6 +5862,9 @@ namespace video {
 #endif
       result->colorspace = colorspace;
       result->rtx_hdr_active = config.rtx_hdr_active;
+#if defined(__linux__) && defined(SUNSHINE_ENABLE_NV_TRUEHDR)
+      if (config.rtx_hdr_active) result->rtx_hdr_output = disp.input_output_name;
+#endif
 
       // Resolve the stream's HDR metadata once, here, so every consumer (control-channel
       // HDR mode message, mastering-display SEI) reports the same values. Never query the

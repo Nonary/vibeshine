@@ -392,6 +392,7 @@ namespace confighttp {
 
     bool is_rtx_hdr_live_key(std::string_view key) {
       return key == "rtx_hdr" || key == "hdr_provider" ||
+             key == "rtx_hdr_desktop_always" ||
              key == "rtx_hdr_sdr_brightness" ||
              key == "rtx_hdr_contrast" ||
              key == "rtx_hdr_saturation" ||

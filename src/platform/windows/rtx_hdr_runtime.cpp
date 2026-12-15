@@ -127,7 +127,7 @@ namespace platf::rtx_hdr {
 
   struct runtime_t::backend_t {
     std::function<std::chrono::steady_clock::time_point()> now;
-    std::function<platf::foreground_app::state_t(const std::optional<RECT> &capture_rect)> foreground_snapshot;
+    std::function<platf::foreground_app::state_t(const std::optional<RECT> &, provider_e, bool)> foreground_snapshot;
     std::function<resolved_profile_t(const std::string &executable)> resolve_profile;
     bool start_background_threads {true};
   };
@@ -153,6 +153,7 @@ namespace platf::rtx_hdr {
     frame_state_t cached_frame_state;
     std::optional<bool> nvidia_adapter;
     provider_e provider {provider_e::rtx};
+    bool desktop_always {false};
     std::optional<resolved_profile_t> last_successful_profile;
     std::uint64_t cached_live_settings_generation {live_settings_generation()};
 
@@ -174,7 +175,10 @@ namespace platf::rtx_hdr {
       backend.now = []() {
         return std::chrono::steady_clock::now();
       };
-      backend.foreground_snapshot = [](const std::optional<RECT> &capture_rect) {
+      backend.foreground_snapshot = [](const std::optional<RECT> &capture_rect, provider_e provider, bool desktop_always) {
+        if (provider == provider_e::rtx) {
+          if (auto desktop = foreground_app::desktop_rtx_snapshot(capture_rect, desktop_always)) return *desktop;
+        }
         return platf::game_activity::foreground_snapshot(capture_rect);
       };
       backend.resolve_profile = [](const std::string &executable) {
@@ -232,6 +236,8 @@ namespace platf::rtx_hdr {
     void poll_foreground_once(const std::shared_ptr<runtime_t::shared_state_t> &state) {
       runtime_t::backend_t backend;
       std::optional<RECT> capture_rect;
+      provider_e provider;
+      bool desktop_always;
       {
         std::scoped_lock lk(state->mutex);
         if (state->stopping) {
@@ -239,13 +245,15 @@ namespace platf::rtx_hdr {
         }
         backend = state->backend;
         capture_rect = state->latest_capture_rect;
+        provider = state->provider;
+        desktop_always = state->desktop_always;
       }
 
       const auto now = backend.now();
-      const auto foreground = backend.foreground_snapshot(capture_rect);
+      const auto foreground = backend.foreground_snapshot(capture_rect, provider, desktop_always);
 
       std::unique_lock lk(state->mutex);
-      if (state->stopping) {
+      if (state->stopping || state->provider != provider || state->desktop_always != desktop_always) {
         return;
       }
 
@@ -306,7 +314,7 @@ namespace platf::rtx_hdr {
       }
 
       // Auto HDR always uses the app/client/host values, never NVIDIA DRS profiles.
-      if (state->provider == provider_e::rtx && (identity_changed || now >= state->next_profile_refresh)) {
+      if (state->provider == provider_e::rtx && !executable.empty() && (identity_changed || now >= state->next_profile_refresh)) {
         enqueue_profile_lookup_locked(*state, key, executable, state->current_generation, now);
       }
     }
@@ -430,7 +438,9 @@ namespace platf::rtx_hdr {
   runtime_t::runtime_t(runtime_test_hooks_t hooks):
       runtime_t {backend_t {
         std::move(hooks.now),
-        std::move(hooks.foreground_snapshot),
+        [snapshot = std::move(hooks.foreground_snapshot)](const std::optional<RECT> &rect, provider_e, bool) {
+          return snapshot(rect);
+        },
         std::move(hooks.resolve_profile),
         hooks.start_background_threads,
       }} {
@@ -490,8 +500,13 @@ namespace platf::rtx_hdr {
           state->nvidia_adapter = is_nvidia_device(device);
         }
         const auto selected = select_provider(config::video.rtx_hdr.auto_hdr, *state->nvidia_adapter);
-        if (state->provider != selected) {
+        const bool always = selected == provider_e::rtx && config::video.rtx_hdr.desktop_always &&
+                            config::runtime_config_override_enabled("rtx_hdr_desktop_always");
+        if (state->provider != selected || state->desktop_always != always) {
           state->provider = selected;
+          state->desktop_always = always;
+          state->cached_frame_state = {};
+          state->current_identity_key.clear();
           ++state->current_generation;  // Discard any in-flight DRS result.
           state->pending_profile_job.reset();
           state->last_successful_profile.reset();

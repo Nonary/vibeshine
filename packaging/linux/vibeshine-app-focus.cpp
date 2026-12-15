@@ -2,6 +2,7 @@
 #include "src/lutris_integration.h"
 #include "src/managed_app_focus.h"
 #include "managed_app_focus_kwin.h"
+#include "desktop_game.h"
 #include "src/managed_app_focus_candidates.h"
 #include "src/steam_integration.h"
 #include "src/steam_process_tracker.h"
@@ -139,10 +140,28 @@ namespace {
     }
     return false;
   }
+
+  bool foreground_game(std::uint64_t pid, const nlohmann::json &window, const std::string &start, std::string_view output) {
+    if (!window.contains("foreground_output") ||
+        !desktop_game::on_capture(output, window.at("foreground_output").get<std::string>(), window.value("single_output", false))) return false;
+    std::uint64_t ticks = 0;
+    const auto parsed = std::from_chars(start.data(), start.data() + start.size(), ticks);
+    if (parsed.ec != std::errc {} || parsed.ptr != start.data() + start.size()) return false;
+    const auto process = platf::steam::lifecycle::snapshot_process(pid);
+    if (!process || !desktop_game::started_during_session(process->start_time_ticks, ticks) ||
+        platf::steam::lifecycle::is_protected_steam_process(*process)) return false;
+
+    const auto root = "/proc/" + std::to_string(pid);
+    std::ifstream env(root + "/environ", std::ios::binary);
+    if (desktop_game::game_environment(env)) return true;
+    std::ifstream maps(root + "/maps");
+    return desktop_game::game_libraries(maps, window.value("foreground_fullscreen", false));
+  }
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc == 4 && std::string_view(argv[1]) == "--foreground") {
+  const bool desktop_query = argc == 5 && std::string_view(argv[2]) == "game";
+  if ((argc == 4 || desktop_query) && std::string_view(argv[1]) == "--foreground") {
     // This is a read-only query in the selected desktop identity. The dummy
     // candidate cannot activate anything: the script gets no activation list.
     const std::string provider=argv[2], identity=argv[3];
@@ -150,7 +169,8 @@ int main(int argc, char **argv) {
     const auto observed=focus.apply({1});
     const auto pid=observed.is_object()?observed.value("foreground_pid",std::uint64_t{0}):0;
     bool matches=false;
-    if (pid && provider=="steam") matches=steam_identity(pid,identity);
+    if (pid && desktop_query) matches = foreground_game(pid, observed, identity, argv[4]);
+    else if (pid && provider=="steam") matches=steam_identity(pid,identity);
     else if (pid && provider=="executable") {
       std::error_code error;
       const auto executable=std::filesystem::read_symlink("/proc/"+std::to_string(pid)+"/exe",error);

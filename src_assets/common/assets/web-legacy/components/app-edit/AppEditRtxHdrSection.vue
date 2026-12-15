@@ -74,6 +74,20 @@
     </label>
 
     <div v-if="rtxHdrEnabled && (!usingAutoHdr || autoHdrSupported)" class="space-y-4">
+      <fieldset v-if="desktop && !usingAutoHdr" class="min-w-0 space-y-2">
+        <legend class="text-sm font-semibold">{{ t('config.rtx_hdr_desktop_scope') }}</legend>
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <label v-for="choice in desktopHdrChoices" :key="choice.label"
+            :class="cardClass(form.rtxHdrDesktopAlways === choice.always)">
+            <input v-model="form.rtxHdrDesktopAlways" type="radio" name="app-hdr-scope"
+              class="mt-1 shrink-0 accent-primary" :aria-label="choice.label" :value="choice.always" />
+            <span class="min-w-0 space-y-1">
+              <strong class="block text-sm font-semibold">{{ choice.label }}</strong>
+              <span class="block text-xs opacity-75">{{ choice.description }}</span>
+            </span>
+          </label>
+        </div>
+      </fieldset>
       <label :class="cardClass(form.rtxHdrValuesOverride)">
         <n-switch v-model:value="form.rtxHdrValuesOverride" />
         <div class="min-w-0 space-y-1">
@@ -158,6 +172,7 @@ const props = withDefaults(
     liveStatus?: 'idle' | 'queued' | 'applying' | 'applied' | 'error';
     liveError?: string;
     linux?: boolean;
+    desktop: boolean;
     nvidia: boolean;
     autoHdrSupported: boolean;
   }>(),
@@ -178,6 +193,10 @@ const selected = computed<RtxHdrMode>({
     form.value.rtxHdrMode = value;
   },
 });
+const desktopHdrChoices = computed(() => [
+  { always: false, label: t('config.rtx_hdr_desktop_games'), description: t(props.linux ? 'config.rtx_hdr_desktop_games_desc' : 'config.rtx_hdr_desktop_games_windows_desc') },
+  { always: true, label: t('config.rtx_hdr_desktop_always'), description: t('config.rtx_hdr_desktop_always_desc') },
+]);
 const usingAutoHdr = computed(() => selected.value === 'auto_hdr');
 const choices = computed(() => {
   const options: { mode: RtxHdrMode; label: string; description: string }[] = [

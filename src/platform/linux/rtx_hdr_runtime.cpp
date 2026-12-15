@@ -135,10 +135,12 @@ namespace platf::rtx_hdr {
     global_enabled.store(values.enabled);
     if (values.enabled) prepare_runtime_async();
     next->enabled = values.enabled && config::runtime_config_override_enabled("rtx_hdr");
+    next->desktop_always = values.desktop_always && config::runtime_config_override_enabled("rtx_hdr_desktop_always");
     next->sdr_brightness = std::clamp(values.sdr_brightness, 0, 100);
     next->values = {std::clamp(values.contrast + 100, 0, 200), std::clamp(values.saturation + 100, 0, 200), std::clamp(values.middle_gray, 10, 100), std::clamp(values.peak_brightness, 400, 2000)};
     const auto previous = current.load();
-    if (previous->generation && previous->enabled == next->enabled && previous->values == next->values && previous->sdr_brightness == next->sdr_brightness) {
+    if (previous->generation && previous->enabled == next->enabled &&
+        previous->desktop_always == next->desktop_always && previous->values == next->values && previous->sdr_brightness == next->sdr_brightness) {
       return;
     }
     next->generation = generation.fetch_add(1) + 1;
@@ -154,7 +156,8 @@ namespace platf::rtx_hdr {
     return {settings->generation, settings->values.peak};
   }
 
-  foreground_t::foreground_t():
+  foreground_t::foreground_t(std::string output):
+      output(std::move(output)),
       worker([this](std::stop_token stop) {
         poll(stop);
       }) {}
@@ -164,9 +167,15 @@ namespace platf::rtx_hdr {
     wake.notify_all();
   }
 
-  bool foreground_t::matches() const {
+  bool foreground_t::matches(const frame_settings_t &settings) const {
+    if (!settings.enabled) return false;
+    const int active = proc::proc.current_app_id();
+    if (active <= 0) return false;
+    // Always is a property of the active Desktop, not a positive game sample.
+    // Switching back to detection must not reuse it during the observation TTL.
+    if (settings.desktop_always && desktop_id.load() == active) return true;
     const auto age = std::chrono::steady_clock::now().time_since_epoch() - std::chrono::nanoseconds(observed_at.load());
-    return matched.load() && app_id.load() == proc::proc.current_app_id() && age < std::chrono::seconds(2);
+    return matched.load() && app_id.load() == active && age < std::chrono::seconds(2);
   }
 
   void foreground_t::poll(std::stop_token stop) {
@@ -181,6 +190,7 @@ namespace platf::rtx_hdr {
           // refreshing it or letting it survive an application transition.
           if (id <= 0 || id != app_id.load()) {
             matched.store(false);
+            desktop_id.store(0);
           }
           std::unique_lock lock(mutex);
           wake.wait_for(lock, stop, std::chrono::milliseconds(500), [] {
@@ -188,24 +198,35 @@ namespace platf::rtx_hdr {
           });
           continue;
         }
+        const auto settings = frame_settings();
+        const bool desktop = app->is_desktop();
+        desktop_id.store(desktop ? id : 0);
         std::string provider, identity;
-        if (app && !app->steam_id.empty()) {
+        if (!app->steam_id.empty()) {
           provider = "steam";
           identity = app->steam_id;
-        } else if (app && !app->lutris_id.empty()) {
+        } else if (!app->lutris_id.empty()) {
           provider = "lutris";
           identity = app->lutris_id;
-        } else if (app && !app->cmd.empty()) {
+        } else if (!app->cmd.empty()) {
           const auto parts = boost::program_options::split_unix(app->cmd);
           if (!parts.empty()) {
             provider = "executable";
             identity = parts.front();
           }
+        } else if (desktop && app->launch_start_ticks && !settings->desktop_always) {
+          provider = "game";
+          identity = std::to_string(app->launch_start_ticks);
         }
-        if (id > 0 && !identity.empty()) {
+        if (id > 0 && !identity.empty() && settings->enabled) {
           const bool machine = std::getenv("VIBESHINE_MACHINE_HOST") != nullptr;
           GError *error = nullptr;
-          auto *process = g_subprocess_new(GSubprocessFlags(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE), &error, machine ? "/usr/libexec/vibeshine/vibeshine-session-exec" : "/usr/libexec/vibeshine/vibeshine-app-focus", machine ? "rtx-hdr-foreground" : "--foreground", provider.c_str(), identity.c_str(), nullptr);
+          const char *args[] = {
+            machine ? "/usr/libexec/vibeshine/vibeshine-session-exec" : "/usr/libexec/vibeshine/vibeshine-app-focus",
+            machine ? "rtx-hdr-foreground" : "--foreground", provider.c_str(), identity.c_str(),
+            provider == "game" ? (output.empty() ? "-" : output.c_str()) : nullptr, nullptr,
+          };
+          auto *process = g_subprocess_newv(args, GSubprocessFlags(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE), &error);
           if (process) {
             const auto reply = linux_private_display::helper_process::communicate_until(process, std::chrono::steady_clock::now() + std::chrono::milliseconds(1500), machine);
             match = reply.success && reply.stdout_text == "1\n";

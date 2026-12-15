@@ -20,6 +20,7 @@ namespace platf::rtx_hdr {
   struct frame_settings_t {
     std::uint32_t generation = 0;
     bool enabled = false;
+    bool desktop_always = false;
     int sdr_brightness = 0;
     linux_truehdr::settings_t values;
   };
@@ -41,12 +42,14 @@ namespace platf::rtx_hdr {
 
   class foreground_t {
   public:
-    foreground_t();
+    explicit foreground_t(std::string output);
     ~foreground_t();
-    bool matches() const;
+    bool matches(const frame_settings_t &settings) const;
 
   private:
     void poll(std::stop_token stop);
+    const std::string output;
+    std::atomic<int> desktop_id {0};
     std::atomic<int> app_id {0};
     std::atomic<bool> matched {false};
     std::atomic<std::int64_t> observed_at {0};

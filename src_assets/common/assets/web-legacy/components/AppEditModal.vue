@@ -361,6 +361,7 @@
 
           <AppEditRtxHdrSection
             v-if="isWindows || (isLinux && hasNvidia && rtxHdrSupported)"
+            :desktop="desktopHdr"
             :nvidia="hasNvidia"
             :auto-hdr-supported="autoHdrSupported"
             v-model:form="form"
@@ -583,6 +584,7 @@ function fresh(): AppForm {
     losslessScalingProfiles: emptyLosslessProfileState(),
     losslessScalingLaunchDelay: null,
     rtxHdrMode: 'inherit',
+    rtxHdrDesktopAlways: false,
     rtxHdrValuesOverride: false,
     rtxHdrForceSdr: false,
     rtxHdrPeakBrightness: 1000,
@@ -609,6 +611,7 @@ const APP_VIRTUAL_DISPLAY_LAYOUTS: AppVirtualDisplayLayout[] = [
 ];
 const RTX_HDR_OVERRIDE_KEYS = [
   'rtx_hdr',
+  'rtx_hdr_desktop_always',
   'hdr_provider',
   'rtx_hdr_sdr_brightness',
   'rtx_hdr_force_sdr',
@@ -657,9 +660,9 @@ function extractRtxHdrOverrides(overrides: Record<string, unknown>) {
   const rest = { ...overrides };
   const keys = appHdrKeys();
   const present = keys.filter((key) => Object.prototype.hasOwnProperty.call(rest, key));
-  const hasRtxHdrOverride = present.length > 0;
+  const hasRtxHdrOverride = present.some((key) => key !== 'rtx_hdr_desktop_always');
   const hasRtxHdrValueOverride = present.some(
-    (key) => key !== 'rtx_hdr' && key !== 'hdr_provider' && key !== 'rtx_hdr_force_sdr',
+    (key) => key !== 'rtx_hdr' && key !== 'rtx_hdr_desktop_always' && key !== 'hdr_provider' && key !== 'rtx_hdr_force_sdr',
   );
   const rawEnabled = rest['rtx_hdr'];
   let mode: RtxHdrMode = 'inherit';
@@ -675,6 +678,7 @@ function extractRtxHdrOverrides(overrides: Record<string, unknown>) {
   return {
     rest,
     mode,
+    desktopAlways: parseBooleanOverride(overrides.rtx_hdr_desktop_always, false),
     valuesOverride: hasRtxHdrValueOverride,
     forceSdr: parseBooleanOverride(overrides['rtx_hdr_force_sdr'], false),
     sdrBrightness: parseNumberOverride(overrides['rtx_hdr_sdr_brightness'], 0, 0, 100),
@@ -699,9 +703,16 @@ function buildConfigOverridesPayload(f: AppForm): Record<string, unknown> {
   );
 }
 
+const desktopHdr = computed(() => (isLinux.value || isWindows.value) && !isRemoteMonitor.value &&
+  !props.app?.['playnite-fullscreen'] &&
+  !form.value.cmd.trim() && !form.value.detached.some((cmd) => cmd.trim()) &&
+  !form.value.providerFields?.['steam-id'] && !form.value.providerFields?.['lutris-id'] &&
+  !form.value.playniteId);
+
 function hdrFormKey(f: AppForm): string {
   return JSON.stringify([
     f.rtxHdrMode,
+    f.rtxHdrDesktopAlways,
     f.rtxHdrValuesOverride,
     f.rtxHdrPeakBrightness,
     f.rtxHdrSdrBrightness,
@@ -726,6 +737,7 @@ function buildRtxHdrLiveOverridesPayload(f: AppForm): Record<string, unknown> {
 
   const overrides: Record<string, unknown> = { rtx_hdr: true };
   const autoHdr = isWindows.value && (!hasNvidia.value || f.rtxHdrMode === 'auto_hdr');
+  if (desktopHdr.value && !autoHdr) overrides.rtx_hdr_desktop_always = f.rtxHdrDesktopAlways;
   if (isWindows.value) overrides['hdr_provider'] = autoHdr ? 'auto_hdr' : 'rtx_hdr';
   if (f.rtxHdrValuesOverride) {
     overrides['rtx_hdr_peak_brightness'] = f.rtxHdrPeakBrightness;
@@ -928,6 +940,7 @@ function fromServerApp(src?: ServerApp | null): AppForm {
     losslessScalingLaunchDelay: lsLaunchDelay,
     prefer10BitSdr: typeof src?.['prefer-10bit-sdr'] === 'boolean' ? src['prefer-10bit-sdr'] : null,
     rtxHdrMode: rtxHdrOverrides.mode,
+    rtxHdrDesktopAlways: rtxHdrOverrides.desktopAlways,
     rtxHdrValuesOverride: rtxHdrOverrides.valuesOverride,
     rtxHdrForceSdr: rtxHdrOverrides.forceSdr,
     rtxHdrPeakBrightness: rtxHdrOverrides.peakBrightness,

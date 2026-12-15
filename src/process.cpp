@@ -158,7 +158,8 @@ namespace proc {
     constexpr const char *ENV_LOSSLESS_LEGACY_AUTO_DETECT = "SUNSHINE_LOSSLESS_SCALING_LEGACY_AUTO_DETECT";
 
 #if defined(_WIN32) || defined(__linux__)
-    constexpr std::array<std::string_view, 7> RTX_HDR_LIVE_KEYS {
+    constexpr std::array RTX_HDR_LIVE_KEYS {
+      "rtx_hdr_desktop_always"sv,
       "hdr_provider"sv,
       "rtx_hdr"sv,
       "rtx_hdr_sdr_brightness"sv,
@@ -1379,6 +1380,13 @@ namespace proc {
     }
 
     _app = *resolved_app;
+#ifdef __linux__
+    _app.launch_start_ticks = platf::steam::lifecycle::current_boot_ticks();
+#elif defined(_WIN32)
+    FILETIME launch_time {};
+    GetSystemTimeAsFileTime(&launch_time);
+    _app.launch_start_ticks = (std::uint64_t(launch_time.dwHighDateTime) << 32) | launch_time.dwLowDateTime;
+#endif
     _app_id = (int) util::from_view(_app.id);
     audio::app_started();
 #ifdef _WIN32

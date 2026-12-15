@@ -59,6 +59,48 @@ TEST(RtxHdrProfileResolution, RtxHdrActivationDecodeUsesEitherNvidiaSignal) { EX
 TEST(RtxHdrProfileResolution, ContrastDecodeIsRawSdkUnits) { EXPECT_EQ(policy::decode_percent_units(100), 100); EXPECT_FALSE(policy::decode_percent_units(201).has_value()); }
 TEST(RtxHdrProfileResolution, SaturationDecodeIsRawSdkUnits) { EXPECT_EQ(policy::decode_percent_units(151), 151); EXPECT_FALSE(policy::decode_percent_units(201).has_value()); }
 TEST(RtxHdrProfileResolution, SdrBrightnessBoostMapsZeroToNeutralWhite) { EXPECT_FLOAT_EQ(policy::sdr_brightness_to_white_nits(-1), 100); EXPECT_FLOAT_EQ(policy::sdr_brightness_to_white_nits(50), 150); EXPECT_FLOAT_EQ(policy::sdr_brightness_to_white_nits(101), 200); }
+TEST(RtxHdrDesktop, RecognizesNewGamesWithoutDirectLaunch) {
+  using policy::desktop_game_matches;
+  EXPECT_TRUE(desktop_game_matches(100, 101, "D:/Library/SteamApps/Common/Foo/Game.exe", "", false, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, R"(C:\XboxGames\Foo\Content\Game.exe)", "", false, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, "C:/Foo/Game.exe", "UnityWndClass", false, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, "C:/Foo/Game.exe", "UnrealWindow", false, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, "C:/Foo/Foo-Win64-Shipping.exe", "", false, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, "C:/Foo/Game.exe", "", true, false));
+  EXPECT_TRUE(desktop_game_matches(100, 101, "C:/Foo/Game.exe", "", false, true));
+}
+
+TEST(RtxHdrDesktop, RejectsPreExistingOrUnknownProcessesAndLaunchers) {
+  using policy::desktop_game_matches;
+  EXPECT_FALSE(desktop_game_matches(100, 99, "D:/SteamApps/Common/Foo/Game.exe", "UnityWndClass", true, true));
+  EXPECT_FALSE(desktop_game_matches(0, 101, "game.exe", "UnrealWindow", true, true));
+  EXPECT_FALSE(desktop_game_matches(100, 101, "", "UnityWndClass", true, true));
+  EXPECT_FALSE(desktop_game_matches(100, 101, "C:/Browser/browser.exe", "Chrome_WidgetWin_1", false, false));
+  EXPECT_FALSE(desktop_game_matches(100, 101, "C:/NotSteamApps/common/tool.exe", "", false, false));
+  EXPECT_FALSE(desktop_game_matches(100, 101, "C:/Epic Games/Launcher/EpicGamesLauncher.exe", "UnrealWindow", false, false));
+  EXPECT_FALSE(desktop_game_matches(100, 101, "C:/Steam/Steam.exe", "", true, true));
+}
+
+TEST(RtxHdrDesktop, AlwaysUsesDesktopTuningAndClearsPendingGameProfile) {
+  policy::scheduler_t scheduler;
+  const policy::foreground_state_t game {true, true, "game.exe", "game.exe", "Desktop", "desktop-game"};
+  const policy::foreground_state_t always {true, true, {}, {}, "Desktop", "desktop-always"};
+  const policy::foreground_state_t unfocused {true, false, {}, {}, "Desktop", "desktop-visible"};
+  scheduler.observe_foreground(game, {}, config_values(), {true});
+  ASSERT_TRUE(scheduler.lookup_pending());
+  scheduler.observe_foreground(always, {}, config_values(), {true});
+  EXPECT_FALSE(scheduler.lookup_pending());
+  EXPECT_TRUE(scheduler.frame().enabled);
+  EXPECT_EQ(scheduler.frame().contrast, config_values().contrast);
+  scheduler.observe_foreground(unfocused, {}, config_values(), {true});
+  EXPECT_FALSE(scheduler.frame().enabled);
+  EXPECT_EQ(scheduler.frame().sdr_brightness, config_values().sdr_brightness);
+  scheduler.observe_foreground(game, {}, config_values(), {true});
+  EXPECT_TRUE(scheduler.frame().enabled);
+  scheduler.observe_foreground(always, {}, config_values(), {});
+  EXPECT_FALSE(scheduler.frame().enabled);
+}
+
 TEST(RtxHdrForegroundMatching, PlayniteExecutableAndInstallDirMatch) { EXPECT_TRUE(policy::playnite_foreground_matches("id", "id", "C:/Games/Foo/foo.exe", "C:/Games/Foo", "c:/games/foo/FOO.exe")); EXPECT_TRUE(policy::playnite_foreground_matches("id", "id", "", "C:/Games/Foo", "C:/Games/Foo/Binaries/foo.exe")); EXPECT_FALSE(policy::playnite_foreground_matches("id", "other", "", "C:/Games/Foo", "C:/Games/Foo/foo.exe")); }
 
 namespace {

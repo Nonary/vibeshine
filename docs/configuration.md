@@ -5442,13 +5442,22 @@ On Windows, set `hdr_provider` alongside `rtx_hdr = true` in the app or client o
 
 Auto HDR applies the local Windows tone mapping to captured SDR game frames, including frames from a virtual display. It leaves the Windows Auto HDR switch and game settings alone. Availability depends on the Windows build and the conversion device's D3D11 capabilities. If the transform is unavailable, the stream uses neutral SDR-to-PQ mapping. Both providers share the brightness controls. Only RTX HDR uses contrast, saturation and middle gray.
 
+### rtx_hdr_desktop_always
+
+On Windows and Linux, select **RTX HDR** for the Desktop app and start an HDR stream with `rtx_hdr = true`. Choose when to convert the captured SDR image:
+
+- **Detected games only** (`false`, default): Convert while a recognized game started during the Desktop session has focus on the streamed display. You can launch it yourself. Switching to another app pauses conversion.
+- **Always** (`true`): Convert the entire streamed display, including the desktop and other applications. Use this if a game isn't recognized.
+
+Windows checks for active Playnite games, common game installation paths, game engine indicators and exclusive Direct3D fullscreen. Fullscreen alone isn't enough. Linux detection requires KDE Plasma (KWin); see [RTX HDR on Linux](linux/rtx-hdr.md#desktop-and-game-detection). The setting doesn't change Windows Auto HDR or foreground matching for individually launched apps.
+
 ### rtx_hdr_force_sdr
 
 Legacy compatibility setting. Both providers keep the source display in SDR automatically.
 
 ### rtx_hdr_sdr_brightness
 
-Adjusts the brightness of desktop and other non-game frames during conversion. The range is 0 to 100, with 0 for neutral brightness.
+Adjusts the brightness of frames outside the selected conversion scope. The range is 0 to 100, with 0 for neutral brightness.
 
 ### rtx_hdr_contrast
 

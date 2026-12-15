@@ -453,6 +453,47 @@ association_result associate(const process_snapshot &baseline,
   return result;
 }
 
+#ifdef __linux__
+std::uint64_t current_boot_ticks() {
+  const long ticks_per_sec = sysconf(_SC_CLK_TCK);
+  if (ticks_per_sec <= 0) return 0;
+  timespec boot {};
+  if (clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return 0;
+  return static_cast<std::uint64_t>(boot.tv_sec) * static_cast<std::uint64_t>(ticks_per_sec) +
+         static_cast<std::uint64_t>(boot.tv_nsec) *
+           static_cast<std::uint64_t>(ticks_per_sec) / 1000000000ULL;
+}
+
+static std::optional<process_info> read_user_process(process_id_t pid, bool &complete) {
+  struct stat pid_attributes {};
+  const auto pid_directory = "/proc/" + std::to_string(pid);
+  if (::lstat(pid_directory.c_str(), &pid_attributes) != 0 ||
+      !S_ISDIR(pid_attributes.st_mode) || pid_attributes.st_uid != ::getuid()) {
+    // A PID that disappeared during enumeration is gone, not missing. Other
+    // users' processes cannot be games this helper is allowed to stop.
+    return std::nullopt;
+  }
+  const auto parent = read_proc_stat(pid);
+  if (!parent) {
+    complete = false;
+    return std::nullopt;
+  }
+  process_info info;
+  info.pid = pid;
+  info.parent_pid = parent->parent_pid;
+  info.start_time_ticks = parent->start_time_ticks;
+  info.executable = read_link(pid_directory + "/exe");
+  info.cwd = read_link(pid_directory + "/cwd");
+  info.command_line = read_command_line(pid);
+  return info;
+}
+
+std::optional<process_info> snapshot_process(process_id_t pid) {
+  bool complete = true;
+  return read_user_process(pid, complete);
+}
+#endif
+
 std::optional<process_snapshot> snapshot_processes() {
   process_snapshot result;
 #if defined(__linux__)
@@ -460,33 +501,14 @@ std::optional<process_snapshot> snapshot_processes() {
   if (!directory) {
     return std::nullopt;
   }
-  const uid_t self = ::getuid();
   while (const auto *entry = ::readdir(directory)) {
     const auto pid = parse_pid(entry->d_name);
     if (!pid) {
       continue;
     }
-    struct stat pid_attributes {};
-    const auto pid_directory = "/proc/" + std::to_string(*pid);
-    if (::lstat(pid_directory.c_str(), &pid_attributes) != 0 ||
-        !S_ISDIR(pid_attributes.st_mode) || pid_attributes.st_uid != self) {
-      // A PID that disappeared during enumeration is gone, not missing. Other
-      // users' processes cannot be games this helper is allowed to stop.
-      continue;
+    if (auto info = read_user_process(*pid, result.complete)) {
+      result.processes.emplace(*pid, std::move(*info));
     }
-    const auto parent = read_proc_stat(*pid);
-    if (!parent) {
-      result.complete = false;
-      continue;
-    }
-    process_info info;
-    info.pid = *pid;
-    info.parent_pid = parent->parent_pid;
-    info.start_time_ticks = parent->start_time_ticks;
-    info.executable = read_link("/proc/" + std::to_string(*pid) + "/exe");
-    info.cwd = read_link("/proc/" + std::to_string(*pid) + "/cwd");
-    info.command_line = read_command_line(*pid);
-    result.processes.emplace(*pid, std::move(info));
   }
   ::closedir(directory);
 #elif defined(_WIN32)
