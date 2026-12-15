@@ -383,6 +383,11 @@ int main(void) {
   CHECK(!getenv("SUNSHINE_CLIENT_FPS") && !getenv("ENABLE_HDR_WSI"));
   user_service_fixture = false;
 
+  char shortcut_uri[64];
+  CHECK(!steam_shortcut_uri(480, shortcut_uri, sizeof(shortcut_uri)));
+  CHECK(steam_shortcut_uri(0xf1234567U, shortcut_uri, sizeof(shortcut_uri)));
+  CHECK(!strcmp(shortcut_uri, "steam://rungameid/17375808096043008000"));
+  CHECK(!steam_shortcut_uri(0xf1234567U, shortcut_uri, 10));
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://open/bigpicture"), "steam://open/bigpicture"));
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://close/bigpicture"), "steam://close/bigpicture"));
   CHECK(!steam_big_picture_uri(NULL));

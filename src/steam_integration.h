@@ -95,7 +95,13 @@ namespace platf::steam {
     std::uint64_t last_updated = 0;
   };
 
-  // Discover installed games from the supplied Steam roots. A root may be a
+  // Steam marks non-store shortcut IDs with the high bit. Keep the 32-bit ID
+  // for catalog identity, grid files and exclusions, not the 64-bit launch ID.
+  constexpr bool is_shortcut(std::uint32_t app_id) {
+    return (app_id & 0x80000000U) != 0;
+  }
+
+  // Discover installed games and non-Steam shortcuts. A root may be a
   // Steam installation directory or a steamapps directory. Duplicate app IDs
   // are collapsed deterministically. If roots is empty, common OS locations
   // are searched.
@@ -142,10 +148,10 @@ namespace platf::steam {
     bool playstation_controller_attached = false;
   };
 
-  // Build and recognize the one canonical machine-host command that delegates
-  // Steam metadata parsing and direct launch to the selected desktop UID. The
-  // returned argv never contains a path or shell fragment from Steam metadata.
+  // Delegate direct launches of store games to the selected desktop UID.
   std::string session_launch_command(std::uint32_t app_id, const session_launch_policy_t &policy);
+  // Recognize canonical direct-launch and Steam client handoff commands. The
+  // returned argv never contains a path or shell fragment from Steam metadata.
   std::optional<std::vector<std::string>> session_launch_arguments(std::string_view command);
 #endif
 

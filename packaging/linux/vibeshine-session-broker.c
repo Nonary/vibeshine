@@ -1351,6 +1351,15 @@ static bool display_request_is_mutating(const char *operation) {
   return operation && !strcmp(operation, "display-apply");
 }
 
+// Steam shortcuts are launched by CGameID, not by -applaunch. Only the
+// numeric catalog ID crosses the session boundary, never a user-supplied URI.
+static bool steam_shortcut_uri(uint32_t app_id, char *uri, size_t size) {
+  if (!(app_id & 0x80000000U)) return false;
+  const unsigned long long game_id = ((unsigned long long) app_id << 32) | 0x02000000U;
+  const int length = snprintf(uri, size, "steam://rungameid/%llu", game_id);
+  return length > 0 && (size_t) length < size;
+}
+
 static const char *steam_big_picture_uri(const char *command) {
   // These are the two commands shipped in the default Linux apps.json. Treat
   // them as fixed Steam actions so they reach Steam through the managed
@@ -1499,7 +1508,7 @@ static int execute_request(int argc, char **argv,
            (second_number == 2 || second_number == 6 || second_number == 8) &&
            parse_number(argv[4], 1, 8192, &third_number) &&
            parse_channel_mapping(argv[5], second_number, channel_mapping)) operation = AUDIO_CAPTURE;
-  else if (!strcmp(argv[1], "steam") && argc == 3 && numeric_suffix(argv[2], "") && !strcmp(identity->role, "desktop")) operation = STEAM;
+  else if (!strcmp(argv[1], "steam") && argc == 3 && parse_number(argv[2], 1, UINT32_MAX, &first_number) && !strcmp(identity->role, "desktop")) operation = STEAM;
   else if (!strcmp(argv[1], "global-limiter") &&
            global_limiter_arguments_are_safe(argc, argv) &&
            !strcmp(identity->role, "desktop")) operation = GLOBAL_LIMITER;
@@ -1664,8 +1673,14 @@ static int execute_request(int argc, char **argv,
       // endpoints, so execute the handoff here.  Wrapping it in a transient
       // user unit can fail before Steam is reached when the broker itself is
       // running inside systemd's hardened system-service namespace.
-      char *const arguments[] = {"/usr/bin/steam", "-applaunch", argv[2], NULL};
-      execv("/usr/bin/steam", arguments);
+      char uri[64];
+      if (steam_shortcut_uri((uint32_t) first_number, uri, sizeof(uri))) {
+        char *const arguments[] = {"/usr/bin/steam", uri, NULL};
+        execv("/usr/bin/steam", arguments);
+      } else {
+        char *const arguments[] = {"/usr/bin/steam", "-applaunch", argv[2], NULL};
+        execv("/usr/bin/steam", arguments);
+      }
       break;
     }
     case STEAM_BIG_PICTURE: {

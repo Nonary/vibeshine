@@ -49,6 +49,7 @@ interface SteamStatus {
   autosync_remove_uninstalled?: boolean;
   remove_uninstalled?: boolean;
   include_tools?: boolean;
+  match_shortcut_artwork?: boolean;
   exclude_games?: Array<{ id?: string; name?: string }> | string[] | number;
 }
 
@@ -1318,6 +1319,7 @@ async function saveLutrisExclusions(): Promise<void> {
 async function setSteamPolicy(
   key:
     | 'steam_auto_sync'
+    | 'steam_match_shortcut_artwork'
     | 'steam_sync_all_installed'
     | 'steam_autosync_remove_uninstalled'
     | 'steam_big_picture_on_stream',
@@ -1327,6 +1329,7 @@ async function setSteamPolicy(
     await apiPatch('/api/config', { [key]: value });
     if (steam.value) {
       if (key === 'steam_big_picture_on_stream') steam.value.big_picture_on_stream = value;
+      else if (key === 'steam_match_shortcut_artwork') steam.value.match_shortcut_artwork = value;
       else if (key === 'steam_auto_sync') steam.value.auto_sync = value;
       else if (key === 'steam_sync_all_installed') steam.value.sync_all_installed = value;
       else steam.value.autosync_remove_uninstalled = value;
@@ -1625,6 +1628,28 @@ function libraryRequest(
                   />
                   <span class="vs-switch__track" aria-hidden="true" />
                   <span class="vs-sr-only">{{ t('ui.integrations.steam.autoSync') }}</span>
+                </label>
+              </SettingRow>
+              <SettingRow
+                class="steam-setting-row"
+                :label="t('ui.integrations.steam.matchShortcutArtwork')"
+                :description="t('ui.integrations.steam.matchShortcutArtworkDescription')"
+                control-id="steam-match-shortcut-artwork"
+              >
+                <label class="vs-switch">
+                  <input
+                    id="steam-match-shortcut-artwork"
+                    type="checkbox"
+                    :checked="steam?.match_shortcut_artwork !== false"
+                    @change="
+                      setSteamPolicy(
+                        'steam_match_shortcut_artwork',
+                        ($event.target as HTMLInputElement).checked,
+                      )
+                    "
+                  />
+                  <span class="vs-switch__track" aria-hidden="true" />
+                  <span class="vs-sr-only">{{ t('ui.integrations.steam.matchShortcutArtwork') }}</span>
                 </label>
               </SettingRow>
               <SettingRow

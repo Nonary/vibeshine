@@ -74,7 +74,7 @@ namespace confighttp {
       for (const auto &entry : config::steam.exclude_games_meta) {
         exclusions.push_back({{"id", entry.id}, {"name", entry.name}});
       }
-      nlohmann::json out {{"status", true}, {"provider", "steam"}, {"enabled", config::steam.enabled}, {"forced", false}, {"available", provider_available}, {"game_count", found.size()}, {"importable_game_count", filtered.size()}, {"tool_game_count", found.size() - all_importable.size()}, {"excluded_game_count", all_importable.size() - all_filtered.size()}, {"selected_game_count", selected_importable.size()}, {"exclude_games", std::move(exclusions)}, {"auto_sync", config::steam.auto_sync}, {"big_picture_on_stream", config::steam.big_picture_on_stream}, {"sync_all_installed", config::steam.sync_all_installed}, {"recent_games", config::steam.recent_games}, {"recent_max_age_days", config::steam.recent_max_age_days}, {"autosync_remove_uninstalled", config::steam.autosync_remove_uninstalled}, {"include_tools", config::steam.include_tools}};
+      nlohmann::json out {{"status", true}, {"provider", "steam"}, {"enabled", config::steam.enabled}, {"forced", false}, {"available", provider_available}, {"game_count", found.size()}, {"importable_game_count", filtered.size()}, {"tool_game_count", found.size() - all_importable.size()}, {"excluded_game_count", all_importable.size() - all_filtered.size()}, {"selected_game_count", selected_importable.size()}, {"exclude_games", std::move(exclusions)}, {"auto_sync", config::steam.auto_sync}, {"big_picture_on_stream", config::steam.big_picture_on_stream}, {"sync_all_installed", config::steam.sync_all_installed}, {"recent_games", config::steam.recent_games}, {"recent_max_age_days", config::steam.recent_max_age_days}, {"autosync_remove_uninstalled", config::steam.autosync_remove_uninstalled}, {"include_tools", config::steam.include_tools}, {"match_shortcut_artwork", config::steam.match_shortcut_artwork}};
 #if defined(__linux__)
       out["forced"] = true;
       out["playnite_available"] = false;
@@ -101,7 +101,7 @@ namespace confighttp {
         std::erase_if(games, [&](const auto &game) {
           return std::to_string(game.app_id) != selected->second;
         });
-        platf::steam::artwork::prepare(games, platf::appdata());
+        platf::steam::artwork::prepare(games, platf::appdata(), {}, config::steam.match_shortcut_artwork);
       }
       for (const auto &game : games) {
         auto item = game_json(game);
@@ -143,7 +143,7 @@ namespace confighttp {
         config::steam.exclude_games_meta,
         config::steam.include_tools
       );
-      platf::steam::artwork::prepare(found, platf::appdata());
+      platf::steam::artwork::prepare(found, platf::appdata(), {}, config::steam.match_shortcut_artwork);
       std::lock_guard apps_lock {apps_file_mutex()};
       auto root = nlohmann::json::parse(file_handler::read_file(config::stream.file_apps.c_str()));
       const bool changed = platf::steam::sync::policy::reconcile(root, found, !config::steam.sync_all_installed || config::steam.autosync_remove_uninstalled, config::steam.exclude_games_meta, config::steam.include_tools, config::steam.sync_all_installed ? "installed" : "recent");

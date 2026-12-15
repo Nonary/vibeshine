@@ -5134,9 +5134,11 @@ distribution, not only a single maximum. Restore `0` if there is no repeatable b
 
 ### steam_enabled
 
-Enables local Steam library discovery, synchronization, and launch support. Disabled by default on all platforms; it can be combined with `playnite_enabled` or used by itself.
+Enables local Steam library discovery, synchronization, and launch support.
+Steam is always enabled on Linux. On Windows it can be combined with
+`playnite_enabled` or used by itself.
 
-Default: `false`
+Default: `true` on Linux, `false` elsewhere.
 
 ### steam_auto_sync
 
@@ -5146,12 +5148,19 @@ metadata, and artwork changes every 30 seconds while Vibeshine is running.
 Steam-managed entries use stable Steam IDs; manual and Playnite-managed entries
 are preserved.
 
+Non-Steam games added to Steam are included once Steam writes them to
+`userdata/<account>/config/shortcuts.vdf`. A shortcut counts as installed while
+it is in the library. Vibeshine asks Steam to launch it, so configure its target,
+launch options and compatibility settings in Steam. On Linux, direct-launch
+environment overrides do not apply to these shortcuts.
+
 Default: `false`
 
 ### steam_sync_all_installed
 
-Synchronizes every installed Steam game. Disable this to use the recent-game
-count and age policy instead.
+Synchronizes every installed Steam game, including non-Steam shortcuts you
+haven't played yet. Disable this to use the recent-game count and age policy
+instead. Recent sync uses `LastPlayTime` for shortcuts.
 
 Default: `false`
 
@@ -5173,8 +5182,8 @@ Default: `30`
 
 ### steam_autosync_remove_uninstalled
 
-When enabled, Steam-managed entries whose installed manifest disappears are
-removed during synchronization. Manual and Playnite-managed entries are never
+When enabled, Steam-managed entries whose installed manifest or shortcut
+disappears are removed during synchronization. Manual and Playnite-managed entries are never
 removed by this provider. Recent-only synchronization always removes managed
 games that leave the selected recent set so the configured limit remains
 effective.
@@ -5193,6 +5202,20 @@ cannot accidentally exclude a different app. Example:
 Steam compatibility/runtime/tool manifests are also excluded by default based
 on their manifest type and known runtime IDs. Set `steam_include_tools = true`
 to import those records intentionally.
+
+### steam_match_shortcut_artwork
+
+**Integrations → Steam → Find non-Steam box art by name** looks up missing
+portraits during sync and when you select a shortcut in the application picker.
+Vibeshine prefers a local Steam grid portrait. Otherwise it requests a title
+index by prefix from LizardByte GameDB, matches the name locally, and downloads
+an IGDB cover only for a unique match. If the title is ambiguous or missing,
+you can choose a cover manually.
+
+Turning this off stops new name lookups without removing cached covers or
+changing Steam store artwork. Sync preserves covers you select in Vibeshine.
+
+Default: `true`
 
 ### steam_big_picture_on_stream
 

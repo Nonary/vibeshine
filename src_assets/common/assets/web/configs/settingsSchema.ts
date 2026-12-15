@@ -1372,7 +1372,13 @@ export const settingsDestinations: Array<{
   {
     labelKey: 'ui.integrations.steam.name',
     to: '/integrations#integration-steam',
-    keys: ['steam', 'steam_auto_sync', 'steam_exclude_games', 'steam_include_tools'],
+    keys: [
+      'steam',
+      'steam_auto_sync',
+      'steam_exclude_games',
+      'steam_include_tools',
+      'steam_match_shortcut_artwork',
+    ],
   },
   {
     labelKey: 'ui.integrations.lutris.name',

@@ -93,25 +93,12 @@ namespace platf::steam::sync::policy {
                canonical_steam_app_uuid(app_id);
     }
 
-    bool excluded(const game_t &game, const std::vector<config::id_name_t> &entries) {
-      const auto id = std::to_string(game.app_id);
-      for (const auto &entry : entries) {
-        if (!entry.id.empty() && entry.id == id) {
-          return true;
-        }
-        if (!entry.name.empty() && lower(entry.name) == lower(game.name)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
     bool excluded(const std::string &steam_id, const std::string &name, const std::vector<config::id_name_t> &entries) {
       for (const auto &entry : entries) {
         if (!entry.id.empty() && entry.id == steam_id) {
           return true;
         }
-        if (!entry.name.empty() && lower(entry.name) == lower(name)) {
+        if (entry.id.empty() && !entry.name.empty() && lower(entry.name) == lower(name)) {
           return true;
         }
       }
@@ -128,6 +115,12 @@ namespace platf::steam::sync::policy {
 
     void set_or_erase(nlohmann::json &app, const char *key, const std::filesystem::path &value) {
       set_or_erase(app, key, value.empty() ? std::string {} : value.generic_string());
+    }
+
+    bool provider_owns_cover(const nlohmann::json &app) {
+      const auto image = app.find("image-path");
+      return image == app.end() || !image->is_string() || image->get_ref<const std::string &>().empty() ||
+             *image == "./assets/steam.png" || *image == app.value("steam-artwork-client-path", std::string {});
     }
 
     void update(nlohmann::json &app, const game_t &game, const std::string &source) {
@@ -158,23 +151,18 @@ namespace platf::steam::sync::policy {
         app.erase("steam-artwork-path");
         app.erase("steam-artwork-format");
       }
+      // A user may have replaced our cover since the last reconciliation.
+      // Check the old managed path before refreshing the metadata.
+      const bool managed_cover = provider_owns_cover(app);
       if (!game.artwork_client_path.empty()) {
-        app["steam-artwork-client-path"] = game.artwork_client_path.generic_string();
+        const auto path = game.artwork_client_path.generic_string();
+        app["steam-artwork-client-path"] = path;
         app["steam-artwork-client-compatible"] = true;
-        app["image-path"] = game.artwork_client_path.generic_string();
+        if (managed_cover) app["image-path"] = path;
       } else {
-        // Conversion failures and disappearing Steam cache files must not
-        // leave stale compatibility metadata. If the prior image was our
-        // managed cache, return to the built-in fallback; otherwise preserve
-        // a user-selected custom image path.
-        const auto previous_client = app.value("steam-artwork-client-path", std::string {});
         app.erase("steam-artwork-client-path");
         app.erase("steam-artwork-client-compatible");
-        if (!previous_client.empty() && app.value("image-path", std::string {}) == previous_client) {
-          app["image-path"] = "./assets/steam.png";
-        } else if (!app.contains("image-path") || !app["image-path"].is_string() || app["image-path"].get<std::string>().empty()) {
-          app["image-path"] = "./assets/steam.png";
-        }
+        if (managed_cover) app["image-path"] = "./assets/steam.png";
       }
     }
 
@@ -194,7 +182,7 @@ namespace platf::steam::sync::policy {
   }
 
   bool is_importable(const game_t &game, bool include_tools) {
-    if (include_tools) {
+    if (include_tools || is_shortcut(game.app_id)) {
       return true;
     }
     // Steam's manifest type is authoritative when present; these are not
@@ -228,7 +216,7 @@ namespace platf::steam::sync::policy {
   std::vector<game_t> filter_games(const std::vector<game_t> &games, const std::vector<config::id_name_t> &exclusions, bool include_tools) {
     std::vector<game_t> result;
     for (const auto &game : games) {
-      if (is_importable(game, include_tools) && !excluded(game, exclusions)) {
+      if (is_importable(game, include_tools) && !excluded(std::to_string(game.app_id), game.name, exclusions)) {
         result.push_back(game);
       }
     }
@@ -303,9 +291,7 @@ namespace platf::steam::sync::policy {
         // Repair only provider-owned covers; leave its launch settings intact.
         if (const auto found = by_id.find(steam_id); found != by_id.end() &&
             !found->second->artwork_client_path.empty()) {
-          const auto image = app.value("image-path", std::string {});
-          const auto previous = app.value("steam-artwork-client-path", std::string {});
-          if (image.empty() || image == "./assets/steam.png" || (!previous.empty() && image == previous)) {
+          if (provider_owns_cover(app)) {
             const auto before = app;
             const auto path = found->second->artwork_client_path.generic_string();
             app["image-path"] = path;

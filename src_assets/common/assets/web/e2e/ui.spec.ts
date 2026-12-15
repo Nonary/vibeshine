@@ -65,6 +65,32 @@ async function host(
   return patches;
 }
 
+test('Steam can disable and restore non-Steam box art lookup', async ({ page }) => {
+  const config: Record<string, unknown> = {};
+  const patches = await host(page, 'linux', config);
+  await page.route('**/api/steam/status', (route) =>
+    route.fulfill({
+      json: {
+        status: true,
+        enabled: true,
+        available: true,
+        forced: true,
+        match_shortcut_artwork: config.steam_match_shortcut_artwork ?? true,
+      },
+    }),
+  );
+  await page.goto('/v2/integrations#integration-steam');
+  const toggle = page.locator('#steam-match-shortcut-artwork');
+  await expect(toggle).toBeChecked();
+  await expect(page.getByText(/matching title in GameDB/)).toBeVisible();
+  await toggle.uncheck({ force: true });
+  await expect.poll(() => patches[0]).toEqual({ steam_match_shortcut_artwork: false });
+  await page.reload();
+  await expect(toggle).not.toBeChecked();
+  await toggle.check({ force: true });
+  await expect.poll(() => patches[1]).toEqual({ steam_match_shortcut_artwork: true });
+});
+
 test('RTX HDR integration reports setup, progress, failure and retry', async ({ page }) => {
   await host(page, 'linux', {}, true, { rtx_hdr_supported: true, has_nvidia_gpu: true });
   let state = 'missing';

@@ -90,7 +90,7 @@ namespace platf::steam::autosync {
                     settings.exclusions,
                     settings.include_tools
                   );
-                  platf::steam::artwork::prepare(games, platf::appdata());
+                  platf::steam::artwork::prepare(games, platf::appdata(), {}, settings.match_shortcut_artwork);
                   std::lock_guard apps_lock {confighttp::apps_file_mutex()};
                   const auto text = file_handler::read_file(config::stream.file_apps.c_str());
                   if (!text.empty()) {

@@ -12,6 +12,7 @@ TEST(SteamConfig, DefaultsToOptInRecentSynchronizationOnBothPlatforms) {
 #endif
   EXPECT_FALSE(result.auto_sync);
   EXPECT_FALSE(result.big_picture_on_stream);
+  EXPECT_TRUE(result.match_shortcut_artwork);
   EXPECT_FALSE(result.sync_all_installed);
   EXPECT_EQ(result.recent_games, 10);
   EXPECT_EQ(result.recent_max_age_days, 30);
@@ -54,6 +55,7 @@ TEST(SteamConfig, ParsesExclusionsAndRemovalPolicy) {
     {"steam_exclude_games", R"(["570",{"id":"730","name":"Counter-Strike 2"},{"name":"Legacy Name"}])"},
     {"steam_autosync_remove_uninstalled", "off"},
     {"steam_include_tools", "on"},
+    {"steam_match_shortcut_artwork", "off"},
   };
   const auto result = config::parse_steam(vars);
   ASSERT_EQ(result.exclude_games.size(), 3U);
@@ -62,6 +64,7 @@ TEST(SteamConfig, ParsesExclusionsAndRemovalPolicy) {
   EXPECT_EQ(result.exclude_games_meta[2].name, "Legacy Name");
   EXPECT_FALSE(result.autosync_remove_uninstalled);
   EXPECT_TRUE(result.include_tools);
+  EXPECT_FALSE(result.match_shortcut_artwork);
   EXPECT_TRUE(vars.empty());
 }
 

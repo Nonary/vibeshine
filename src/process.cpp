@@ -1542,7 +1542,14 @@ namespace proc {
       const auto *steam_id_begin = _app.steam_id.data();
       const auto *steam_id_end = steam_id_begin + _app.steam_id.size();
       const auto parsed_steam_id = std::from_chars(steam_id_begin, steam_id_end, steam_app_id);
-      if (parsed_steam_id.ec == std::errc {} && parsed_steam_id.ptr == steam_id_end && steam_app_id != 0) {
+      const bool valid_steam_id = parsed_steam_id.ec == std::errc {} && parsed_steam_id.ptr == steam_id_end && steam_app_id != 0;
+      if (valid_steam_id && platf::steam::is_shortcut(steam_app_id)) {
+        // Only Steam knows how to run a shortcut's target and options. Do
+        // not send it to the direct launcher, which requires appinfo.
+        _app.cmd = platf::steam::launch_command(steam_app_id);
+        BOOST_LOG(info) << "Handing non-Steam shortcut " << steam_app_id
+                        << " to Steam without direct-launch environment overrides.";
+      } else if (valid_steam_id) {
         const auto games = platf::steam::discover();
         const auto game = std::find_if(games.begin(), games.end(), [steam_app_id](const auto &candidate) {
           return candidate.app_id == steam_app_id && candidate.installed;

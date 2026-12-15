@@ -124,6 +124,7 @@ namespace config {
     consume(vars, "steam_recent_max_age_days", result.recent_max_age_days);
     consume(vars, "steam_autosync_remove_uninstalled", result.autosync_remove_uninstalled);
     consume(vars, "steam_include_tools", result.include_tools);
+    consume(vars, "steam_match_shortcut_artwork", result.match_shortcut_artwork);
     parse_exclusions(vars, result);
 #if defined(__linux__)
     return normalize_steam_policy(result, true);
@@ -143,6 +144,7 @@ namespace config {
       .recent_max_age_days = steam.recent_max_age_days,
       .remove_uninstalled = steam.autosync_remove_uninstalled,
       .include_tools = steam.include_tools,
+      .match_shortcut_artwork = steam.match_shortcut_artwork,
       .exclusions = steam.exclude_games_meta,
     });
     if (!steam.enabled || !steam.auto_sync) {
@@ -156,12 +158,6 @@ namespace config {
         return;
       }
       const auto path = config::stream.file_apps;
-      std::lock_guard apps_lock {confighttp::apps_file_mutex()};
-      const auto text = file_handler::read_file(path.c_str());
-      if (text.empty()) {
-        return;
-      }
-      auto root = nlohmann::json::parse(text);
       auto catalog = platf::steam::discover_catalog();
       auto games = platf::steam::sync::policy::select_games(
         catalog,
@@ -171,7 +167,15 @@ namespace config {
         steam.exclude_games_meta,
         steam.include_tools
       );
-      platf::steam::artwork::prepare(games, platf::appdata());
+      // Use cached matches on startup and config reload. The worker configured
+      // above performs new title lookups without delaying host readiness.
+      platf::steam::artwork::prepare(games, platf::appdata(), {}, false);
+      std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+      const auto text = file_handler::read_file(path.c_str());
+      if (text.empty()) {
+        return;
+      }
+      auto root = nlohmann::json::parse(text);
       const bool remove_missing = !steam.sync_all_installed || steam.autosync_remove_uninstalled;
       if (platf::steam::sync::policy::reconcile(root, games, remove_missing, steam.exclude_games_meta, steam.include_tools, steam.sync_all_installed ? "installed" : "recent")) {
         confighttp::refresh_client_apps_cache(root);
