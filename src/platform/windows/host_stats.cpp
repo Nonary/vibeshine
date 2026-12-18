@@ -143,7 +143,7 @@ namespace {
     pdh_wildcard_sum_t &operator=(const pdh_wildcard_sum_t &) = delete;
 
     bool
-      open() {
+      open(bool retry_failed_seed = false) {
       if (PdhOpenQueryW(nullptr, 0, &_query) != ERROR_SUCCESS) {
         _query = nullptr;
         return false;
@@ -156,8 +156,10 @@ namespace {
           return false;
         }
       }
-      // first collect seeds the rate counters; the value is undefined.
-      PdhCollectQueryData(_query);
+      // The first collection seeds rate counters; its value is undefined.
+      if (PdhCollectQueryData(_query) != ERROR_SUCCESS && retry_failed_seed) {
+        PdhCollectQueryData(_query);
+      }
       return true;
     }
 
@@ -916,11 +918,6 @@ namespace {
       }
 
       // PDH queries
-      if (_gpu_3d.open()) {
-        _have_gpu_3d = true;
-      } else {
-        BOOST_LOG(::info) << "host_stats(win): \\GPU Engine(*engtype_3D) counter unavailable";
-      }
       if (_gpu_enc.open()) {
         _have_gpu_enc = true;
       } else {
@@ -1010,6 +1007,9 @@ namespace {
       // GPU
       if (_have_gpu_3d) {
         s.gpu_percent = _gpu_3d.collect(100.f, {}, &gpu.usage_percent, _vram_adapter_instance);
+      } else {
+        // Opening only primes the rate counter. Read it on the next sample.
+        try_open_gpu_3d();
       }
       if (_have_gpu_enc) {
         s.gpu_encoder_percent = _gpu_enc.collect(100.f, {}, &gpu.encoder_percent, _vram_adapter_instance);
@@ -1157,6 +1157,8 @@ namespace {
       _have_net_baseline = false;
       if (_have_gpu_3d) {
         _gpu_3d.reset_rate_baseline();
+      } else {
+        try_open_gpu_3d();
       }
       if (_have_gpu_enc) {
         _gpu_enc.reset_rate_baseline();
@@ -1164,6 +1166,20 @@ namespace {
     }
 
   private:
+    void try_open_gpu_3d() {
+      if (std::chrono::steady_clock::now() < _next_gpu_3d_open) {
+        return;
+      }
+      _have_gpu_3d = _gpu_3d.open(/* retry_failed_seed = */ true);
+      if (!_have_gpu_3d) {
+        if (_next_gpu_3d_open == std::chrono::steady_clock::time_point {}) {
+          BOOST_LOG(::info) << "host_stats(win): \\GPU Engine(*engtype_3D) counter unavailable";
+        }
+        // A temporary registration failure can clear while the provider is active.
+        _next_gpu_3d_open = std::chrono::steady_clock::now() + 5s;
+      }
+    }
+
     // -- Network sampling ------------------------------------------------------
 
     /**
@@ -1326,6 +1342,7 @@ namespace {
     pdh_wildcard_sum_t _gpu_mem {L"\\GPU Process Memory(*)\\Dedicated Usage"};
     pdh_wildcard_max_t _thermal_zone_temperature {L"\\Thermal Zone Information(*)\\Temperature"};
     bool _have_gpu_3d = false;
+    std::chrono::steady_clock::time_point _next_gpu_3d_open {};
     bool _have_gpu_enc = false;
     bool _have_gpu_adapter_mem = false;
     bool _have_gpu_mem = false;
