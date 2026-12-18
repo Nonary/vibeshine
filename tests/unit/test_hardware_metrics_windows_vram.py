@@ -174,6 +174,7 @@ constexpr DWORD PDH_FMT_DOUBLE = 1;
 bool registration_available = true;
 int registration_attempts = 0;
 int formatted_reads = 0;
+bool fail_next_collection = false;
 PDH_STATUS selected_status = PDH_CSTATUS_NEW_DATA;
 double selected_usage = 35;
 
@@ -196,6 +197,10 @@ PDH_STATUS PdhAddCounterW(PDH_HQUERY, const wchar_t *, DWORD, PDH_HCOUNTER *) {
   return PDH_NO_DATA;
 }
 PDH_STATUS PdhCollectQueryData(PDH_HQUERY query) {
+  if (fail_next_collection) {
+    fail_next_collection = false;
+    return PDH_NO_DATA;
+  }
   ++query->collections;
   return ERROR_SUCCESS;
 }
@@ -279,6 +284,14 @@ int main(int argc, char **argv) {
     provider->reset_rate_baselines();
     assert_usage(provider->sample(), 35, 90);
     assert(registration_attempts == 1);
+  } else if (test == "failed_seed_load" || test == "failed_seed_idle") {
+    const float usage = test == "failed_seed_load" ? 35.f : 0.f;
+    selected_usage = usage;
+    fail_next_collection = true;
+    auto provider = platf::create_host_stats_provider();
+    provider->reset_rate_baselines();
+    assert_usage(provider->sample(), usage, usage + 55.f);
+    assert(registration_attempts == 1 && formatted_reads == 1);
   } else if (test == "recovery") {
     registration_available = false;
     auto provider = platf::create_host_stats_provider();
@@ -336,6 +349,12 @@ class WindowsHardwareMetricsTest(unittest.TestCase):
 
     def test_pdh_registers_on_demand_and_samples(self):
         self.run_binary(self.pdh, "first_sample")
+
+    def test_pdh_reports_load_after_failed_seed(self):
+        self.run_binary(self.pdh, "failed_seed_load")
+
+    def test_pdh_reports_idle_after_failed_seed(self):
+        self.run_binary(self.pdh, "failed_seed_idle")
 
     def test_pdh_retries_and_recovers_without_recreating_provider(self):
         self.run_binary(self.pdh, "recovery")

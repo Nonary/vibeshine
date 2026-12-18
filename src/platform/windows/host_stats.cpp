@@ -143,7 +143,7 @@ namespace {
     pdh_wildcard_sum_t &operator=(const pdh_wildcard_sum_t &) = delete;
 
     bool
-      open() {
+      open(bool retry_failed_seed = false) {
       if (PdhOpenQueryW(nullptr, 0, &_query) != ERROR_SUCCESS) {
         _query = nullptr;
         return false;
@@ -156,8 +156,10 @@ namespace {
           return false;
         }
       }
-      // first collect seeds the rate counters; the value is undefined.
-      PdhCollectQueryData(_query);
+      // The first collection seeds rate counters; its value is undefined.
+      if (PdhCollectQueryData(_query) != ERROR_SUCCESS && retry_failed_seed) {
+        PdhCollectQueryData(_query);
+      }
       return true;
     }
 
@@ -1168,7 +1170,7 @@ namespace {
       if (std::chrono::steady_clock::now() < _next_gpu_3d_open) {
         return;
       }
-      _have_gpu_3d = _gpu_3d.open();
+      _have_gpu_3d = _gpu_3d.open(/* retry_failed_seed = */ true);
       if (!_have_gpu_3d) {
         if (_next_gpu_3d_open == std::chrono::steady_clock::time_point {}) {
           BOOST_LOG(::info) << "host_stats(win): \\GPU Engine(*engtype_3D) counter unavailable";
