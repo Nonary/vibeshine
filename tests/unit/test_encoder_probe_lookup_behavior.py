@@ -14,7 +14,7 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
-parser.add_argument('--case', choices=('lookup', 'discovery', 'power', 'webrtc'))
+parser.add_argument('--case', choices=('lookup', 'discovery', 'cleanup', 'power', 'webrtc'))
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -39,6 +39,7 @@ prefix = r'''
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <latch>
 #include <memory>
@@ -216,13 +217,34 @@ struct http_encoder_capabilities_t {
 void log_http_encoder_capabilities(const video::advertised_encoder_capabilities_t &,
                                    bool, std::string_view, std::string_view) {}
 static bool stream_active = false;
-bool has_stream_session_activity() { return stream_active; }
-bool has_active_or_stopping_stream_session(bool = true) { return has_stream_session_activity(); }
+namespace rtsp_stream {
+bool has_pending_launch_or_startup(bool) { return false; }
+int session_count_no_cleanup() { return stream_active ? 1 : 0; }
+}
+namespace stream::session {
+std::atomic_uint running_sessions, teardown_sessions, cleanup_reservations;
+}
+namespace webrtc_stream {
+bool has_active_or_pending_sessions() { return false; }
+bool has_capture_active() { return false; }
+bool has_teardown_in_progress() { return false; }
+}
+namespace platf::virtual_display_cleanup {
+static bool restoring = false;
+bool in_progress() { return restoring; }
+}
 std::mutex &stream_lifecycle_mutex() {
   static std::mutex mutex;
   return mutex;
 }
-''' + definition('http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', nvhttp)
+''' + '\n'.join([
+    next(line for line in nvhttp.splitlines()
+         if line.startswith('    bool has_active_or_stopping_stream_session(') and line.endswith(';')),
+    definition('bool has_stream_session_activity(', nvhttp),
+    definition('bool has_active_or_stopping_stream_session(',
+               nvhttp[nvhttp.rindex('    bool has_active_or_stopping_stream_session('):]),
+    definition('http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', nvhttp),
+])
 power_service = r'''
 namespace nvhttp::power_action {
 std::string new_token() { return std::string(64, 'a'); }
@@ -392,6 +414,8 @@ static void hybrid_setup(bool virtual_output) {
   probed_adapter.reset();
   probes = VDISPLAY::ensures = VDISPLAY::cleanups = 0;
   fail_probe = stream_active = false;
+  stream::session::cleanup_reservations = 0;
+  platf::virtual_display_cleanup::restoring = false;
   config::active_output = virtual_output ? "virtual-output" : "panel";
   config::video.virtual_display_mode = config::video_t::virtual_display_mode_e::enabled;
   display_device::active = true;
@@ -469,6 +493,60 @@ static void check_discovery() {
   assert(reply.probe_complete && reply.advertised.hevc_mode == 2 &&
          "ActivePanelUsesPanelCache");
   std::cout << "8 HTTP discovery adapter scenarios passed\n";
+}
+
+static void check_cleanup_discovery() {
+  using namespace video;
+  const auto check_cache = [](const char *name, int hevc, int av1, int pyrowave) {
+    const auto last_lease = state.next_pending_virtual_display_adapter_hint_lease;
+    http_encoder_capabilities_t result;
+    std::thread discovery([&] { result = advertised_encoder_capabilities_for_http(); });
+    discovery.join();
+    const auto &caps = result.advertised;
+    if (result.probe_complete != (hevc != 0) || caps.hevc_mode != hevc ||
+        caps.av1_mode != av1 || caps.pyrowave_mode != pyrowave || platf::dxgi::capture_tests != 0 ||
+        probes != 0 || VDISPLAY::ensures != 0 || VDISPLAY::cleanups != 0 ||
+        state.next_pending_virtual_display_adapter_hint_lease != last_lease) {
+      std::cerr << name << ": complete=" << result.probe_complete
+                << " modes=" << caps.hevc_mode << '/' << caps.av1_mode << '/' << caps.pyrowave_mode
+                << " capture lookups=" << platf::dxgi::capture_tests << '\n';
+      std::abort();
+    }
+  };
+
+  hybrid_setup(false);
+  config::active_output.clear();
+  cache_gpu(nvidia);
+  stream::session::cleanup_reservations = 1;
+  check_cache("CancelTailRetainsPreferredCache", 3, 3, 2);
+  cache_gpu(amd);
+  check_cache("CancelTailRejectsPanelCache", 0, 0, 0);
+
+  stream::session::cleanup_reservations = 0;
+  platf::virtual_display_cleanup::restoring = true;
+  check_cache("DisplayRestorationRejectsPanelCache", 0, 0, 0);
+  cache_gpu(nvidia);
+  check_cache("DisplayRestorationRetainsPreferredCache", 3, 3, 2);
+
+  hybrid_setup(false);
+  cache_gpu(amd);
+  stream_active = true;
+  stream::session::cleanup_reservations = 1;
+  check_cache("ActivePanelDuringCleanup", 2, 0, 0);
+
+  hybrid_setup(false);
+  config::active_output.clear();
+  cache_gpu(nvidia);
+  std::unique_lock launch_gate(stream_lifecycle_mutex());
+  stream::session::cleanup_reservations = 1;
+  check_cache("LaunchBeforeHint", 3, 3, 2);
+
+  platf::preferred.luid = amd;
+  const auto lease = set_pending_virtual_display_adapter_hint(nvidia);
+  assert(mark_pending_virtual_display_adapter_hint_ready_for_verification(lease));
+  check_cache("LaunchAfterHint", 3, 3, 2);
+  assert(clear_pending_virtual_display_adapter_hint(lease));
+  std::cout << "7 discovery cleanup scenarios passed\n";
 }
 
 static void check_power() {
@@ -552,6 +630,7 @@ int main(int argc, char **argv) {
   const std::string_view name = argv[1];
   if (name == "lookup") check_lookup();
   else if (name == "discovery") check_discovery();
+  else if (name == "cleanup") check_cleanup_discovery();
   else if (name == "power") check_power();
   else if (name == "webrtc") check_webrtc();
   else assert(false && "Unknown scenario");
@@ -573,7 +652,7 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         subprocess.run([args.compiler, *flags, str(cpp), '-o', str(binary)], check=True)
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
-        cases = (args.case,) if args.case else ('lookup', 'discovery', 'power', 'webrtc')
+        cases = (args.case,) if args.case else ('lookup', 'discovery', 'cleanup', 'power', 'webrtc')
         if not expect_success:
             cases = ('lookup',) if 'lookup' in cases else ()
         for case in cases:

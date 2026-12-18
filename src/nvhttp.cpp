@@ -864,11 +864,14 @@ namespace nvhttp {
       );
     }
 
-    bool has_active_or_stopping_stream_session(bool expire_pending = true);
+    bool has_active_or_stopping_stream_session();
 
     http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {
-      const auto idle_virtual_adapter = [](bool idle) -> std::optional<LUID> {
-        if (idle && config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
+      const auto idle_virtual_adapter = []() -> std::optional<LUID> {
+        // Cleanup reservations block probing, but discovery still describes
+        // the preferred virtual adapter when no protocol session owns capture.
+        if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
+            !has_stream_session_activity(false)) {
           const auto preferred = platf::resolve_preferred_render_adapter(
             config::video.adapter_name,
             config::video.adapter_pnp_id
@@ -897,7 +900,7 @@ namespace nvhttp {
       // A cache hit is read-only, even when another idle operation owns the
       // lifecycle gate. Skip pending-launch expiry on this observation path.
       auto caps = video::cached_encoder_capabilities(
-        idle_virtual_adapter(!has_active_or_stopping_stream_session(false)),
+        idle_virtual_adapter(),
         &probe_complete,
         &adapter_identity
       );
@@ -911,7 +914,7 @@ namespace nvhttp {
       }
 
       const bool idle = !has_active_or_stopping_stream_session();
-      const auto idle_virtual_required_adapter = idle_virtual_adapter(idle);
+      const auto idle_virtual_required_adapter = idle_virtual_adapter();
       caps = video::cached_encoder_capabilities(idle_virtual_required_adapter, &probe_complete, &adapter_identity);
       if (probe_complete) {
         return publish(std::move(caps), true, "matching-cache-after-gate");
@@ -969,7 +972,7 @@ namespace nvhttp {
       );
     }
 
-    bool has_active_or_stopping_stream_session(bool expire_pending) {
+    bool has_active_or_stopping_stream_session() {
       // Sample the generic/VDD cleanup signals on both sides of the protocol
       // activity snapshot. This closes both counter handoffs:
       //   launch: generic reservation -> pending protocol owner
@@ -979,7 +982,7 @@ namespace nvhttp {
           stream::session::cleanup_reservations.load(std::memory_order_acquire) != 0) {
         return true;
       }
-      if (has_stream_session_activity(expire_pending)) {
+      if (has_stream_session_activity()) {
         return true;
       }
       return platf::virtual_display_cleanup::in_progress() ||
