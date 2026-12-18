@@ -254,6 +254,15 @@ int main() {
    }
   }
  }
+ // The new virtual output is still listed under AMD, with NVIDIA preferred for rendering.
+ gpus={amd,nvidia}; config::video={}; config::output="display"; output_adapter=amd.name;
+ framegen::stream_start_policy_t hybrid;
+ hybrid.fps=120; hybrid.uses_virtual_display=true; hybrid.auto_virtual_framegen_limiter=true;
+ check(hybrid,"nvidia reflex");
+ hybrid.uses_virtual_display=false; hybrid.auto_virtual_framegen_limiter=false;
+ hybrid.physical_framegen_capture=true; hybrid.frame_generation_provider="game-provided";
+ check(hybrid,"front edge sync");
+
  // A missing/ambiguous configured identity must not fall through to an available NVIDIA GPU.
  gpus={amd,nvidia}; config::video={}; config::video.adapter_pnp_id="missing";
  config::output="display"; output_adapter="NVIDIA";

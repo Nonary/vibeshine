@@ -469,8 +469,40 @@ namespace video {
 
 #endif
 
-    probe_target_t resolve_probe_target(const bool materialize_capture_output = true) {
+    probe_target_t resolve_probe_target(
+      const bool materialize_capture_output = true,
+      const std::optional<platf::adapter_id_t> &idle_virtual_adapter = std::nullopt
+    ) {
 #ifdef _WIN32
+      std::optional<LUID> pending_virtual_display_adapter_hint;
+      bool pending_virtual_display_adapter_hint_ready_for_verification = false;
+      {
+        auto &state = encoder_probe_cache_state();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        pending_virtual_display_adapter_hint =
+          state.pending_virtual_display_adapter_hint;
+        pending_virtual_display_adapter_hint_ready_for_verification =
+          state.pending_virtual_display_adapter_hint_ready_for_verification;
+      }
+      // A cache lookup needs only the expected adapter. Prefer the live lease
+      // over discovery's request-local preference without enumerating outputs.
+      if (!materialize_capture_output && (pending_virtual_display_adapter_hint || idle_virtual_adapter)) {
+        const auto adapter = pending_virtual_display_adapter_hint ?
+                               adapter_id_from_luid(*pending_virtual_display_adapter_hint) :
+                               *idle_virtual_adapter;
+        return probe_target_t {
+          .display_name = {},
+          .required_adapter = adapter,
+          .adapter_identity = probe_adapter_identity_t {
+            .identity = adapter_cache_identity(adapter),
+            .source = pending_virtual_display_adapter_hint ?
+                        "pending-virtual-display-adapter-cache-lookup" :
+                        "idle-virtual-display-adapter-cache-lookup",
+            .resolved = true,
+          },
+        };
+      }
+
       const auto active_output = config::get_active_output_name();
       const auto mapped_output = display_device::map_output_name(active_output);
       const bool mapped_output_is_active =
@@ -492,33 +524,8 @@ namespace video {
         return output_adapter && platf::adapter_luid_equal(*output_adapter.luid, adapter_luid);
       };
 
-      std::optional<LUID> pending_virtual_display_adapter_hint;
-      bool pending_virtual_display_adapter_hint_ready_for_verification = false;
-      {
-        auto &state = encoder_probe_cache_state();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        pending_virtual_display_adapter_hint =
-          state.pending_virtual_display_adapter_hint;
-        pending_virtual_display_adapter_hint_ready_for_verification =
-          state.pending_virtual_display_adapter_hint_ready_for_verification;
-      }
       if (pending_virtual_display_adapter_hint) {
         const auto pending_adapter = adapter_id_from_luid(*pending_virtual_display_adapter_hint);
-        // A cache lookup needs only the expected adapter identity. Materializing
-        // a capture output here creates a D3D device even on a positive cache
-        // hit, repeatedly waking the GPU while clients poll /serverinfo.
-        // Actual probes still select a capture target and must observe this
-        // adapter before they can own a successful capability entry.
-        if (!materialize_capture_output) {
-          return probe_target_t {
-            .required_adapter = pending_adapter,
-            .adapter_identity = probe_adapter_identity_t {
-              .identity = luid_cache_identity(*pending_virtual_display_adapter_hint),
-              .source = "pending-virtual-display-adapter-cache-lookup",
-              .resolved = true,
-            },
-          };
-        }
         std::optional<LUID> observed_adapter;
         std::string_view observed_source;
         if (current_wgc_identity) {
@@ -720,6 +727,7 @@ namespace video {
       };
 #else
       (void) materialize_capture_output;
+      (void) idle_virtual_adapter;
       const auto active_output = display_device::map_output_name(config::get_active_output_name());
       return probe_target_t {
         .display_name =
@@ -2762,6 +2770,28 @@ namespace video {
                                      advertised_encoder_capabilities_t {},
       };
     }
+
+    advertised_encoder_capabilities_t advertised_capabilities_for_status(
+      const probe_cache_key_t &current_key,
+      const encoder_probe_status_t &probe_status,
+      bool *probe_complete,
+      std::string *adapter_identity
+    ) {
+      // Capability globals describe the last successful probe, which may belong
+      // to a different adapter key. Never publish those stale positive values
+      // when the current identity has not produced a successful probe.
+      if (probe_complete) {
+        *probe_complete = probe_status.successful;
+      }
+      if (adapter_identity) {
+        *adapter_identity = current_key.adapter_identity;
+      }
+      if (!probe_status.successful) {
+        log_probe_cache_miss(current_key);
+        return {};
+      }
+      return probe_status.advertised_capabilities;
+    }
   }  // namespace
 
   bool has_attempted_encoder_probe() {
@@ -2781,6 +2811,19 @@ namespace video {
   }
 
 #ifdef _WIN32
+  advertised_encoder_capabilities_t cached_encoder_capabilities(
+    const std::optional<LUID> &idle_virtual_adapter,
+    bool *probe_complete,
+    std::string *adapter_identity
+  ) {
+    const auto target = resolve_probe_target(
+      false,
+      idle_virtual_adapter ? std::optional {adapter_id_from_luid(*idle_virtual_adapter)} : std::nullopt
+    );
+    const auto key = build_probe_cache_key(&target);
+    return advertised_capabilities_for_status(key, encoder_probe_status_for_key(key), probe_complete, adapter_identity);
+  }
+
   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid) {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -2866,20 +2909,7 @@ namespace video {
       }
     }
 
-    // Capability globals describe the last successful probe, which may belong
-    // to a different adapter key. Never publish those stale positive values
-    // when the current identity has not produced a successful probe.
-    if (probe_complete) {
-      *probe_complete = probe_status.successful;
-    }
-    if (adapter_identity) {
-      *adapter_identity = current_key.adapter_identity;
-    }
-    if (!probe_status.successful) {
-      log_probe_cache_miss(current_key);
-      return {};
-    }
-    return probe_status.advertised_capabilities;
+    return advertised_capabilities_for_status(current_key, probe_status, probe_complete, adapter_identity);
   }
 
   void reset_display(

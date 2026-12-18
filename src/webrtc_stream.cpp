@@ -199,7 +199,8 @@ namespace webrtc_stream {
     void prepare_virtual_display_for_webrtc_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
-      std::optional<config::runtime_output_override_lease_t> &output_override_lease
+      std::optional<config::runtime_output_override_lease_t> &output_override_lease,
+      std::optional<video::encoder_probe_adapter_hint_lease_t> &pending_adapter_hint
     ) {
       if (!session) {
         return;
@@ -565,6 +566,14 @@ namespace webrtc_stream {
         );
 
       if (display_info) {
+        // Use the same render preference as the driver request during startup.
+        const auto intended_adapter = platf::resolve_preferred_render_adapter(
+          config::video.adapter_name,
+          config::video.adapter_pnp_id
+        );
+        if (intended_adapter) {
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(*intended_adapter.luid);
+        }
         session->virtual_display = true;
         session->virtual_display_failed = false;
         if (display_info->device_id && !display_info->device_id->empty()) {
@@ -583,6 +592,9 @@ namespace webrtc_stream {
         session->virtual_display_hdr_enabled = display_info->hdr_enabled;
         if (!session->virtual_display_device_id.empty()) {
           publish_output_override(session->virtual_display_device_id);
+          if (pending_adapter_hint) {
+            (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
+          }
         }
 
         VDISPLAY::VirtualDisplayRecoveryParams recovery_params;
@@ -3396,6 +3408,14 @@ namespace webrtc_stream {
         }
       });
 #endif
+#ifdef _WIN32
+      std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
+      auto pending_adapter_hint_guard = util::fail_guard([&] {
+        if (pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+        }
+      });
+#endif
 #ifdef __linux__
       bool linux_private_display_prepared = false;
       auto linux_private_display_guard = util::fail_guard([&]() {
@@ -3436,7 +3456,8 @@ namespace webrtc_stream {
         prepare_virtual_display_for_webrtc_session(
           launch_session,
           allow_display_changes,
-          pending_output_override_lease
+          pending_output_override_lease,
+          pending_adapter_hint
         );
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
