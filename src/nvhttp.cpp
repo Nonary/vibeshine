@@ -867,10 +867,13 @@ namespace nvhttp {
     bool has_active_or_stopping_stream_session();
 
     http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {
+      // Launch and resume hold this gate while using the shared adapter hint.
+      // Keep the idle hint and its cleanup inside the gate, even on cache hits.
+      std::unique_lock<std::mutex> lifecycle_lock(stream_lifecycle_mutex(), std::try_to_lock);
+      const bool idle = lifecycle_lock.owns_lock() && !has_active_or_stopping_stream_session();
       std::optional<video::encoder_probe_adapter_hint_lease_t> idle_virtual_adapter_hint;
       std::optional<LUID> idle_virtual_required_adapter;
-      if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
-          !has_stream_session_activity()) {
+      if (idle && config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
         const auto intended_adapter = platf::resolve_preferred_render_adapter(
           config::video.adapter_name,
           config::video.adapter_pnp_id
@@ -906,22 +909,10 @@ namespace nvhttp {
         return publish(std::move(caps), true, "matching-cache");
       }
 
-      // Session starts publish their pending owner while holding this gate.
-      // Hold it through the idle decision and temporary-display probe so a
-      // new start cannot enter between the counter samples below.
-      std::unique_lock<std::mutex> lifecycle_lock(
-        stream_lifecycle_mutex(),
-        std::try_to_lock
-      );
       if (!lifecycle_lock.owns_lock()) {
         return publish(std::move(caps), false, "lifecycle-gate");
       }
-      caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
-      if (probe_complete) {
-        return publish(std::move(caps), true, "matching-cache-after-gate");
-      }
-
-      if (has_active_or_stopping_stream_session()) {
+      if (!idle || has_active_or_stopping_stream_session()) {
         return publish(std::move(caps), false, "active-or-stopping-session");
       }
 
