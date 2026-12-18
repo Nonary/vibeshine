@@ -483,6 +483,11 @@ namespace platf::dxgi {
     wchar_t pipe_name[40];
   };
 
+  enum class MissingPipePolicy {
+    Retry,
+    Defer  ///< Return quietly when the listener is absent so the caller can poll.
+  };
+
   class NamedPipeFactory: public IAsyncPipeFactory {
   public:
     using SecurityDescriptorBuilder = std::function<bool(SECURITY_DESCRIPTOR &desc, PACL *out_pacl)>;
@@ -497,7 +502,8 @@ namespace platf::dxgi {
     std::unique_ptr<INamedPipe> create_client(
       const std::string &pipe_name,
       const std::function<bool()> &cancelled,
-      std::chrono::steady_clock::time_point operation_deadline
+      std::chrono::steady_clock::time_point operation_deadline,
+      MissingPipePolicy missing = MissingPipePolicy::Retry
     );
 
     /**
@@ -594,7 +600,8 @@ namespace platf::dxgi {
     winrt::file_handle create_client_pipe(
       const std::wstring &fullPipeName,
       const std::function<bool()> &cancelled,
-      std::chrono::steady_clock::time_point operation_deadline
+      std::chrono::steady_clock::time_point operation_deadline,
+      MissingPipePolicy missing
     ) const;
 
     bool _client_data_access_only = false;
@@ -656,7 +663,8 @@ namespace platf::dxgi {
     std::unique_ptr<INamedPipe> create_client(
       const std::string &pipe_name,
       const std::function<bool()> &cancelled,
-      std::chrono::steady_clock::time_point operation_deadline
+      std::chrono::steady_clock::time_point operation_deadline,
+      MissingPipePolicy missing = MissingPipePolicy::Retry
     );
 
     // Forward a custom SD builder into the underlying NamedPipeFactory

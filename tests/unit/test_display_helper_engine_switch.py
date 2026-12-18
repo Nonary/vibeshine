@@ -15,7 +15,7 @@ def main():
     text = (subprocess.check_output(['git', '-C', str(root), 'show', f'{args.revision}:{path}'], text=True)
             if args.revision else (root / path).read_text())
     start = text.index('        if (!engine_matches) {')
-    end = text.index('\n      } else {\n        // Process exited', start)
+    end = text.index('\n      }\n      if (wait != WAIT_TIMEOUT) {\n        // Process exited', start)
     branch = text[start:end]
     program = r'''
 #include <chrono>
@@ -42,6 +42,7 @@ bool wait_for_process_with_cancellation(auto, auto, auto, DWORD &result, auto) {
   result=wait_status; return wait_ok;
 }
 void GetExitCodeProcess(auto, DWORD *code) { *code=0; }
+DWORD WaitForSingleObject(int, int) { return wait_status; }
 DWORD GetLastError() { return 6; }
 namespace platf::display_helper_client {
   bool reset_connection_cancellable(auto, auto) { return reset_ok; }
@@ -52,6 +53,7 @@ namespace platf::display_helper_client {
 bool existing_helper(bool engine_matches, bool force_restart) {
   const bool legacy_engine=false, shutdown_class_caller=false;
   int h=1, pid=2;
+  DWORD wait=WAIT_TIMEOUT;
   std::function<bool()> cancellation_predicate;
   auto operation_deadline=std::chrono::steady_clock::time_point::max();
 @BRANCH@

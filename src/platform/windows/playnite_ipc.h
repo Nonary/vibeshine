@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -88,6 +89,7 @@ namespace platf::playnite {
     std::thread worker_;
     std::unique_ptr<platf::dxgi::AsyncNamedPipe> pipe_;
     mutable std::mutex pipe_mutex_;
+    std::condition_variable retry_cv_;
     std::function<void(std::span<const uint8_t>)> handler_;
     std::function<void()> connected_handler_;
     std::function<void()> disconnected_handler_;

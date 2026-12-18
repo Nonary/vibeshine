@@ -1579,7 +1579,6 @@ namespace {
     if (!force_enable && !dd_feature_enabled()) {
       return false;
     }
-    const bool shutting_down = shutdown_requested();
     std::unique_lock<std::mutex> lg(helper_mutex(), std::defer_lock);
     while (!lg.try_lock()) {
       if (!sleep_with_cancellation(
@@ -1683,12 +1682,14 @@ namespace {
                 operation_deadline)) {
             return false;
           }
-          BOOST_LOG(warning) << "Display helper process ping failed; keeping existing instance and deferring restart.";
-          note_helper_start_failure("failed ping");
-          return false;
-        }
-
-        if (engine_matches) {
+          // The helper may have completed its idle shutdown during the probes.
+          wait = WaitForSingleObject(h, 0);
+          if (wait != WAIT_OBJECT_0) {
+            BOOST_LOG(warning) << "Display helper process ping failed; keeping existing instance and deferring restart.";
+            note_helper_start_failure("failed ping");
+            return false;
+          }
+        } else {
           if (platf::display_helper_client::send_ping_fast(
                 100,
                 operation_deadline)) {
@@ -1741,7 +1742,8 @@ namespace {
             return false;
           }
         }
-      } else {
+      }
+      if (wait != WAIT_TIMEOUT) {
         // Process exited; fall through to restart
         platf::display_helper_client::set_expected_helper_process_id(0);
         platf::display_helper_client::set_private_control_pipe_name({});
@@ -1751,7 +1753,7 @@ namespace {
         g_running_helper_legacy.reset();
       }
     }
-    if (shutting_down ||
+    if (shutdown_requested() ||
         cancellation_requested(cancellation_predicate) ||
         operation_deadline_expired(operation_deadline)) {
       return false;
