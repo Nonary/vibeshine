@@ -483,6 +483,14 @@ namespace video {
   );
 
 #ifdef _WIN32
+  // Look up the full cache key without probing or changing the shared adapter
+  // hint. An existing hint takes precedence over the idle display preference.
+  advertised_encoder_capabilities_t cached_encoder_capabilities(
+    const std::optional<LUID> &idle_virtual_adapter,
+    bool *probe_complete,
+    std::string *adapter_identity
+  );
+
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.

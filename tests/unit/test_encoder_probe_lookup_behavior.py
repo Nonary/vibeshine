@@ -3,7 +3,7 @@
 
 No Windows device is opened. The old eager key path is compiled as a negative
 control and must fail the same no-capture-on-cache-lookup assertions.
-Windows HTTP discovery is also compiled to test launch-hint ownership.
+Also exercise discovery and WebRTC startup selection with deterministic GPU and sleep boundaries.
 """
 import argparse
 import os
@@ -14,10 +14,14 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
+parser.add_argument('--case', choices=('lookup', 'discovery', 'power', 'webrtc'))
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
 nvhttp = (root / 'src/nvhttp.cpp').read_text()
+power = (root / 'src/power_action.cpp').read_text()
+video_header = (root / 'src/video.h').read_text()
+webrtc = (root / 'src/webrtc_stream.cpp').read_text()
 
 
 def definition(marker, source=source):
@@ -32,9 +36,12 @@ def definition(marker, source=source):
 
 
 prefix = r'''
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <latch>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -42,11 +49,20 @@ prefix = r'''
 #include <string_view>
 #include <thread>
 #include <utility>
+#include "src/power_action.h"
 #include "src/video_encoder_probe_policy.h"
 #ifndef _WIN32
 #define _WIN32 1
 #endif
+using namespace std::literals;
 struct LUID { unsigned long LowPart; long HighPart; };
+static std::latch *lookup_entered, *release_lookup;
+static void pause_lookup() {
+  if (lookup_entered) {
+    lookup_entered->count_down();
+    release_lookup->wait();
+  }
+}
 namespace platf {
 struct adapter_id_t { long high_part; unsigned long low_part; bool operator==(const adapter_id_t &) const = default; };
 enum class mem_type_e { dxgi };
@@ -58,7 +74,7 @@ struct resolution_t {
 static resolution_t configured, mapped, preferred;
 inline resolution_t resolve_adapter(const std::string &, const std::string &) { return configured; }
 inline resolution_t resolve_output_adapter(const std::string &) { return mapped; }
-inline resolution_t resolve_preferred_render_adapter(const std::string &, const std::string &) { return preferred; }
+inline resolution_t resolve_preferred_render_adapter(const std::string &, const std::string &) { pause_lookup(); return preferred; }
 inline bool adapter_luid_equal(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
 inline const char *adapter_resolution_status_name(int) { return "missing"; }
 namespace dxgi {
@@ -86,6 +102,10 @@ struct video_t {
   std::string encoder, adapter_name, adapter_pnp_id;
   int hevc_mode = 0, av1_mode = 0;
   bool pyrowave = false;
+  struct dd_t {
+    enum class hdr_request_override_e { disabled, force_on, force_off };
+    hdr_request_override_e hdr_request_override = hdr_request_override_e::disabled;
+  } dd;
   struct {
     int amd_coder = 0, amd_ltr_frames = 0, amd_input_queue_size = 0, amd_av1_tiles = 0;
     std::optional<int> amd_usage_h264, amd_usage_hevc, amd_usage_av1,
@@ -98,24 +118,20 @@ struct video_t {
 }
 namespace display_device {
 static bool active = false;
-inline std::string map_output_name(const std::string &s) { return s; }
+inline std::string map_output_name(const std::string &s) { pause_lookup(); return s; }
 inline bool output_is_active(const std::string &) { return active; }
 }
 struct gate_t { bool quarantined = false; bool is_quarantined() const { return quarantined; } } native_amf_lifecycle_gate;
-struct state_t {
-  std::mutex mutex;
-  std::optional<LUID> pending_virtual_display_adapter_hint;
-  std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
-  std::uint64_t next_pending_virtual_display_adapter_hint_lease = 0;
-  bool pending_virtual_display_adapter_hint_ready_for_verification = false;
-};
-static state_t state;
-state_t &encoder_probe_cache_state() { return state; }
 '''
 production = '\n'.join([
     definition('struct probe_cache_key_t') + ';',
     definition('struct probe_adapter_identity_t') + ';',
     definition('struct probe_target_t') + ';',
+    'namespace video {' + definition('struct advertised_encoder_capabilities_t', video_header) + ';}',
+    'using video::advertised_encoder_capabilities_t;',
+    definition('struct EncoderProbeCacheState') + ';',
+    definition('EncoderProbeCacheState &encoder_probe_cache_state()'),
+    'static auto &state = encoder_probe_cache_state();',
     definition('platf::adapter_id_t adapter_id_from_luid'),
     definition('std::string adapter_cache_identity'),
     definition('std::string luid_cache_identity'),
@@ -138,35 +154,60 @@ using encoder_probe_adapter_hint_lease_t = std::uint64_t;
     definition('bool mark_pending_virtual_display_adapter_hint_ready_for_verification('),
     definition('bool clear_pending_virtual_display_adapter_hint('),
 ]) + r'''
-struct advertised_encoder_capabilities_t {};
-static std::string cached_adapter;
-static int probes = 0;
+namespace {
+void log_probe_cache_miss(const probe_cache_key_t &) {}
+static int probes;
+static bool fail_probe;
 static std::optional<platf::adapter_id_t> probed_adapter;
-advertised_encoder_capabilities_t advertised_encoder_capabilities(
-    bool probe, bool *complete, std::string *identity) {
-  *identity = build_probe_cache_key().adapter_identity;
-  if (probe) {
-    ++probes;
-    probed_adapter = resolve_probe_target().required_adapter;
-    cached_adapter = *identity;
-  }
-  *complete = *identity == cached_adapter;
-  return {};
+static std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns;
+void cache_capabilities(probe_cache_key_t key) {
+  state.valid = true;
+  state.cache_key = std::move(key);
+  state.advertised_capabilities = state.cache_key->adapter_identity == "luid=0:93224" ?
+                                  advertised_encoder_capabilities_t {3, 3, 2, {}} :
+                                  advertised_encoder_capabilities_t {2, 0, 0, {}};
 }
+}
+int probe_encoders() {
+  ++probes;
+  const auto target = resolve_probe_target();
+  probed_adapter = target.required_adapter;
+  if (fail_probe) return -1;
+  cache_capabilities(build_probe_cache_key(&target));
+  return 0;
+}
+advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);
+advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool * = nullptr);
+''' + '\n'.join([
+    definition('struct encoder_probe_status_t') + ';',
+    definition('encoder_probe_status_t encoder_probe_status_for_key('),
+    definition('bool has_successful_encoder_probe()'),
+    *[definition(marker) for marker in (
+        'advertised_encoder_capabilities_t advertised_capabilities_for_status(',
+        'advertised_encoder_capabilities_t cached_encoder_capabilities(',
+    ) if marker in source],
+    definition('advertised_encoder_capabilities_t advertised_encoder_capabilities('
+               '\n    const bool probe_before_negative,\n    bool *probe_complete\n'),
+    definition('advertised_encoder_capabilities_t advertised_encoder_capabilities('
+               '\n    const bool probe_before_negative,\n    bool *probe_complete,'),
+]) + r'''
 }
 namespace VDISPLAY {
-struct ensure_result_t {
+struct ensure_display_result {
   bool owns_temporary_probe_request() const { return true; }
   bool ready_for_capture() const { return false; }
 };
 static int ensures = 0, cleanups = 0;
 static std::optional<platf::adapter_id_t> ensured_adapter;
-ensure_result_t ensure_display(const std::optional<LUID> &required) {
+ensure_display_result ensure_display(const std::optional<LUID> &required = std::nullopt) {
   ++ensures;
   ensured_adapter = required ? std::optional {adapter_id_from_luid(*required)} : std::nullopt;
   return {};
 }
-void cleanup_ensure_display(const ensure_result_t &) { ++cleanups; }
+void cleanup_ensure_display(const ensure_display_result &) { ++cleanups; }
+namespace policy {
+bool should_ensure_probe_display(bool virtual_display) { return !virtual_display; }
+}
 }
 struct http_encoder_capabilities_t {
   video::advertised_encoder_capabilities_t advertised;
@@ -176,12 +217,78 @@ void log_http_encoder_capabilities(const video::advertised_encoder_capabilities_
                                    bool, std::string_view, std::string_view) {}
 static bool stream_active = false;
 bool has_stream_session_activity() { return stream_active; }
-bool has_active_or_stopping_stream_session() { return has_stream_session_activity(); }
+bool has_active_or_stopping_stream_session(bool = true) { return has_stream_session_activity(); }
 std::mutex &stream_lifecycle_mutex() {
   static std::mutex mutex;
   return mutex;
 }
 ''' + definition('http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', nvhttp)
+power_service = r'''
+namespace nvhttp::power_action {
+std::string new_token() { return std::string(64, 'a'); }
+''' + '\n'.join(definition(marker, power) for marker in (
+    'bool valid_token(', 'bool activity_t::busy()', 'service_t::service_t(',
+    'response_t service_t::capabilities(', 'result_e service_t::sleep(',
+)) + '}\n'
+
+start_capture = definition('std::optional<std::string> start_webrtc_capture(', webrtc)
+prepare_display = definition('void prepare_virtual_display_for_webrtc_session(', webrtc)
+prepare_begin = start_capture.index('        prepare_virtual_display_for_webrtc_session(')
+prepare_call = start_capture[prepare_begin:start_capture.index('        );', prepare_begin) + len('        );\n')]
+hint_guard = ''
+if 'auto pending_adapter_hint_guard' in start_capture:
+    begin = start_capture.index('      std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;')
+    hint_guard = start_capture[begin:start_capture.index('#endif', begin)]
+probe_start = start_capture.index('        if (!video::has_successful_encoder_probe())')
+probe = start_capture[probe_start:start_capture.index('#else', probe_start)]
+validation_start = start_capture.index('      if (const auto capability_error = validate_requested_video_capabilities(options))')
+validation = start_capture[validation_start:start_capture.index('      // Capability probing', validation_start)]
+
+web_startup = r'''
+struct SessionOptions { std::optional<std::string> codec; std::optional<bool> hdr; };
+namespace config { using runtime_output_override_lease_t = int; }
+namespace rtsp_stream {
+struct launch_session_t {
+  bool virtual_display = false, virtual_display_failed = false;
+  std::string virtual_display_device_id, unique_id;
+  std::optional<int> virtual_display_ready_since;
+  std::optional<bool> virtual_display_hdr_enabled;
+};
+}
+namespace VDISPLAY {
+std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
+    const std::string &, const std::string &, const std::string &, bool) { return {}; }
+namespace policy { bool allow_generic_resume_fallback() { return false; } }
+}
+static bool create_virtual_display;
+''' + prepare_display[:prepare_display.index(') {') + 3] + r'''
+  (void) allow_display_changes;
+  (void) output_override_lease;
+  struct display_result_t {
+    std::optional<std::string> device_id;
+    std::optional<int> ready_since;
+    std::optional<bool> hdr_enabled;
+  };
+  const auto display_info = create_virtual_display ?
+    std::optional {display_result_t {"virtual-output", 0, true}} : std::nullopt;
+  const std::string client_label = "fixture";
+  const auto publish_output_override = [](const std::string &name) {
+    config::active_output = name;
+  };
+''' + prepare_display[prepare_display.index('      if (display_info) {'):
+                      prepare_display.index('        VDISPLAY::VirtualDisplayRecoveryParams recovery_params;')] + r'''
+  }
+}
+''' + definition('std::optional<std::string> validate_requested_video_capabilities(', webrtc) + r'''
+std::optional<std::string> web_start(const SessionOptions &options, bool rtsp_active) {
+  std::lock_guard gate(stream_lifecycle_mutex());
+  const auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+  std::optional<config::runtime_output_override_lease_t> pending_output_override_lease;
+  const bool allow_display_changes = !rtsp_active;
+''' + hint_guard + '  if (!rtsp_active) {\n' + prepare_call + probe + '  }\n' + validation + r'''
+  return std::nullopt;
+}
+'''
 main = r'''
 static const LUID a {1, 0}, b {2, 0};
 static void reset() {
@@ -196,7 +303,7 @@ static void reset() {
   state.pending_virtual_display_adapter_hint_ready_for_verification = false;
   native_amf_lifecycle_gate.quarantined = false;
 }
-int main() {
+static void check_lookup() {
   reset();
   state.pending_virtual_display_adapter_hint = a;
   const auto cached = build_probe_cache_key();
@@ -272,18 +379,40 @@ int main() {
   assert(build_probe_cache_key().adapter_identity == "luid=0:2");
   assert(platf::dxgi::capture_tests == 2);
 
-  // Model discovery on its own worker before launch publishes a pending RTSP
-  // owner. DXGI still reports AMD, and WGC has yet to identify the output.
+}
+
+static const LUID nvidia {93224, 0}, amd {106247, 0};
+
+static void hybrid_setup(bool virtual_output) {
+  using namespace video;
   reset();
-  const LUID nvidia {93224, 0}, amd {106247, 0};
-  config::active_output = "virtual-output";
+  state.valid = false;
+  state.cache_key.reset();
+  state.attempted_cache_key.reset();
+  probed_adapter.reset();
+  probes = VDISPLAY::ensures = VDISPLAY::cleanups = 0;
+  fail_probe = stream_active = false;
+  config::active_output = virtual_output ? "virtual-output" : "panel";
   config::video.virtual_display_mode = config::video_t::virtual_display_mode_e::enabled;
   display_device::active = true;
   platf::mapped.luid = amd;
   platf::preferred.luid = nvidia;
+  platf::dxgi::automatic = platf::dxgi::capture_output_identity_t {"panel", adapter_id_from_luid(amd)};
+}
+
+static void cache_gpu(const LUID &luid) {
+  const auto lease = video::set_pending_virtual_display_adapter_hint(luid);
+  video::cache_capabilities(build_probe_cache_key());
+  assert(video::clear_pending_virtual_display_adapter_hint(lease));
+}
+
+static void check_discovery() {
   using namespace video;
   for (const bool cache_hit : {true, false}) {
-    cached_adapter = cache_hit ? "luid=0:93224" : "";
+    hybrid_setup(true);
+    // Deliberately give discovery a different preference from the launch lease.
+    platf::preferred.luid = amd;
+    if (cache_hit) cache_gpu(nvidia);
     std::unique_lock launch_lock(stream_lifecycle_mutex());
     const auto lease = set_pending_virtual_display_adapter_hint(nvidia);
     assert(mark_pending_virtual_display_adapter_hint_ready_for_verification(lease));
@@ -291,28 +420,141 @@ int main() {
     std::thread discovery([&] { reply = advertised_encoder_capabilities_for_http(); });
     discovery.join();
 
-    const auto launch_target = resolve_probe_target();
-    assert(launch_target.required_adapter == adapter_id_from_luid(nvidia) &&
-           "HTTP discovery erased the launch adapter before the probe");
+    assert(resolve_probe_target().required_adapter == adapter_id_from_luid(nvidia));
     assert(reply.probe_complete == cache_hit);
-    assert(build_probe_cache_key().adapter_identity == "luid=0:93224");
     assert(probes == 0 && VDISPLAY::ensures == 0 && VDISPLAY::cleanups == 0);
     assert(clear_pending_virtual_display_adapter_hint(lease));
   }
 
-  // Idle discovery still matches or probes the preferred GPU, even with the
-  // AMD output visible. Its temporary hint disappears when the call returns.
-  cached_adapter = "luid=0:93224";
+  hybrid_setup(false);
+  cache_gpu(nvidia);
   assert(advertised_encoder_capabilities_for_http().probe_complete);
   assert(probes == 0 && VDISPLAY::ensures == 0 && VDISPLAY::cleanups == 0);
-  assert(resolve_probe_target().required_adapter == adapter_id_from_luid(amd));
-  cached_adapter.clear();
+  assert(!state.pending_virtual_display_adapter_hint);
+  state.valid = false;
   assert(advertised_encoder_capabilities_for_http().probe_complete);
   assert(probes == 1 && probed_adapter == adapter_id_from_luid(nvidia));
   assert(VDISPLAY::ensures == 1 && VDISPLAY::cleanups == 1);
   assert(VDISPLAY::ensured_adapter == adapter_id_from_luid(nvidia));
-  assert(resolve_probe_target().required_adapter == adapter_id_from_luid(amd));
-  std::cout << "4 HTTP discovery adapter scenarios passed\n";
+  assert(!state.pending_virtual_display_adapter_hint);
+
+  hybrid_setup(false);
+  config::active_output.clear();  // Automatic desktop compatibility would enumerate AMD.
+  std::unique_lock bandwidth_gate(stream_lifecycle_mutex());
+  const auto discover = [] {
+    http_encoder_capabilities_t result;
+    std::thread worker([&] { result = advertised_encoder_capabilities_for_http(); });
+    worker.join();
+    return result;
+  };
+  cache_gpu(nvidia);
+  auto reply = discover();
+  assert(reply.probe_complete && reply.advertised.hevc_mode == 3 &&
+         reply.advertised.av1_mode == 3 && reply.advertised.pyrowave_mode == 2 &&
+         "IdleVirtualDuringBandwidthCheck must retain the NVIDIA capabilities");
+  config::video.hevc_mode = 2;
+  assert(!discover().probe_complete && "Cache lookup must check the encoder configuration");
+  config::video.hevc_mode = 0;
+  cache_gpu(amd);
+  reply = discover();
+  assert(!reply.probe_complete && reply.advertised.hevc_mode == 0 &&
+         "IdleVirtualDoesNotBorrowPanelCache");
+  assert(platf::dxgi::capture_tests == 0);
+  assert(probes == 0 && VDISPLAY::ensures == 0 && VDISPLAY::cleanups == 0);
+  assert(!state.pending_virtual_display_adapter_hint);
+
+  stream_active = true;
+  config::active_output = "panel";
+  reply = discover();
+  assert(reply.probe_complete && reply.advertised.hevc_mode == 2 &&
+         "ActivePanelUsesPanelCache");
+  std::cout << "8 HTTP discovery adapter scenarios passed\n";
+}
+
+static void check_power() {
+  namespace power = nvhttp::power_action;
+  for (const bool virtual_display : {false, true}) {
+    hybrid_setup(false);
+    if (!virtual_display) config::video.virtual_display_mode = config::video_t::virtual_display_mode_e::disabled;
+    cache_gpu(virtual_display ? nvidia : amd);
+    power::service_t service(stream_lifecycle_mutex());
+    const auto now = power::service_t::clock::time_point {};
+    int status = 0, suspends = 0;
+    const power::hooks_t hooks {
+      [] { return power::authority_t {"paired-client", true}; },
+      [] { return true; },
+      [] { return power::activity_t {}; },
+      [&] { ++suspends; return true; },
+      [&](const power::response_t &reply) { status = reply.status; return true; },
+    };
+    const auto permissions = service.capabilities(hooks, now);
+    assert(permissions.available);
+    std::latch entered(1), release(1);
+    lookup_entered = &entered;
+    release_lookup = &release;
+    http_encoder_capabilities_t reply;
+    std::thread discovery([&] { reply = advertised_encoder_capabilities_for_http(); });
+    entered.wait();
+    const auto result = service.sleep({"POST", permissions.token, true}, hooks, now);
+    release.count_down();
+    discovery.join();
+    lookup_entered = release_lookup = nullptr;
+    assert(reply.probe_complete);
+    assert(status == 202 && suspends == 1 && result == power::result_e::requested &&
+           "A discovery cache hit must allow idle sleep");
+
+    const auto next = service.capabilities(hooks, now);
+    assert(next.available);
+    std::unique_lock launch_gate(stream_lifecycle_mutex());
+    std::thread sleeper([&] { service.sleep({"POST", next.token, true}, hooks, now); });
+    sleeper.join();
+    assert(status == 409 && suspends == 1 && "A launch must still exclude sleep");
+  }
+  std::cout << "4 sleep admission scenarios passed\n";
+}
+
+static void check_webrtc() {
+  using namespace video;
+  for (const bool virtual_display : {true, false}) {
+    for (const bool cached : {false, true}) {
+      hybrid_setup(false);
+      create_virtual_display = virtual_display;
+      const auto &expected = virtual_display ? nvidia : amd;
+      if (cached) cache_gpu(expected);
+      const auto error = web_start({"hevc", virtual_display}, false);
+      if (error) std::cerr << *error << '\n';
+      assert((cached ? probes == 0 : probes == 1 && probed_adapter == adapter_id_from_luid(expected)) &&
+             "WebRTC must probe or reuse the selected render adapter");
+      assert(!error && !state.pending_virtual_display_adapter_hint);
+    }
+  }
+
+  hybrid_setup(false);
+  create_virtual_display = true;
+  cache_gpu(amd);
+  assert(!web_start({"hevc", false}, true));  // RTSP supplies the existing capture.
+  assert(probes == 0 && !state.pending_virtual_display_adapter_hint);
+
+  hybrid_setup(false);
+  fail_probe = true;
+  assert(web_start({"hevc", true}, false));
+  assert(probed_adapter == adapter_id_from_luid(nvidia) && !state.pending_virtual_display_adapter_hint);
+
+  hybrid_setup(false);
+  cache_gpu(nvidia);
+  assert(web_start({"h264", true}, false));  // Capability validation rejects H.264 HDR.
+  assert(probes == 0 && !state.pending_virtual_display_adapter_hint);
+  std::cout << "7 WebRTC adapter scenarios passed\n";
+}
+
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  const std::string_view name = argv[1];
+  if (name == "lookup") check_lookup();
+  else if (name == "discovery") check_discovery();
+  else if (name == "power") check_power();
+  else if (name == "webrtc") check_webrtc();
+  else assert(false && "Unknown scenario");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
@@ -321,18 +563,24 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
         ('old-eager-key', production.replace('resolve_probe_target(false).adapter_identity',
                                              'resolve_probe_target().adapter_identity'), False),
     ]:
+        if not expect_success and args.case not in (None, 'lookup'):
+            continue
         cpp = Path(temp) / (name + '.cpp')
         binary = Path(temp) / name
-        cpp.write_text(prefix + code + http_discovery + main)
+        cpp.write_text(prefix + code + http_discovery + power_service + web_startup + main)
         flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-pthread', '-I', str(root)]
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         subprocess.run([args.compiler, *flags, str(cpp), '-o', str(binary)], check=True)
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
-        result = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=15)
-        if expect_success != (result.returncode == 0):
-            raise AssertionError(f'{name}: unexpected exit {result.returncode}\n{result.stderr}')
-        if not expect_success and 'capture_tests == 0' not in result.stderr:
-            raise AssertionError(f'negative control failed for an unrelated reason:\n{result.stderr}')
-        print(result.stdout, end='')
-        print(f'{name}: expected outcome verified')
+        cases = (args.case,) if args.case else ('lookup', 'discovery', 'power', 'webrtc')
+        if not expect_success:
+            cases = ('lookup',) if 'lookup' in cases else ()
+        for case in cases:
+            result = subprocess.run([str(binary), case], env=env, capture_output=True, text=True, timeout=15)
+            if expect_success != (result.returncode == 0):
+                raise AssertionError(f'{name}/{case}: unexpected exit {result.returncode}\n{result.stderr}')
+            if not expect_success and 'capture_tests == 0' not in result.stderr:
+                raise AssertionError(f'negative control failed for an unrelated reason:\n{result.stderr}')
+            print(result.stdout, end='')
+            print(f'{name}/{case}: expected outcome verified')

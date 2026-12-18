@@ -864,31 +864,21 @@ namespace nvhttp {
       );
     }
 
-    bool has_active_or_stopping_stream_session();
+    bool has_active_or_stopping_stream_session(bool expire_pending = true);
 
     http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {
-      // Launch and resume hold this gate while using the shared adapter hint.
-      // Keep the idle hint and its cleanup inside the gate, even on cache hits.
-      std::unique_lock<std::mutex> lifecycle_lock(stream_lifecycle_mutex(), std::try_to_lock);
-      const bool idle = lifecycle_lock.owns_lock() && !has_active_or_stopping_stream_session();
-      std::optional<video::encoder_probe_adapter_hint_lease_t> idle_virtual_adapter_hint;
-      std::optional<LUID> idle_virtual_required_adapter;
-      if (idle && config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
-        const auto intended_adapter = platf::resolve_preferred_render_adapter(
-          config::video.adapter_name,
-          config::video.adapter_pnp_id
-        );
-        if (intended_adapter) {
-          idle_virtual_required_adapter = *intended_adapter.luid;
-          idle_virtual_adapter_hint =
-            video::set_pending_virtual_display_adapter_hint(*intended_adapter.luid);
+      const auto idle_virtual_adapter = [](bool idle) -> std::optional<LUID> {
+        if (idle && config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
+          const auto preferred = platf::resolve_preferred_render_adapter(
+            config::video.adapter_name,
+            config::video.adapter_pnp_id
+          );
+          if (preferred) {
+            return preferred.luid;
+          }
         }
-      }
-      auto idle_virtual_adapter_hint_guard = util::fail_guard([&] {
-        if (idle_virtual_adapter_hint) {
-          (void) video::clear_pending_virtual_display_adapter_hint(*idle_virtual_adapter_hint);
-        }
-      });
+        return std::nullopt;
+      };
 
       std::string adapter_identity;
       const auto publish = [&adapter_identity](
@@ -904,16 +894,41 @@ namespace nvhttp {
       };
 
       bool probe_complete = false;
-      auto caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+      // A cache hit is read-only, even when another idle operation owns the
+      // lifecycle gate. Skip pending-launch expiry on this observation path.
+      auto caps = video::cached_encoder_capabilities(
+        idle_virtual_adapter(!has_active_or_stopping_stream_session(false)),
+        &probe_complete,
+        &adapter_identity
+      );
       if (probe_complete) {
         return publish(std::move(caps), true, "matching-cache");
       }
 
+      std::unique_lock<std::mutex> lifecycle_lock(stream_lifecycle_mutex(), std::try_to_lock);
       if (!lifecycle_lock.owns_lock()) {
         return publish(std::move(caps), false, "lifecycle-gate");
       }
+
+      const bool idle = !has_active_or_stopping_stream_session();
+      const auto idle_virtual_required_adapter = idle_virtual_adapter(idle);
+      caps = video::cached_encoder_capabilities(idle_virtual_required_adapter, &probe_complete, &adapter_identity);
+      if (probe_complete) {
+        return publish(std::move(caps), true, "matching-cache-after-gate");
+      }
       if (!idle || has_active_or_stopping_stream_session()) {
         return publish(std::move(caps), false, "active-or-stopping-session");
+      }
+
+      // Keep the temporary hint and its cleanup serialized with stream starts.
+      std::optional<video::encoder_probe_adapter_hint_lease_t> idle_virtual_adapter_hint;
+      auto idle_virtual_adapter_hint_guard = util::fail_guard([&] {
+        if (idle_virtual_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*idle_virtual_adapter_hint);
+        }
+      });
+      if (idle_virtual_required_adapter) {
+        idle_virtual_adapter_hint = video::set_pending_virtual_display_adapter_hint(*idle_virtual_required_adapter);
       }
 
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
@@ -954,7 +969,7 @@ namespace nvhttp {
       );
     }
 
-    bool has_active_or_stopping_stream_session() {
+    bool has_active_or_stopping_stream_session(bool expire_pending) {
       // Sample the generic/VDD cleanup signals on both sides of the protocol
       // activity snapshot. This closes both counter handoffs:
       //   launch: generic reservation -> pending protocol owner
@@ -964,7 +979,7 @@ namespace nvhttp {
           stream::session::cleanup_reservations.load(std::memory_order_acquire) != 0) {
         return true;
       }
-      if (has_stream_session_activity()) {
+      if (has_stream_session_activity(expire_pending)) {
         return true;
       }
       return platf::virtual_display_cleanup::in_progress() ||
