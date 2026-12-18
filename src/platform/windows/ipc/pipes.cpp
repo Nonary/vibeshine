@@ -414,7 +414,8 @@ namespace platf::dxgi {
   std::unique_ptr<INamedPipe> NamedPipeFactory::create_client(
     const std::string &pipeName,
     const std::function<bool()> &cancelled,
-    const std::chrono::steady_clock::time_point operation_deadline
+    const std::chrono::steady_clock::time_point operation_deadline,
+    MissingPipePolicy missing
   ) {
     if (client_wait_ms(operation_deadline, 500, cancelled) <= 0) {
       return nullptr;
@@ -422,14 +423,8 @@ namespace platf::dxgi {
     auto wPipeBase = utf8_to_wide(pipeName);
     std::wstring fullPipeName = (wPipeBase.find(LR"(\\.\pipe\)") == 0) ? wPipeBase : LR"(\\.\pipe\)" + wPipeBase;
 
-    winrt::file_handle hPipe = create_client_pipe(fullPipeName, cancelled, operation_deadline);
+    winrt::file_handle hPipe = create_client_pipe(fullPipeName, cancelled, operation_deadline, missing);
     if (!hPipe) {
-      const DWORD err = _last_connect_error;
-      if (_quiet_connect_failures && is_expected_connect_failure(err)) {
-        BOOST_LOG(debug) << "CreateFileW failed (" << err << ")";
-      } else {
-        BOOST_LOG(error) << "CreateFileW failed (" << err << ")";
-      }
       return nullptr;
     }
 
@@ -453,8 +448,17 @@ namespace platf::dxgi {
   winrt::file_handle NamedPipeFactory::create_client_pipe(
     const std::wstring &fullPipeName,
     const std::function<bool()> &cancelled,
-    const std::chrono::steady_clock::time_point operation_deadline
+    const std::chrono::steady_clock::time_point operation_deadline,
+    MissingPipePolicy missing
   ) const {
+    // A short availability probe avoids opening a known-missing pipe.
+    // A busy listener can still become free within the usual open budget.
+    if (missing == MissingPipePolicy::Defer &&
+        !WaitNamedPipeW(fullPipeName.c_str(), 1) && GetLastError() == ERROR_FILE_NOT_FOUND) {
+      _last_connect_error = ERROR_FILE_NOT_FOUND;
+      return {};
+    }
+
     const auto deadline = std::min(operation_deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
     const ULONGLONG start_time = GetTickCount64();
     int retry_count = 0;
@@ -490,6 +494,11 @@ namespace platf::dxgi {
         continue;
       }
       if (err == ERROR_FILE_NOT_FOUND) {
+        // The listener may have disappeared since the availability probe.
+        if (missing == MissingPipePolicy::Defer) {
+          _last_connect_error = err;
+          return {};
+        }
         if (_quiet_connect_failures) {
           // The caller reports repeated failures itself.
         } else if (retry_count == 1) {
@@ -506,15 +515,18 @@ namespace platf::dxgi {
         continue;
       }
 
-      BOOST_LOG(error) << "CreateFileW failed (" << err << ")";
       break;  // unrecoverable error
     }
 
     _last_connect_error = last_error;
-    if (last_error == ERROR_FILE_NOT_FOUND && !_quiet_connect_failures) {
+    if (_quiet_connect_failures && is_expected_connect_failure(last_error)) {
+      BOOST_LOG(debug) << "CreateFileW failed (" << last_error << ")";
+    } else if (last_error == ERROR_FILE_NOT_FOUND) {
       BOOST_LOG(error) << "CreateFileW timed out after " << (GetTickCount64() - start_time)
                        << "ms waiting for pipe server (ERROR_FILE_NOT_FOUND). "
                        << "The helper process may not be running or failed to create the pipe.";
+    } else if (last_error != ERROR_SUCCESS) {
+      BOOST_LOG(error) << "CreateFileW failed (" << last_error << ")";
     }
 
     return {};  // invalid handle
@@ -561,9 +573,10 @@ namespace platf::dxgi {
   std::unique_ptr<INamedPipe> AnonymousPipeFactory::create_client(
     const std::string &pipeName,
     const std::function<bool()> &cancelled,
-    const std::chrono::steady_clock::time_point operation_deadline
+    const std::chrono::steady_clock::time_point operation_deadline,
+    MissingPipePolicy missing
   ) {
-    auto first_pipe = _pipe_factory.create_client(pipeName, cancelled, operation_deadline);
+    auto first_pipe = _pipe_factory.create_client(pipeName, cancelled, operation_deadline, missing);
     if (!first_pipe) {
       return nullptr;
     }
@@ -1368,8 +1381,11 @@ namespace platf::dxgi {
       }
     } else if (waitResult == WAIT_TIMEOUT) {
       CancelIoEx(_pipe.get(), ctx.get());
-      DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
+      // The read may have consumed bytes before cancellation took effect.
+      if (GetOverlappedResult(_pipe.get(), ctx.get(), &bytesReadWin, TRUE) && bytesReadWin != 0) {
+        bytesRead = static_cast<size_t>(bytesReadWin);
+        return Success;
+      }
       return Timeout;
     } else {
       BOOST_LOG(error) << "WinPipe::receive() wait failed, result=" << waitResult << ", error=" << GetLastError();

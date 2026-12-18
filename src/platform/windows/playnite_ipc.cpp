@@ -73,6 +73,7 @@ namespace platf::playnite {
         pipe_->stop();
       }
     }
+    retry_cv_.notify_all();
     if (worker_.joinable()) {
       worker_.join();
     }
@@ -108,6 +109,14 @@ namespace platf::playnite {
       unsigned long connect_error = 0;
       auto data_pipe = connect_to_plugin(connect_error);
       if (!data_pipe) {
+        if (!running_.load()) {
+          break;
+        }
+        if (connect_error == ERROR_FILE_NOT_FOUND) {
+          // Poll for the listener without issuing failed opens during a plugin handoff.
+          sleep_while_running(500ms);
+          continue;
+        }
         note_connect_failure("could not connect to the Playnite plugin pipe", connect_error);
         wait_before_retry();
         continue;
@@ -173,14 +182,8 @@ namespace platf::playnite {
   }
 
   void IpcClient::sleep_while_running(std::chrono::milliseconds duration) {
-    const auto deadline = std::chrono::steady_clock::now() + duration;
-    while (running_.load()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= deadline) {
-        break;
-      }
-      std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(deadline - now, 100ms));
-    }
+    std::unique_lock lock(pipe_mutex_);
+    retry_cv_.wait_for(lock, duration, [this] { return !running_.load(); });
   }
 
   void IpcClient::wait_before_retry() {
@@ -264,15 +267,17 @@ namespace platf::playnite {
     // Apply to both control and data connections, never to unrelated helper IPC.
     factory.set_client_identification_only();
     const char *ctl = control_name_.empty() ? kControlPipeName : control_name_.c_str();
-    if (!failing_) {
-      BOOST_LOG(debug) << "Playnite IPC: connecting to control pipe '" << ctl << "'";
-    }
-    auto pipe = factory.create_client(ctl);
-    if (!pipe) {
+    auto pipe = factory.create_client(
+      ctl,
+      [this] { return !running_.load(); },
+      std::chrono::steady_clock::time_point::max(),
+      platf::dxgi::MissingPipePolicy::Defer
+    );
+    if (pipe) {
+      BOOST_LOG(debug) << "Playnite IPC: data pipe acquired";
+    } else {
       error_out = factory.last_connect_error();
-      return nullptr;
     }
-    BOOST_LOG(debug) << "Playnite IPC: data pipe acquired";
     return pipe;
   }
 
