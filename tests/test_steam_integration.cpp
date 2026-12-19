@@ -1,4 +1,5 @@
 #include "src/steam_integration.h"
+#include "src/provider_scan_protocol.h"
 
 #include <algorithm>
 #include <chrono>
@@ -70,6 +71,35 @@ namespace {
     data.push_back(0x01);
     append_u32(data, key);
     append_string(data, value);
+  }
+
+  void write_shortcut(const fs::path &config, std::uint32_t id, const std::string &name,
+                      std::uint32_t last_played, bool truncate = false) {
+    fs::create_directories(config);
+    std::vector<std::uint8_t> bytes;
+    const auto field = [&](std::uint8_t type, const char *key) {
+      bytes.push_back(type);
+      append_string(bytes, key);
+    };
+    field(0, "shortcuts");
+    field(0, "0");
+    field(2, "appid");
+    append_u32(bytes, id);
+    field(1, "AppName");
+    append_string(bytes, name);
+    field(1, "Exe");
+    append_string(bytes, "\"/arbitrary/user path\"");
+    field(1, "LaunchOptions");
+    append_string(bytes, "%command% ; do-not-run");
+    field(2, "LastPlayTime");
+    append_u32(bytes, last_played);
+    field(0, "tags");
+    field(1, "0");
+    append_string(bytes, "Favorites");
+    bytes.insert(bytes.end(), {8, 8, 8, 8});
+    if (truncate) bytes.resize(bytes.size() - 6);
+    std::ofstream(config / "shortcuts.vdf", std::ios::binary)
+      .write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   }
 
   struct test_launch_entry {
@@ -252,6 +282,59 @@ TEST(SteamDiscovery, CatalogIncludesPlayedUninstalledGamesWithNames) {
   EXPECT_EQ(games[0].last_played, 1700000000U);
   EXPECT_EQ(games[0].playtime_minutes, 321U);
   fs::remove_all(base, ec);
+}
+
+TEST(SteamDiscovery, DiscoversShortcutsWithoutManifestsOrLocalconfigAndExportsOnlyCatalogData) {
+  synthetic_steam_install steam;
+  const auto config = steam.root / "userdata/123/config";
+  write_shortcut(config, 0xf1234567U, "My Game", 1700000000);
+  fs::create_directories(config / "grid");
+  const auto grid = config / "grid/4045620583p.webp";
+  std::ofstream(grid) << "grid art";
+  const auto installed = discover({steam.root / "steamapps"});
+  ASSERT_EQ(installed.size(), 2U);
+  EXPECT_EQ(installed.front().app_id, 42U);
+  const auto &shortcut = installed.back();
+  EXPECT_EQ(shortcut.stable_id, "steam:4045620583");
+  EXPECT_EQ(shortcut.name, "My Game");
+  EXPECT_TRUE(shortcut.installed);
+  EXPECT_EQ(shortcut.last_played, 1700000000U);
+  EXPECT_EQ(shortcut.app_type, "shortcut");
+  EXPECT_EQ(shortcut.boxart_path, grid);
+  EXPECT_EQ(shortcut.artwork_path, grid);
+  EXPECT_TRUE(shortcut.launch_executable.empty());
+  EXPECT_TRUE(shortcut.launch_options.empty());
+  EXPECT_TRUE(shortcut.launch_working_dir.empty());
+  const auto payload = platf::provider_scan::encode_steam_catalog({true, discover_catalog({steam.root})});
+  ASSERT_TRUE(payload);
+  const auto decoded = platf::provider_scan::decode_steam_catalog(*payload);
+  ASSERT_TRUE(decoded);
+  ASSERT_EQ(decoded->games.size(), 2U);
+  const auto &wire = decoded->games.back();
+  EXPECT_EQ(wire.stable_id, shortcut.stable_id);
+  EXPECT_EQ(wire.app_type, "shortcut");
+  EXPECT_TRUE(wire.artwork_path.empty());
+  EXPECT_FALSE(wire.session_artwork_revision.empty());
+  EXPECT_EQ(launch_command(wire), launch_command(shortcut));
+}
+
+TEST(SteamDiscovery, MergesRecentShortcutsAcrossUsersAndIsolatesInvalidRecords) {
+  synthetic_steam_install steam;
+  const auto users = steam.root / "userdata";
+  write_shortcut(users / "1/config", 0x8000002aU, "Old name", 5);
+  write_shortcut(users / "2/config", 0x8000002aU, "New name", 10);
+  write_shortcut(users / "3/config", 0x80000032U, "Broken", 20, true);
+  write_shortcut(users / "4/config", 0x80000036U, "", 1);
+  write_shortcut(users / "5/config", 42U, "Cannot replace store app", 1000);
+  write_shortcut(users / "6/config", 0x80000040U, "Never played", 0);
+  write_shortcut(users / "7/config", 0x80000041U, "Invalid UTF-8 \xff", 12);
+  write_shortcut(users / "8/config", 0x80000042U, "Invalid\ncontrol character", 13);
+  const auto games = discover_catalog({steam.root, steam.root / "steamapps"});
+  ASSERT_EQ(games.size(), 3U);
+  EXPECT_EQ(games[0].name, "Dual Game");
+  EXPECT_EQ(games[1].name, "New name");
+  EXPECT_EQ(games[1].last_played, 10U);
+  EXPECT_EQ(games[2].last_played, 0U);
 }
 
 TEST(SteamVdf, ParsesNestedEscapesAndComments) {
@@ -913,6 +996,32 @@ TEST(SteamLaunch, RejectsZeroAndBuildsValidatedUri) {
   EXPECT_EQ(launch_command(480), "steam -applaunch 480");
 #endif
   EXPECT_FALSE(launch(0));
+}
+
+TEST(SteamLaunch, UsesUnsignedShortcutGameIdAndNeverExecutesShortcutCommandFields) {
+  game_t game;
+  game.app_id = 0xf1234567U;
+  game.launch_executable = "not-a-command";
+  game.launch_options = "%command% ; do-not-run";
+  EXPECT_EQ(launch_uri(game.app_id), "steam://rungameid/17375808096043008000");
+  EXPECT_EQ(launch_command(game), launch_command(game.app_id));
+  EXPECT_EQ(runtime_launch_command("4045620583", "old", true), launch_command(game));
+#ifdef __linux__
+  EXPECT_EQ(launch_command(game), "steam steam://rungameid/17375808096043008000");
+  scoped_environment machine {"VIBESHINE_MACHINE_HOST", "1"};
+  const auto command = launch_command(game);
+  EXPECT_EQ(command, "/usr/libexec/vibeshine/vibeshine-session-exec steam 4045620583");
+  const auto args = session_launch_arguments(command);
+  ASSERT_TRUE(args);
+  EXPECT_EQ(*args, (std::vector<std::string> {"steam", "4045620583"}));
+  EXPECT_FALSE(session_launch_arguments(command + " extra"));
+  EXPECT_FALSE(session_launch_arguments(command + "0"));
+  session_launch_policy_t policy;
+  policy.hdr = true;
+  EXPECT_TRUE(session_launch_command(game.app_id, policy).empty());
+#else
+  EXPECT_TRUE(launch_command(game).ends_with(launch_uri(game.app_id)));
+#endif
 }
 
 TEST(SteamLaunch, StreamOwnedEnvironmentFeaturesRequireDirectLaunch) {

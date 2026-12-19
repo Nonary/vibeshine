@@ -51,12 +51,19 @@ prefix = r'''
 #include <thread>
 #include <utility>
 #include "src/power_action.h"
+#include "src/thread_safe.h"
 #include "src/video_encoder_probe_policy.h"
 #ifndef _WIN32
 #define _WIN32 1
 #endif
 using namespace std::literals;
 struct LUID { unsigned long LowPart; long HighPart; };
+namespace mail {
+std::shared_ptr<safe::signal_t> process_shutdown_event() {
+  static auto event = std::make_shared<safe::signal_t>();
+  return event;
+}
+}
 static std::latch *lookup_entered, *release_lookup;
 static void pause_lookup() {
   if (lookup_entered) {
@@ -119,8 +126,23 @@ struct video_t {
 }
 namespace display_device {
 static bool active = false;
-inline std::string map_output_name(const std::string &s) { pause_lookup(); return s; }
-inline bool output_is_active(const std::string &) { return active; }
+static bool skip_recovery = false;
+static int recovery_queries = 0;
+enum class DisplayRecoveryBehavior { Skip };
+struct DisplayRecoveryBehaviorGuard {
+  bool was_skipping = skip_recovery;
+  explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) { skip_recovery = true; }
+  ~DisplayRecoveryBehaviorGuard() { skip_recovery = was_skipping; }
+};
+inline std::string map_output_name(const std::string &s) {
+  pause_lookup();
+  if (!skip_recovery) ++recovery_queries;
+  return s;
+}
+inline bool output_is_active(const std::string &) {
+  if (!skip_recovery) ++recovery_queries;
+  return active;
+}
 }
 struct gate_t { bool quarantined = false; bool is_quarantined() const { return quarantined; } } native_amf_lifecycle_gate;
 '''
@@ -141,13 +163,6 @@ production = '\n'.join([
 ])
 http_discovery = r'''
 #define BOOST_LOG(level) std::clog
-namespace util {
-template<class F> struct guard {
-  F cleanup;
-  ~guard() { cleanup(); }
-};
-template<class F> guard<F> fail_guard(F cleanup) { return {cleanup}; }
-}
 namespace video {
 using encoder_probe_adapter_hint_lease_t = std::uint64_t;
 ''' + '\n'.join([
@@ -176,6 +191,10 @@ int probe_encoders() {
   if (fail_probe) return -1;
   cache_capabilities(build_probe_cache_key(&target));
   return 0;
+}
+std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
+  if (shutdown && shutdown->peek()) return std::nullopt;
+  return probe_encoders();
 }
 advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);
 advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool * = nullptr);
@@ -401,6 +420,25 @@ static void check_lookup() {
   assert(build_probe_cache_key().adapter_identity == "luid=0:2");
   assert(platf::dxgi::capture_tests == 2);
 
+  // Shutdown preserves identities already known without opening a device.
+  safe::signal_t shutdown;
+  shutdown.raise(true);
+  const int recovery_queries = display_device::recovery_queries;
+  assert(build_probe_cache_key(nullptr, &shutdown).adapter_identity == "luid=0:2");
+  state.pending_virtual_display_adapter_hint = a;
+  assert(build_probe_cache_key(nullptr, &shutdown) == hinted);
+  state.pending_virtual_display_adapter_hint.reset();
+
+  // Automatic without a known output would normally run a Desktop Duplication
+  // test, including when an older cache exists. Shutdown must stay unresolved,
+  // even if metadata can suggest a different preferred GPU.
+  config::active_output.clear();
+  display_device::active = false;
+  platf::preferred.luid = a;
+  const auto unresolved = build_probe_cache_key(nullptr, &shutdown);
+  assert(!unresolved.adapter_identity_resolved && !(unresolved == hinted));
+  assert(display_device::recovery_queries == recovery_queries);
+  assert(platf::dxgi::capture_tests == 2);
 }
 
 static const LUID nvidia {93224, 0}, amd {106247, 0};
@@ -492,7 +530,26 @@ static void check_discovery() {
   reply = discover();
   assert(reply.probe_complete && reply.advertised.hevc_mode == 2 &&
          "ActivePanelUsesPanelCache");
-  std::cout << "8 HTTP discovery adapter scenarios passed\n";
+  bandwidth_gate.unlock();
+
+  // Shutdown can serve the known virtual GPU, but must never open a capture
+  // device to identify Automatic or borrow the panel's cached capabilities.
+  hybrid_setup(false);
+  config::active_output.clear();
+  cache_gpu(nvidia);
+  const auto recovery_queries = display_device::recovery_queries;
+  mail::process_shutdown_event()->raise(true);
+  reply = discover();
+  assert(reply.probe_complete && reply.advertised.hevc_mode == 3);
+  cache_gpu(amd);
+  const auto last_lease = state.next_pending_virtual_display_adapter_hint_lease;
+  assert(!discover().probe_complete);
+  config::video.virtual_display_mode = config::video_t::virtual_display_mode_e::disabled;
+  assert(!discover().probe_complete);
+  assert(state.next_pending_virtual_display_adapter_hint_lease == last_lease);
+  assert(display_device::recovery_queries == recovery_queries && platf::dxgi::capture_tests == 0);
+  assert(probes == 0 && VDISPLAY::ensures == 0 && VDISPLAY::cleanups == 0);
+  std::cout << "11 HTTP discovery adapter scenarios passed\n";
 }
 
 static void check_cleanup_discovery() {
@@ -639,8 +696,10 @@ int main(int argc, char **argv) {
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
     for name, code, expect_success in [
         ('production', production, True),
-        ('old-eager-key', production.replace('resolve_probe_target(false).adapter_identity',
-                                             'resolve_probe_target().adapter_identity'), False),
+        ('old-eager-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
+                                             'resolve_probe_target(true, shutdown).adapter_identity'), False),
+        ('old-automatic-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
+                                                  'resolve_probe_target(false).adapter_identity'), False),
     ]:
         if not expect_success and args.case not in (None, 'lookup'):
             continue
@@ -652,6 +711,8 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         subprocess.run([args.compiler, *flags, str(cpp), '-o', str(binary)], check=True)
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
+        expected_failure = ('!unresolved.adapter_identity_resolved' if name == 'old-automatic-key'
+                            else 'capture_tests == 0')
         cases = (args.case,) if args.case else ('lookup', 'discovery', 'cleanup', 'power', 'webrtc')
         if not expect_success:
             cases = ('lookup',) if 'lookup' in cases else ()
@@ -659,7 +720,7 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
             result = subprocess.run([str(binary), case], env=env, capture_output=True, text=True, timeout=15)
             if expect_success != (result.returncode == 0):
                 raise AssertionError(f'{name}/{case}: unexpected exit {result.returncode}\n{result.stderr}')
-            if not expect_success and 'capture_tests == 0' not in result.stderr:
+            if not expect_success and expected_failure not in result.stderr:
                 raise AssertionError(f'negative control failed for an unrelated reason:\n{result.stderr}')
             print(result.stdout, end='')
             print(f'{name}/{case}: expected outcome verified')

@@ -42,7 +42,7 @@ namespace platf::steam {
  std::string launch_command(const game_t& game){return launch_command(game.app_id);}
  bool available(){return true;}
  std::vector<game_t> discover_catalog(const std::vector<std::filesystem::path>&){return steam_found;}
- namespace artwork {void prepare(std::vector<game_t>&,const std::filesystem::path&) {}}
+ namespace artwork {void prepare(std::vector<game_t>&,const std::filesystem::path&,std::nullptr_t,bool) {}}
  namespace autosync {void configure(settings_t){}}
 }
 namespace platf::lutris {

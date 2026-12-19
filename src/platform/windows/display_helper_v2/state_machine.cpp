@@ -1059,6 +1059,11 @@ namespace display_helper::v2 {
     return recovery_armed_ || display_changes_pending_recovery_ || apply_in_flight() || restore_pending();
   }
 
+  bool StateMachine::can_exit_while_disconnected() const {
+    return !requires_disconnect_recovery() &&
+           !transient_disconnect_settlement_requested_ && !staged_state_reset_pending_;
+  }
+
   bool StateMachine::should_defer_disconnect_recovery() const {
     static constexpr auto kApplyDisconnectGrace = std::chrono::seconds(5);
     // The grace is only v1's post-APPLY startup churn accommodation.  An

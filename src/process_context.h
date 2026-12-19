@@ -59,6 +59,14 @@ namespace proc {
      */
     std::vector<std::string> detached;
 
+    // Runtime only: /proc start ticks on Linux, process creation FILETIME on Windows.
+    std::uint64_t launch_start_ticks {0};
+
+    bool is_desktop() const {
+      return cmd.empty() && detached.empty() && steam_id.empty() && lutris_id.empty() &&
+             playnite_id.empty() && !playnite_fullscreen && !remote_monitor_profile;
+    }
+
     // Original configured row; generated controls have no JSON row.
     std::optional<std::size_t> configured_index;
     std::string uuid;
@@ -83,7 +91,7 @@ namespace proc {
     // When present, this app should be launched via Playnite instead of direct cmd.
     std::string playnite_id;
     // When true, launch Playnite in fullscreen mode via the helper.
-    bool playnite_fullscreen;
+    bool playnite_fullscreen {false};
     bool frame_gen_limiter_fix;
     bool elevated;
     bool virtual_screen {false};

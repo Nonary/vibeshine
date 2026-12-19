@@ -53,6 +53,24 @@ namespace platf::rtx_hdr::policy {
   }
   std::optional<int> decode_percent_units(std::uint32_t raw) { return raw <= 200 ? std::optional<int>{static_cast<int>(raw)} : std::nullopt; }
   float sdr_brightness_to_white_nits(int brightness) { return 100.0f + static_cast<float>(std::clamp(brightness, 0, 100)); }
+  // A borderless browser or video player isn't game evidence. The caller verifies
+  // focus and monitor ownership before supplying these process/window signals.
+  bool desktop_game_matches(std::uint64_t session_start, std::uint64_t process_start,
+                            std::string_view executable, std::string_view window_class,
+                            bool playnite_match, bool exclusive_d3d) {
+    if (!session_start || process_start < session_start || executable.empty()) return false;
+    const auto path = normalize_path(executable);
+    const auto name = basename(path);
+    if (name == "steam.exe" || name == "steamwebhelper.exe" || name == "epicgameslauncher.exe" ||
+        name == "epicwebhelper.exe" || name == "playnite.desktopapp.exe" || name == "playnite.fullscreenapp.exe") return false;
+    return playnite_match || exclusive_d3d || window_class == "UnityWndClass" || window_class == "UnrealWindow" ||
+           name.ends_with("-win64-shipping.exe") || name.ends_with("-win32-shipping.exe") ||
+           path.find(R"(\steamapps\common\)") != std::string::npos ||
+           path.find(R"(\xboxgames\)") != std::string::npos ||
+           path.find(R"(\gog games\)") != std::string::npos ||
+           (path.find(R"(\epic games\)") != std::string::npos && path.find(R"(\launcher\)") == std::string::npos);
+  }
+
   bool playnite_foreground_matches(std::string_view active_id, std::string_view status_id, std::string_view status_exe, std::string_view install_dir, std::string_view foreground_exe) {
     if (foreground_exe.empty() || status_id.empty() || (!active_id.empty() && active_id != status_id)) return false;
     const auto foreground = normalize_path(foreground_exe); const auto status = normalize_path(status_exe); const auto directory = normalize_path(install_dir);
@@ -78,6 +96,7 @@ namespace platf::rtx_hdr::policy {
     const bool changed = identity != identity_;
     if (changed) { identity_ = identity; ++generation_; last_profile_.reset(); refresh_interval_ = std::chrono::seconds(5); apply(materialize({}, config, overrides)); frame_.lookup_available = false; }
     else { apply(materialize(last_profile_.value_or(resolved_profile_t{}), config, overrides)); frame_.lookup_available = last_profile_ && last_profile_->lookup_available; }
+    if (foreground.active_app_exe.empty() && foreground.foreground_exe.empty()) { pending_ = false; return; }
     if (changed || now >= next_refresh_) { pending_ = true; pending_generation_ = generation_; next_refresh_ = now + refresh_interval_; }
   }
 

@@ -24,7 +24,7 @@ export type Anime4kSize = 'S' | 'M' | 'L' | 'VL' | 'UL';
 export type FrameGenerationProvider = 'lossless-scaling' | 'nvidia-smooth-motion' | 'game-provided';
 export type FrameGenerationMode = 'off' | FrameGenerationProvider;
 export type AppVirtualDisplayMode = 'disabled' | 'per_client' | 'shared';
-export type RtxHdrMode = 'inherit' | 'enabled' | 'disabled';
+export type RtxHdrMode = 'inherit' | 'enabled' | 'disabled' | 'auto_hdr';
 export type AppVirtualDisplayLayout =
   | 'exclusive'
   | 'extended'
@@ -85,9 +85,11 @@ export interface AppForm {
   losslessScalingProfiles: Record<LosslessProfileKey, LosslessProfileOverrides>;
   losslessScalingLaunchDelay: number | null;
   rtxHdrMode: RtxHdrMode;
+  rtxHdrDesktopAlways: boolean;
   rtxHdrValuesOverride: boolean;
   rtxHdrForceSdr: boolean;
   rtxHdrPeakBrightness: number;
+  rtxHdrSdrBrightness: number;
   rtxHdrMiddleGray: number;
   rtxHdrContrast: number;
   rtxHdrSaturation: number;

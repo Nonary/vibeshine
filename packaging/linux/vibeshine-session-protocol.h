@@ -2,14 +2,23 @@
 #define VIBESHINE_SESSION_PROTOCOL_H
 
 #include <stdint.h>
+#include <stdbool.h>
+
+/* The session worker runs under the broker unit's 256 MiB memory limit.
+ * Bound the area before allocating PipeWire and sealed SDR frame buffers. */
+#define VIBESHINE_SESSION_CAPTURE_MAX_PIXELS (UINT64_C(4096) * 2160)
+static inline bool vibeshine_session_capture_mode_valid(uint32_t width, uint32_t height, uint32_t fps) {
+  return width >= 64 && width <= 8192 && height >= 64 && height <= 8192 &&
+         (uint64_t)width * height <= VIBESHINE_SESSION_CAPTURE_MAX_PIXELS && fps >= 1 && fps <= 1000;
+}
 
 #define VIBESHINE_SESSION_BROKER_SOCKET "/run/vibeshine/session-broker.sock"
 #define VIBESHINE_SESSION_PROTOCOL_MAGIC UINT32_C(0x56534252)
 #define VIBESHINE_SESSION_PROTOCOL_VERSION UINT16_C(1)
-/* Complete activation/restore transactions need up to seven properties for
+/* Complete activation/restore transactions need up to eight properties for
  * each output in the bounded 64-output topology, plus the operation verb.
  * The independent message byte limit still applies to every request. */
-#define VIBESHINE_SESSION_PROTOCOL_MAX_DISPLAY_PROPERTIES (UINT32_C(64) * UINT32_C(7))
+#define VIBESHINE_SESSION_PROTOCOL_MAX_DISPLAY_PROPERTIES (UINT32_C(64) * UINT32_C(8))
 #define VIBESHINE_SESSION_PROTOCOL_MAX_ARGUMENTS (VIBESHINE_SESSION_PROTOCOL_MAX_DISPLAY_PROPERTIES + UINT32_C(1))
 #define VIBESHINE_SESSION_PROTOCOL_MAX_MESSAGE UINT32_C(131072)
 #define VIBESHINE_SESSION_PROTOCOL_OUTPUT_CHUNK UINT32_C(16384)
@@ -23,6 +32,8 @@ enum vibeshine_session_message_type {
   VIBESHINE_SESSION_STDOUT = 2,
   VIBESHINE_SESSION_STDERR = 3,
   VIBESHINE_SESSION_EXIT = 4,
+  /* Exactly one broker-created AF_UNIX/SOCK_SEQPACKET capture channel. */
+  VIBESHINE_SESSION_CAPTURE_CHANNEL = 5,
 };
 
 /*

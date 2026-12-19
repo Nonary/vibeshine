@@ -395,6 +395,7 @@ namespace {
           out_request.virtual_layout = j["sunshine_virtual_layout"].get<std::string>();
           j.erase("sunshine_virtual_layout");
         }
+        j.erase("sunshine_virtual_screen");  // Legacy helper uses an explicit virtual-screen marker.
         if (j.contains("sunshine_monitor_positions") && j["sunshine_monitor_positions"].is_object()) {
           for (auto it = j["sunshine_monitor_positions"].begin(); it != j["sunshine_monitor_positions"].end(); ++it) {
             const auto &node = it.value();
@@ -973,15 +974,33 @@ int run_v2_helper(int argc, char *argv[]) {
 
   auto last_connect_wait_log = std::chrono::steady_clock::time_point::min();
   constexpr auto kReconnectLogInterval = std::chrono::hours(1);
+  auto log_connect_wait = [&] {
+    const auto now = clock.now();
+    if (last_connect_wait_log == std::chrono::steady_clock::time_point::min() ||
+        now - last_connect_wait_log >= kReconnectLogInterval) {
+      BOOST_LOG(info) << "Waiting for Sunshine to connect to display helper IPC...";
+      last_connect_wait_log = now;
+    }
+  };
+  // Match the legacy helper's idle reconnect grace after a live connection ends.
+  constexpr auto kIdleReconnectGrace = std::chrono::seconds(60);
+  std::optional<std::chrono::steady_clock::time_point> reconnect_deadline;
   while (running.load(std::memory_order_acquire)) {
+    if (reconnect_deadline && clock.now() >= *reconnect_deadline &&
+        !borrow_mailbox.inhibited() && state_machine.can_exit_while_disconnected()) {
+      BOOST_LOG(info) << "No client reconnected within the idle grace window; shutting down.";
+      break;
+    }
     platf::dxgi::NamedPipeFactory factory;
     factory.set_client_identification_only();
     factory.set_client_data_access_only();
     factory.set_expected_server_process_id(ipc_endpoint->parent_pid);
+    factory.set_quiet_connect_failures();
     auto raw_pipe = factory.create_client(ipc_endpoint->pipe_name);
     if (!raw_pipe) {
+      log_connect_wait();
       process_queue();
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      clock.sleep_for(std::chrono::milliseconds(100));
       continue;
     }
     auto server_pipe = raw_pipe ? std::make_unique<platf::dxgi::FramedPipe>(std::move(raw_pipe)) : nullptr;
@@ -1010,15 +1029,12 @@ int run_v2_helper(int argc, char *argv[]) {
       break;
     }
     if (!async_pipe.is_connected()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now - last_connect_wait_log > kReconnectLogInterval) {
-        BOOST_LOG(info) << "Waiting for Sunshine to connect to display helper IPC...";
-        last_connect_wait_log = now;
-      }
+      log_connect_wait();
       async_pipe.stop();
       continue;
     }
 
+    reconnect_deadline.reset();
     const auto epoch = connection_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
     heartbeat_disconnect_epoch.store(0, std::memory_order_release);
     client_connected.store(true, std::memory_order_release);
@@ -1269,6 +1285,7 @@ int run_v2_helper(int argc, char *argv[]) {
     client_connected.store(false, std::memory_order_release);
     heartbeat.disarm();
     async_pipe.stop();
+    reconnect_deadline = clock.now() + kIdleReconnectGrace;
   }
 
   cancellation.cancel();

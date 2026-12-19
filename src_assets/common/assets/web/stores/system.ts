@@ -19,7 +19,10 @@ export interface HostMetadata extends ReadinessMetadata {
     dedicated_video_memory?: number | string;
   }>;
   prerelease?: string;
+  channel?: 'stable' | 'nightly' | 'prerelease' | 'legacy';
   rtx_hdr_supported?: boolean;
+  auto_hdr_supported?: boolean;
+  has_nvidia_gpu?: boolean;
   windows_build_number?: number;
   windows_major_version?: number;
   platform?: string;
@@ -105,10 +108,13 @@ export const useSystemStore = defineStore('system', () => {
     return result;
   }
 
+  let hostRefresh: Promise<void> | undefined;
+
   async function refreshHost(): Promise<void> {
-    if (loadingHost.value || needsLogin.value || needsSetup.value) return;
+    if (needsLogin.value || needsSetup.value) return;
+    if (hostRefresh) return hostRefresh;
     loadingHost.value = true;
-    try {
+    hostRefresh = (async () => {
       const [metadataResult, sessionResult] = await Promise.allSettled([
         apiGet<HostMetadata>('/api/metadata', { signal: AbortSignal.timeout(5000) }),
         apiGet<SessionStatus>('/api/session/status', { signal: AbortSignal.timeout(5000) }),
@@ -121,7 +127,11 @@ export const useSystemStore = defineStore('system', () => {
       );
       error.value = failure ? 'ui.system.host_status_unavailable' : '';
       lastUpdatedAt.value = Date.now();
+    })();
+    try {
+      await hostRefresh;
     } finally {
+      hostRefresh = undefined;
       loadingHost.value = false;
     }
   }

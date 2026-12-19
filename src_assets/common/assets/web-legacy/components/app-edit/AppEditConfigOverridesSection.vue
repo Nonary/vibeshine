@@ -887,7 +887,7 @@ const HIDDEN_OVERRIDE_KEYS = new Set<string>([
 ]);
 
 function isHiddenOverrideKey(key: string): boolean {
-  return HIDDEN_OVERRIDE_KEYS.has(key);
+  return HIDDEN_OVERRIDE_KEYS.has(key) || (isWindowsPlatform() && (key.startsWith('rtx_hdr') || key === 'hdr_provider'));
 }
 
 function getConfigState(): any {

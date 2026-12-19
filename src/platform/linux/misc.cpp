@@ -62,6 +62,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/video.h"
+#include "packaging/linux/vibeshine-session-stream-environment.h"
 #ifdef __linux__
   #include "src/platform/linux/display_backend.h"
   #include "src/platform/linux/display_restore_capture.h"
@@ -322,7 +323,6 @@ namespace platf {
   }
 
   bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
-    (void) elevated;
     (void) interactive;
     ec.clear();
 
@@ -344,23 +344,59 @@ namespace platf {
       const bool wayland_hdr_compatibility =
         environment_value("SUNSHINE_CLIENT_HDR") == "true" &&
         environment_value("ENABLE_HDR_WSI") == "1";
-      if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
+      // The broker resolves an empty directory from the command's executable.
+      const std::string directory = working_dir.is_absolute() ? working_dir.string() : std::string {};
+      if (elevated) {
+        // "Run elevated" runs the exact command as root through the
+        // system manager, like sudo. Everything else runs as the desktop user.
+        args = {"app-elevated", directory, cmd};
+      } else if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
         // Direct Steam launch is deliberately semantic: the capability-free
         // client sends only validated policy values, and the broker resolves
         // all user-owned metadata after entering the selected desktop UID.
         args = *semantic_steam;
       } else if (const auto semantic_lutris = platf::lutris::session_launch_arguments(cmd, wayland_hdr_compatibility)) {
         // Managed Lutris launches carry only a numeric ID. The broker builds
-        // the URI after entering the desktop identity; custom commands keep
-        // the ordinary administrator-authorization requirement below.
+        // the URI after entering the desktop identity.
         args = *semantic_lutris;
       } else {
-        // The capability-bearing helper resolves the administrator-authorized
-        // working directory. The network host supplies only the exact command
-        // to match, never a caller-selected filesystem location.
-        args = {wayland_hdr_compatibility ? "app-wayland-hdr" : "app", cmd};
+        args = {wayland_hdr_compatibility ? "app-wayland-hdr" : "app", directory, cmd};
+        // The broker clears the network host's environment. Send only the
+        // supported stream metadata as literal assignments; user/session and
+        // loader settings remain broker-owned. Keep the configured command
+        // and working-directory arguments separate from these assignments.
+        size_t stream_environment_bytes = 0;
+        for (const auto &field : vibeshine_stream_environment_fields) {
+          const auto it = std::find_if(env.cbegin(), env.cend(), [&field](const auto &entry) {
+            return entry.get_name() == field.name;
+          });
+          if (it == env.cend()) continue;
+          const auto value = it->to_string();
+          // Empty optional toggles/numeric settings must not turn a bootstrap
+          // request into a failed launch. Text fields preserve empty values.
+          if (value.empty() && field.type != VIBESHINE_STREAM_TEXT) continue;
+          // This newly exported alias is optional. Existing paired identities
+          // may contain control characters that the broker cannot represent;
+          // omit the alias rather than failing a previously valid app launch.
+          if (std::string_view {field.name} == "SUNSHINE_CLIENT_NAME" &&
+              (value.find('\0') != std::string::npos ||
+               !vibeshine_stream_environment_value_is_safe(&field, value.c_str()))) continue;
+          auto assignment = std::string {field.name} + '=' + value;
+          if (!vibeshine_stream_environment_entry_is_safe(assignment.c_str(), nullptr) ||
+              assignment.size() + 1 > VIBESHINE_STREAM_ENVIRONMENT_MAX_BYTES - stream_environment_bytes) {
+            BOOST_LOG(error) << "Invalid session launch metadata: " << field.name;
+            ec = std::make_error_code(std::errc::invalid_argument);
+            return bp::child();
+          }
+          stream_environment_bytes += assignment.size() + 1;
+          args.emplace_back(std::move(assignment));
+        }
       }
     } else {
+      if (elevated && geteuid() != 0) {
+        // Only the machine service has a root broker to run elevated commands.
+        BOOST_LOG(warning) << "[misc] \"Run elevated\" requires the Vibeshine machine service; running as the current user: "sv << cmd;
+      }
       std::vector<std::string> parts;
       try {
         parts = boost::program_options::split_unix(cmd);
@@ -550,8 +586,10 @@ namespace platf {
     }
   }
 
-  void set_thread_name(const std::string &name) {
-    pthread_setname_np(pthread_self(), name.c_str());
+  void set_thread_name(std::string_view name) {
+    // Truncate name to fit in Linux/FreeBSD kernel's 16 byte limit
+    std::string tr_name {name.substr(0, 15)};
+    pthread_setname_np(pthread_self(), tr_name.c_str());
   }
 
   void enable_mouse_keys() {
@@ -655,6 +693,7 @@ namespace platf {
   }
 
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.socket_error = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
 
@@ -798,7 +837,8 @@ namespace platf {
             pfd.events = POLLOUT;
 
             if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
+              send_info.socket_error = errno;
+              BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
               break;
             }
 
@@ -806,7 +846,8 @@ namespace platf {
             continue;
           }
 
-          BOOST_LOG(verbose) << "sendmsg() failed: "sv << errno;
+          send_info.socket_error = errno;
+          BOOST_LOG(verbose) << "sendmsg() failed: "sv << send_info.socket_error;
           break;
         }
 
@@ -822,6 +863,7 @@ namespace platf {
 
     {
       // If GSO is not supported, use sendmmsg() instead.
+      send_info.socket_error = 0;
       std::vector<struct mmsghdr> msgs(send_info.block_count);
       std::vector<struct iovec> iovs(send_info.block_count * (send_info.headers ? 2 : 1));
       int iov_idx = 0;
@@ -860,7 +902,8 @@ namespace platf {
             pfd.events = POLLOUT;
 
             if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
+              send_info.socket_error = errno;
+              BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
               break;
             }
 
@@ -868,7 +911,8 @@ namespace platf {
             continue;
           }
 
-          BOOST_LOG(warning) << "sendmmsg() failed: "sv << errno;
+          send_info.socket_error = errno;
+          BOOST_LOG(warning) << "sendmmsg() failed: "sv << send_info.socket_error;
           return false;
         }
 
@@ -880,6 +924,7 @@ namespace platf {
   }
 
   bool send(send_info_t &send_info) {
+    send_info.socket_error = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
 
@@ -981,8 +1026,9 @@ namespace platf {
       pfd.events = POLLOUT;
 
       if (poll(&pfd, 1, -1) != 1) {
-        BOOST_LOG(warning) << "poll() failed: "sv << errno;
-        break;
+        send_info.socket_error = errno;
+        BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
+        return false;
       }
 
       // Try to send again
@@ -990,7 +1036,8 @@ namespace platf {
     }
 
     if (bytes_sent < 0) {
-      BOOST_LOG(warning) << "sendmsg() failed: "sv << errno;
+      send_info.socket_error = errno;
+      BOOST_LOG(warning) << "sendmsg() failed: "sv << send_info.socket_error;
       return false;
     }
 
@@ -1392,18 +1439,19 @@ namespace platf {
       // state populated by enumeration. This must run while CAP_SYS_ADMIN is
       // still available, before the normal compositor path drops it below.
       const auto kms_outputs = kms_display_names(hwdevice_type);
-      if (kms_outputs.empty()) {
-        BOOST_LOG(error) << "Direct KMS capture is unavailable for private display ["sv
-                         << display_name << "]; select a different capture method explicitly to try compositor capture."sv;
-        return nullptr;
-      } else if (auto kms = kms_display(hwdevice_type, display_name, config)) {
-        BOOST_LOG(info) << "Screencasting private display ["sv << display_name << "] with KMS"sv;
-        return kms;
-      } else {
-        BOOST_LOG(error) << "Direct KMS capture failed for private display ["sv
-                         << display_name << "]; select a different capture method explicitly to try compositor capture."sv;
-        return nullptr;
+      if (!kms_outputs.empty()) {
+        if (auto kms = kms_display(hwdevice_type, display_name, config)) {
+          BOOST_LOG(info) << "Screencasting private display ["sv << display_name << "] with KMS"sv;
+          return kms;
+        }
       }
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+      if (auto recovery = session_kwin_capture::open(hwdevice_type, display_name, config)) return recovery;
+#endif
+      BOOST_LOG(error) << "Could not open the requested capture format on private display ["sv
+                       << display_name << "] after KMS "sv
+                       << (kms_outputs.empty() ? "found no outputs."sv : "failed to open the display."sv);
+      return nullptr;
     }
 
     if (sources[source::KMS]) {
@@ -1417,6 +1465,11 @@ namespace platf {
       if (kms) {
         BOOST_LOG(info) << "Screencasting with KMS"sv;
       }
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+      else if (private_output) {
+        return session_kwin_capture::open(hwdevice_type, display_name, config);
+      }
+#endif
       return kms;
     }
 #endif

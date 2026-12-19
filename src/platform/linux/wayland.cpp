@@ -117,7 +117,7 @@ namespace wl {
     return wl_display_get_registry(display_internal.get());
   }
 
-  inline monitor_t::monitor_t(wl_output *output):
+  monitor_t::monitor_t(wl_output *output):
       output {output},
       wl_listener {
         &CLASS_CALL(monitor_t, wl_geometry),
@@ -166,10 +166,14 @@ namespace wl {
     std::int32_t height,
     std::int32_t refresh
   ) {
+    BOOST_LOG(info) << "[wayland] Resolution: "sv << width << 'x' << height;
+
+    if (!(flags & WL_OUTPUT_MODE_CURRENT)) {
+      return;
+    }
+
     viewport.width = width;
     viewport.height = height;
-
-    BOOST_LOG(info) << "[wayland] Resolution: "sv << width << 'x' << height;
   }
 
   void monitor_t::listen(zxdg_output_manager_v1 *output_manager) {
@@ -446,6 +450,7 @@ namespace wl {
 
     // Start the actual copy
     zwp_linux_buffer_params_v1_destroy(params);
+    self->copy_started = std::chrono::steady_clock::now();
     zwlr_screencopy_frame_v1_copy(frame, buffer);
   }
 
@@ -475,6 +480,7 @@ namespace wl {
     // Frame is ready for use, GBM buffer now contains screen content
     current_frame->destroy();
     current_frame = get_next_frame();
+    current_frame->host_processing_timestamp = copy_started;
 
     std::uint64_t sec = (std::uint64_t(tv_sec_hi) << 32) | tv_sec_lo;
     auto ready_ts = std::chrono::seconds(sec) + std::chrono::nanoseconds(tv_nsec);

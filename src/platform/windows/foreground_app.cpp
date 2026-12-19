@@ -16,6 +16,7 @@
 #include <functional>
 
 #include <dwmapi.h>
+#include <shellapi.h>
 
 namespace platf::foreground_app {
   namespace {
@@ -515,6 +516,67 @@ namespace platf::foreground_app {
     const bool covers_capture_display
   ) {
     return window_is_transient_shell_overlay(class_name, desktop_ui, covers_capture_display);
+  }
+
+  std::optional<state_t> desktop_rtx_snapshot(const std::optional<RECT> &capture_rect, bool always) {
+    const auto app = proc::proc.active_app_snapshot();
+    if (!app) return state_t {};
+    if (!app->is_desktop()) return std::nullopt;
+
+    state_t state;
+    state.has_active_app = true;
+    state.active_app_name = app->name;
+    state.source = always ? "desktop-always" : "desktop-visible";
+    if (always) {
+      // No foreground executable: use Desktop tuning, not an arbitrary DRS profile.
+      state.matches_active_app = true;
+      return state;
+    }
+
+    // Use the real foreground window, not the refresh controller's last
+    // fullscreen sample: a windowed game counts, a background game does not.
+    const auto hwnd = GetForegroundWindow();
+    if (!capture_rect || !hwnd || hwnd == GetDesktopWindow() || hwnd == GetShellWindow() ||
+        foreground_window_is_windows_shell(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        window_is_cloaked(hwnd) || !window_has_visible_alpha(hwnd)) return state;
+    // Both encoders pass zero-based offsets from display_base, but Win32
+    // windows and monitors use the primary display as their origin.
+    RECT screen_rect = *capture_rect;
+    OffsetRect(&screen_rect, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+    const auto monitor = MonitorFromRect(&screen_rect, MONITOR_DEFAULTTONULL);
+    RECT bounds {}, overlap {};
+    if (!monitor || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != monitor ||
+        !GetWindowRect(hwnd, &bounds) || !IntersectRect(&overlap, &bounds, &screen_rect)) return state;
+
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(hwnd, &pid) || !pid) return state;
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return state;
+    FILETIME created {}, exited {}, kernel {}, user {};
+    const auto timed = GetProcessTimes(process, &created, &exited, &kernel, &user);
+    CloseHandle(process);
+    if (!timed) return state;
+    const auto started = (std::uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    if (started < app->launch_start_ticks) return state;
+
+    const auto exe = process_image_path_utf8(pid);
+    const auto games = platf::playnite::get_active_game_statuses();
+    const bool playnite_match = std::any_of(games.begin(), games.end(), [&](const auto &game) {
+      return game.active && rtx_hdr::policy::playnite_foreground_matches({}, game.id, game.exe, game.install_dir, exe);
+    });
+    state.fullscreen_on_capture_display = foreground_window_is_fullscreen_on_capture_display(hwnd, screen_rect);
+    QUERY_USER_NOTIFICATION_STATE notification {};
+    const bool exclusive_d3d = state.fullscreen_on_capture_display &&
+                               SUCCEEDED(SHQueryUserNotificationState(&notification)) && notification == QUNS_RUNNING_D3D_FULL_SCREEN;
+    if (!rtx_hdr::policy::desktop_game_matches(app->launch_start_ticks, started, exe, window_class_utf8(hwnd), playnite_match, exclusive_d3d) ||
+        GetForegroundWindow() != hwnd) return state;
+
+    state.valid_window = true;
+    state.matches_active_app = true;
+    state.foreground_pid = pid;
+    state.foreground_exe = state.active_app_exe = exe;
+    state.source = "desktop-game";
+    return state;
   }
 
   state_t snapshot(

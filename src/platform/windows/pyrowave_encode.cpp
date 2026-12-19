@@ -5,10 +5,12 @@
 // standard includes
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 // platform includes
 #include <winsock2.h>  // Must precede Windows SDK headers that include windows.h.
@@ -29,7 +31,7 @@
 #include "utf_utils.h"
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
   #include "game_activity.h"
-  #include "nv_truehdr.h"
+  #include "hdr_converter.h"
   #include "rtx_hdr_runtime.h"
 #endif
 
@@ -93,8 +95,9 @@ namespace pyrowave::host {
           encode_rate_logger {debug, "PyroWave: encode rate", "fps"},
           budget_logger {debug, "PyroWave: frame budget", "bytes"} {
         framing.framing = params.framing;
-        framing.shard_payload = policy::shard_payload_bytes(params.packetsize);
-        framing.max_frame_bytes = policy::max_frame_bytes(params.packetsize, params.critical_fec);
+        framing.frame_header_bytes = params.frame_header_bytes;
+        framing.shard_payload = policy::shard_payload_bytes(params.packetsize, params.frame_header_bytes);
+        framing.max_frame_bytes = policy::max_frame_bytes(params.packetsize, params.critical_fec, params.frame_header_bytes);
 
         BOOST_LOG(info) << "PyroWave encoder session: "sv << params.width << 'x' << params.height
                         << (params.yuv444 ? " 4:4:4"sv : " 4:2:0"sv) << ", "sv << params.colorspace.bit_depth << "-bit "sv
@@ -203,7 +206,7 @@ namespace pyrowave::host {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       bool convert_rtx_hdr(ID3D11Texture2D *input, d3d11::source_t &frame) {
         const RECT capture_rect {display->offset_x, display->offset_y, display->offset_x + display->width, display->offset_y + display->height};
-        const auto state = rtx_hdr_runtime.update_for_frame(capture_rect);
+        const auto state = rtx_hdr_runtime.update_for_frame(capture_rect, core->device());
         frame.sdr_white_nits = platf::rtx_hdr::sdr_brightness_to_white_nits(state.sdr_brightness);
         D3D11_TEXTURE2D_DESC desc {};
         input->GetDesc(&desc);
@@ -212,16 +215,7 @@ namespace pyrowave::host {
                          desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
         const char *mode = sdr ? "neutral SDR-to-PQ" : "native HDR";
         if (sdr && state.enabled) {
-          if (!platf::game_activity::display_mode_change_in_flight()) {
-            if (!truehdr) {
-              truehdr = std::make_unique<platf::dxgi::nv_truehdr_t>();
-            }
-            if (!truehdr->available()) {
-              (void) truehdr->init(core->device());
-            }
-          }
-          mode = "waiting for NGX TrueHDR; neutral SDR-to-PQ";
-          if (truehdr && truehdr->available()) {
+          if (truehdr.prepare(core->device(), state.provider, !platf::game_activity::display_mode_change_in_flight())) {
             platf::dxgi::truehdr_params_t values;
             values.enabled = true;
             values.contrast = state.contrast;
@@ -229,12 +223,12 @@ namespace pyrowave::host {
             values.middle_gray = state.middle_gray;
             values.peak_brightness = std::clamp(state.peak_brightness, 400, 2000);
             const float scale = values.peak_brightness > 1000 ? values.peak_brightness / 1000.0f : 1.0f;
-            // Match the codec converters' compensation for NGX's output ceiling.
+            // Match the codec converters' compensation for the 1000-nit output ceiling.
             if (scale > 1.0f) {
               values.middle_gray = std::clamp(int(std::lround(values.middle_gray / scale)), 10, 100);
               values.peak_brightness = 1000;
             }
-            if (auto *converted = truehdr->convert(input, values)) {
+            if (auto *converted = truehdr.convert(input, frame.srv, values)) {
               if (converted != truehdr_texture.Get()) {
                 truehdr_srv.Reset();
                 truehdr_texture.Reset();
@@ -246,14 +240,14 @@ namespace pyrowave::host {
               frame.srv = truehdr_srv.Get();
               frame.transfer = d3d11::transfer_e::truehdr_pq;
               frame.luminance_scale = scale;
-              mode = "NGX TrueHDR active";
+              mode = platf::rtx_hdr::provider_name(state.provider);
             } else {
-              mode = "NGX unavailable for frame; neutral SDR-to-PQ";
+              mode = "conversion failed, neutral SDR-to-PQ";
             }
           }
         }
         if (last_truehdr_mode != mode) {
-          BOOST_LOG(info) << "PyroWave RTX HDR: " << mode;
+          BOOST_LOG(info) << "PyroWave HDR: " << mode;
           last_truehdr_mode = mode;
         }
         return true;
@@ -268,9 +262,8 @@ namespace pyrowave::host {
         }
 
         if (params.rtx_hdr) {
-          DXGI_ADAPTER_DESC desc {};
-          if (FAILED(adapter->GetDesc(&desc)) || desc.VendorId != 0x10de || !video::colorspace_is_hdr(params.colorspace) || params.colorspace.bit_depth < 10) {
-            BOOST_LOG(error) << "PyroWave RTX HDR requires an NVIDIA adapter and a 10-bit HDR stream";
+          if (!video::colorspace_is_hdr(params.colorspace) || params.colorspace.bit_depth < 10) {
+            BOOST_LOG(error) << "PyroWave HDR conversion requires a 10-bit HDR stream";
             return false;
           }
         }
@@ -280,6 +273,7 @@ namespace pyrowave::host {
         config.capture_wait = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::duration<double>(1.0 / params.framerate));
         config.yuv444 = params.yuv444;
         config.ten_bit = params.colorspace.bit_depth > 8;
+        config.high_queue_priority = params.high_queue_priority;
         config.color_matrix = color_matrix_for(params.colorspace);
         if (params.rtx_hdr) {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
@@ -287,13 +281,21 @@ namespace pyrowave::host {
             return convert_rtx_hdr(input, source);
           };
 #else
-          BOOST_LOG(error) << "PyroWave RTX HDR is unavailable in this build";
+          BOOST_LOG(error) << "PyroWave HDR conversion is unavailable in this build";
           return false;
 #endif
         }
         config.shader_path = utf_utils::from_utf8(SUNSHINE_SHADERS_DIR "/convert_pyrowave_cs.hlsl");
-#ifdef SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12
-        config.experimental_d3d12_conversion = !params.rtx_hdr;
+#ifdef SUNSHINE_PYROWAVE_D3D12_CONVERSION
+        // The D3D12 compute queue is the default conversion path. The HDR conversion
+        // transform produces its own RGB texture and stays on D3D11. Setting
+        // VIBESHINE_PYROWAVE_CONVERSION=d3d11 forces D3D11 for a session.
+        const char *conversion_override = std::getenv("VIBESHINE_PYROWAVE_CONVERSION");
+        const bool force_d3d11 = conversion_override && std::string_view(conversion_override) == "d3d11"sv;
+        if (force_d3d11) {
+          BOOST_LOG(warning) << "PyroWave: VIBESHINE_PYROWAVE_CONVERSION=d3d11 is set; the D3D12 conversion is disabled"sv;
+        }
+        config.d3d12_conversion = !params.rtx_hdr && !force_d3d11;
 #endif
 
         core = d3d11::core_t::create(adapter.Get(), config, log_core_message);
@@ -370,7 +372,7 @@ namespace pyrowave::host {
       std::unique_ptr<d3d11::core_t> core;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       platf::rtx_hdr::runtime_t rtx_hdr_runtime;
-      std::unique_ptr<platf::dxgi::nv_truehdr_t> truehdr;
+      platf::dxgi::hdr_converter_t truehdr;
       ComPtr<ID3D11Texture2D> truehdr_texture;
       ComPtr<ID3D11ShaderResourceView> truehdr_srv;
       std::string last_truehdr_mode;
