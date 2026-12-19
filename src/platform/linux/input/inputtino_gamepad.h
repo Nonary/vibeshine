@@ -21,7 +21,8 @@ namespace platf::gamepad {
     XboxOneWired,  ///< Xbox One Wired Controller
     DualShock4Wired,  ///< DualShock 4 Wired Controller
     DualSenseWired,  ///< DualSense Wired Controller
-    SwitchProWired  ///< Switch Pro Wired Controller
+    SwitchProWired,  ///< Switch Pro Wired Controller
+    XboxSeriesBluetooth  ///< Xbox Series X|S Controller over Bluetooth (UHID)
   };
 
   int alloc(input_raw_t *raw, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue);
