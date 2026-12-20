@@ -5,7 +5,8 @@
  * CPU usage   : @c GetSystemTimes deltas.
  * RAM         : @c GlobalMemoryStatusEx.
  * GPU usage   : PDH counters @c "\GPU Engine(*engtype_3D)\Utilization Percentage"
- *               and @c "\GPU Engine(*engtype_VideoEncode)\Utilization Percentage".
+ *               and vendor-specific encoder engine names from
+ *               @c "\GPU Engine(*engtype_*)\Utilization Percentage".
  *               Vendor-agnostic (NVIDIA / AMD / Intel) — uses the WDDM
  *               scheduler, the same source Task Manager reads.
  * VRAM used   : Tries vendor-agnostic sources first. The picked source is
@@ -55,6 +56,7 @@
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <string_view>
