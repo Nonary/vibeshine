@@ -961,7 +961,9 @@
     "dd_validation_mixed_final_required": "Para mapeamentos mistos, especifique pelo menos um campo final.",
     "dd_validation_resolution": "Formato inválido. Use LARGURAxALTURA, por ex., {example} (x ou ×).",
     "dd_validation_refresh_rate": "Taxa de atualização inválida. Use um número positivo, por ex., 60 ou 59.94.",
-    "dd_manual_enforcement_notice": "As substituições abaixo ficam desativadas enquanto estiver a ser imposta uma resolução ou taxa de atualização manual. As taxas manuais são aplicadas à força e sobrepõem-se à mudança de taxa baseada no jogo nos ecrãs virtuais."
+    "dd_manual_enforcement_notice": "As substituições abaixo ficam desativadas enquanto estiver a ser imposta uma resolução ou taxa de atualização manual. As taxas manuais são aplicadas à força e sobrepõem-se à mudança de taxa baseada no jogo nos ecrãs virtuais.",
+    "adapter_physical_display": "Ecrã físico",
+    "adapter_unknown_display": "Dispositivo de ecrã desconhecido"
   },
   "index": {
     "description": "O sol é um anfitrião de jogos auto-hospedado para o Moonlight.",

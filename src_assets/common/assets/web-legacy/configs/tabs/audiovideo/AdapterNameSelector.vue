@@ -18,8 +18,7 @@ type AdapterOption = {
 type DetectedAdapter = {
   name: string;
   pnpId: string;
-  vendorId: number | null;
-  dedicatedVideoMemory: number | null;
+  deviceName: string;
 };
 
 const store = useConfigStore();
@@ -32,16 +31,10 @@ const platform = computed(() =>
 const detectedAdapters = computed<DetectedAdapter[]>(() => {
   const gpus = Array.isArray(metadata.value?.gpus) ? metadata.value.gpus : [];
   return gpus.map((gpu) => {
-    const vendorId = Number(gpu.vendor_id);
-    const dedicatedVideoMemory = Number(gpu.dedicated_video_memory);
     return {
       name: String(gpu.description || '').trim(),
       pnpId: String(gpu.pnp_id || '').trim(),
-      vendorId: Number.isFinite(vendorId) ? vendorId : null,
-      dedicatedVideoMemory:
-        Number.isFinite(dedicatedVideoMemory) && dedicatedVideoMemory > 0
-          ? dedicatedVideoMemory
-          : null,
+      deviceName: String(gpu.device_name || '').trim(),
     };
   });
 });
@@ -54,37 +47,12 @@ function setAdapterPair(name: string, pnpId: string): void {
   store.setAdapterPreference(name, pnpId);
 }
 
-function vendorLabel(vendorId: number | null): string {
-  switch (vendorId) {
-    case 0x10de:
-      return 'NVIDIA';
-    case 0x1002:
-    case 0x1022:
-      return 'AMD';
-    case 0x8086:
-      return 'Intel';
-    default:
-      return '';
-  }
-}
-
-function vramLabel(bytes: number | null): string {
-  if (!bytes) return '';
-  const gibibytes = bytes / 1024 ** 3;
-  if (gibibytes >= 1) {
-    const precision = gibibytes >= 10 || Number.isInteger(gibibytes) ? 0 : 1;
-    return `${gibibytes.toFixed(precision)} GiB VRAM`;
-  }
-  return `${Math.round(bytes / 1024 ** 2)} MiB VRAM`;
-}
-
 function pnpAdapterLabel(adapter: DetectedAdapter): string {
   const name = adapter.name || adapter.pnpId;
-  const details = [vendorLabel(adapter.vendorId), vramLabel(adapter.dedicatedVideoMemory)].filter(
-    (detail) => detail.length > 0,
-  );
-  const summary = details.length > 0 ? `${name} (${details.join(', ')})` : name;
-  return `${summary} - ${adapter.pnpId}`;
+  const displayName = adapter.pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_')
+    ? t('config.adapter_physical_display')
+    : adapter.deviceName || t('config.adapter_unknown_display');
+  return `${name} (${displayName})`;
 }
 
 const windowsAdapterOptions = computed<AdapterOption[]>(() => {
@@ -98,7 +66,9 @@ const windowsAdapterOptions = computed<AdapterOption[]>(() => {
   ];
 
   const seenPnpIds = new Set<string>();
-  for (const gpu of detectedAdapters.value.filter((adapter) => adapter.pnpId.length > 0)) {
+  for (const gpu of detectedAdapters.value.filter(
+    (adapter) => adapter.name.length > 0 && adapter.pnpId.length > 0,
+  )) {
     const pnpKey = gpu.pnpId.toLocaleUpperCase();
     if (seenPnpIds.has(pnpKey)) continue;
     seenPnpIds.add(pnpKey);
@@ -111,40 +81,6 @@ const windowsAdapterOptions = computed<AdapterOption[]>(() => {
     });
   }
 
-  const configuredPnpId = String(config.value.adapter_pnp_id || '').trim();
-  const configuredName = String(config.value.adapter_name || '').trim();
-  if (configuredPnpId && !seenPnpIds.has(configuredPnpId.toLocaleUpperCase())) {
-    const name = configuredName || configuredPnpId;
-    const unavailableLabel = t('config.adapter_name_not_detected');
-    options.push({
-      label: `${name} - ${configuredPnpId} - ${unavailableLabel}`,
-      value: `pnp:${configuredPnpId}`,
-      name,
-      pnpId: configuredPnpId,
-    });
-  }
-
-  const legacyAdapters = detectedAdapters.value.filter((adapter) => !adapter.pnpId && adapter.name);
-  if (configuredName && !configuredPnpId) {
-    legacyAdapters.push({
-      name: configuredName,
-      pnpId: '',
-      vendorId: null,
-      dedicatedVideoMemory: null,
-    });
-  }
-  const seenLegacyNames = new Set<string>();
-  for (const adapter of legacyAdapters) {
-    const legacyKey = adapter.name.toLocaleUpperCase();
-    if (seenLegacyNames.has(legacyKey)) continue;
-    seenLegacyNames.add(legacyKey);
-    options.push({
-      label: adapter.name,
-      value: `legacy:${adapter.name}`,
-      name: adapter.name,
-      pnpId: '',
-    });
-  }
 
   return options;
 });
@@ -160,7 +96,7 @@ const windowsAdapterValue = computed({
       return (
         windowsAdapterOptions.value.find(
           (option) => option.pnpId && equalsCi(option.pnpId, configuredPnpId),
-        )?.value || `pnp:${configuredPnpId}`
+        )?.value || ''
       );
     }
     const configuredName = String(config.value.adapter_name || '').trim();
@@ -168,7 +104,7 @@ const windowsAdapterValue = computed({
     return (
       windowsAdapterOptions.value.find(
         (option) => !option.pnpId && option.name && equalsCi(option.name, configuredName),
-      )?.value || `legacy:${configuredName}`
+      )?.value || ''
     );
   },
   set(value: string | null) {
@@ -184,9 +120,7 @@ const windowsAdapterValue = computed({
       return;
     }
 
-    // NSelect's tag mode returns raw text for a value not present in the
-    // option map. Treat it as a legacy name, even if it begins with a prefix.
-    setAdapterPair(selected, '');
+    // Ignore values that are not present in the detected adapter options.
   },
 });
 
@@ -217,7 +151,6 @@ watchEffect(() => {
           :options="windowsAdapterOptions"
           clearable
           filterable
-          tag
           :placeholder="$t('config.adapter_name_default')"
         />
       </template>

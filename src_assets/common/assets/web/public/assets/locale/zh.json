@@ -960,7 +960,9 @@
     "dd_validation_mixed_final_required": "对于混合映射，请至少指定一个最终字段。",
     "dd_validation_resolution": "格式无效。请使用“宽度x高度”，例如 {example}（x 或 ×）。",
     "dd_validation_refresh_rate": "刷新率无效。请输入正数，例如 60 或 59.94。",
-    "dd_manual_enforcement_notice": "强制使用手动分辨率或刷新率时，以下覆盖设置将被禁用。手动刷新率会被强制应用，并覆盖虚拟显示器上根据游戏切换刷新率的行为。"
+    "dd_manual_enforcement_notice": "强制使用手动分辨率或刷新率时，以下覆盖设置将被禁用。手动刷新率会被强制应用，并覆盖虚拟显示器上根据游戏切换刷新率的行为。",
+    "adapter_physical_display": "物理显示器",
+    "adapter_unknown_display": "未知显示设备"
   },
   "index": {
     "description": "Vibeshine 是供 Moonlight 使用的自建游戏串流服务。",

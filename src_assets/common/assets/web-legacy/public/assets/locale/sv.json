@@ -961,7 +961,9 @@
     "dd_validation_mixed_final_required": "För blandade mappningar måste minst ett slutfält anges.",
     "dd_validation_resolution": "Ogiltigt format. Använd BREDDxHÖJD, t.ex. {example} (x eller ×).",
     "dd_validation_refresh_rate": "Ogiltig uppdateringsfrekvens. Använd ett positivt tal, t.ex. 60 eller 59.94.",
-    "dd_manual_enforcement_notice": "Åsidosättningarna nedan är inaktiverade när en manuell upplösning eller uppdateringsfrekvens tvingas fram. Manuella uppdateringsfrekvenser tillämpas tvingande och åsidosätter spelanpassad frekvensväxling på virtuella bildskärmar."
+    "dd_manual_enforcement_notice": "Åsidosättningarna nedan är inaktiverade när en manuell upplösning eller uppdateringsfrekvens tvingas fram. Manuella uppdateringsfrekvenser tillämpas tvingande och åsidosätter spelanpassad frekvensväxling på virtuella bildskärmar.",
+    "adapter_physical_display": "Fysisk skärm",
+    "adapter_unknown_display": "Okänd bildskärmsenhet"
   },
   "index": {
     "description": "Solsken är en själv-värd spel ström värd för Moonlight.",

@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 #include <optional>
 #include <string_view>
 
@@ -15,7 +16,12 @@ namespace hardware_metrics {
         adapter(adapter) {}
 
     void add(std::wstring_view instance, double value) {
-      if (!adapter.empty() && instance.find(adapter) != std::wstring_view::npos && std::isfinite(value) && value >= 0) {
+      const bool matches_adapter = !adapter.empty() &&
+        std::search(instance.begin(), instance.end(), adapter.begin(), adapter.end(),
+                    [](wchar_t lhs, wchar_t rhs) {
+                      return std::towlower(lhs) == std::towlower(rhs);
+                    }) != instance.end();
+      if (matches_adapter && std::isfinite(value) && value >= 0) {
         total = total.value_or(0) + value;
       }
     }

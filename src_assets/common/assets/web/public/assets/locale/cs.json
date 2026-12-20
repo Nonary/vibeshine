@@ -960,7 +960,9 @@
     "dd_validation_mixed_final_required": "U smíšeného mapování zadejte alespoň jedno konečné pole.",
     "dd_validation_resolution": "Neplatný formát. Použijte ŠÍŘKAxVÝŠKA, např. {example} (x nebo ×).",
     "dd_validation_refresh_rate": "Neplatná obnovovací frekvence. Použijte kladné číslo, např. 60 nebo 59.94.",
-    "dd_manual_enforcement_notice": "Níže uvedené přepisy jsou zakázány, dokud je vynuceno ruční rozlišení nebo obnovovací frekvence. Ruční obnovovací frekvence se použijí vynuceně a mají přednost před přepínáním obnovovací frekvence podle hry na virtuálních displejích."
+    "dd_manual_enforcement_notice": "Níže uvedené přepisy jsou zakázány, dokud je vynuceno ruční rozlišení nebo obnovovací frekvence. Ruční obnovovací frekvence se použijí vynuceně a mají přednost před přepínáním obnovovací frekvence podle hry na virtuálních displejích.",
+    "adapter_physical_display": "Fyzický displej",
+    "adapter_unknown_display": "Neznámé zobrazovací zařízení"
   },
   "index": {
     "description": "Sluneční stream je hostitelem pro Měsíční světlo.",
