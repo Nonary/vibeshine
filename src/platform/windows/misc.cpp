@@ -30,6 +30,7 @@
 // prevent clang format from "optimizing" the header include order
 // clang-format off
 #include <dwmapi.h>
+#include <devguid.h>
 #include <dxgi1_6.h>
 #include <iphlpapi.h>
 #include <iterator>
