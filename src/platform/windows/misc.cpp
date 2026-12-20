@@ -2346,6 +2346,9 @@ namespace platf {
             SP_DEVINFO_DATA device_info {};
             device_info.cbSize = sizeof(device_info);
             if (!SetupDiEnumDeviceInfo(devices, index, &device_info)) {
+              if (GetLastError() != ERROR_NO_MORE_ITEMS) {
+                ambiguous_match = true;
+              }
               break;
             }
 
