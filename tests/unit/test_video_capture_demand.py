@@ -91,10 +91,12 @@ struct config_t {
   int encodingFramerate = 30000;
   int width = 1920;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
+  std::optional<int> required_capture_adapter;
 };
 namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
+int output_owner = 0;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
@@ -116,12 +118,15 @@ struct display_t {
   }
 };
 namespace dxgi { using display_base_t = display_t; }
-std::shared_ptr<display_t> display(int, const std::string &, const config_t &config) {
+std::shared_ptr<display_t> display(int, const std::string &, const config_t &config,
+                                   const std::optional<int> &required_adapter = std::nullopt) {
+  if (required_adapter && *required_adapter != output_owner) return {};
   return std::make_shared<display_t>(config);
 }
 }
-void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name, const config_t &config) {
-  disp = platf::display(type, name, config);
+void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name,
+                   const config_t &config, const std::optional<int> &required_adapter = std::nullopt) {
+  disp = platf::display(type, name, config, required_adapter);
 }
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct capture_ctx_t { std::shared_ptr<image_event_t> images; config_t config; };
@@ -144,9 +149,10 @@ struct run_t {
   int display_p = 0;
   bool event_driven_capture;
   bool artificial_reinit = false;
-  auto add(int fps, int x100 = 0) {
+  auto add(int fps, int x100 = 0, std::optional<int> adapter = std::nullopt) {
     auto images = std::make_shared<image_event_t>();
     config_t config {fps, x100, fps * 1000};
+    config.required_capture_adapter = adapter;
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
     return images;
@@ -201,6 +207,24 @@ struct run_t {
 };
 int main() {
 ''' + parity + r'''
+  {
+    run_t run(true);
+    constexpr int amd = 1, nvidia = 2;
+    auto client = run.add(60, 0, nvidia);
+    platf::output_owner = amd;
+    run.start();
+    check(!run.disp, "initial capture refuses a device on the wrong adapter");
+    run.disp.reset();
+    platf::output_owner = nvidia;
+    run.start();
+    check(bool(run.disp), "initial capture admits the verified adapter after convergence");
+    platf::output_owner = amd;
+    run.recreate();
+    check(!run.disp, "capture reinitialization still requires the verified adapter");
+    platf::output_owner = nvidia;
+    run.recreate();
+    check(bool(run.disp), "capture reinitialization succeeds on the verified adapter");
+  }
   for (bool event_driven : {false, true}) {
     {
       run_t run(event_driven);

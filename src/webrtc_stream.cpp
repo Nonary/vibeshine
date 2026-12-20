@@ -199,11 +199,47 @@ namespace webrtc_stream {
     };
 
 #ifdef _WIN32
+    LUID select_virtual_capture_adapter(const std::string &device_id, const LUID &preferred) {
+      if (device_id.empty()) {
+        return preferred;
+      }
+
+      // The driver can accept a render preference before DXGI moves the output.
+      // Give that handoff a short window before Automatic uses the current owner.
+      constexpr auto poll_interval = std::chrono::milliseconds(50);
+      constexpr int max_polls = 11;
+      const auto shutdown = mail::process_shutdown_event();
+      std::optional<LUID> owner;
+      for (int poll = 0; poll < max_polls; ++poll) {
+        const auto output = display_device::map_output_name(device_id);
+        owner = platf::resolve_output_adapter(output).luid;
+        if (owner && platf::adapter_luid_equal(*owner, preferred)) {
+          return preferred;
+        }
+        if (poll + 1 == max_polls) {
+          break;
+        }
+        if (shutdown) {
+          if (shutdown->view(poll_interval)) {
+            break;
+          }
+        } else {
+          std::this_thread::sleep_for(poll_interval);
+        }
+      }
+
+      if (owner && config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
+        BOOST_LOG(info) << "WebRTC: validating the virtual output's current capture adapter.";
+        return *owner;
+      }
+      return preferred;
+    }
+
     void prepare_virtual_display_for_webrtc_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
       std::optional<config::runtime_output_override_lease_t> &output_override_lease,
-      std::optional<video::encoder_probe_adapter_hint_lease_t> &pending_adapter_hint
+      std::optional<LUID> &preferred_virtual_adapter
     ) {
       if (!session) {
         return;
@@ -575,13 +611,10 @@ namespace webrtc_stream {
 
       if (display_info) {
         // Use the same render preference as the driver request during startup.
-        const auto intended_adapter = platf::resolve_preferred_render_adapter(
+        preferred_virtual_adapter = platf::resolve_preferred_render_adapter(
           config::video.adapter_name,
           config::video.adapter_pnp_id
-        );
-        if (intended_adapter) {
-          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(*intended_adapter.luid);
-        }
+        ).luid;
         session->virtual_display = true;
         session->virtual_display_failed = false;
         if (display_info->device_id && !display_info->device_id->empty()) {
@@ -600,9 +633,6 @@ namespace webrtc_stream {
         session->virtual_display_hdr_enabled = display_info->hdr_enabled;
         if (!session->virtual_display_device_id.empty()) {
           publish_output_override(session->virtual_display_device_id);
-          if (pending_adapter_hint) {
-            (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
-          }
         }
 
         VDISPLAY::VirtualDisplayRecoveryParams recovery_params;
@@ -3413,6 +3443,8 @@ namespace webrtc_stream {
         }
       });
 #ifdef _WIN32
+      std::optional<LUID> preferred_virtual_adapter;
+      std::optional<platf::adapter_id_t> required_capture_adapter;
       std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
       auto pending_adapter_hint_guard = util::fail_guard([&] {
         if (pending_adapter_hint) {
@@ -3461,7 +3493,7 @@ namespace webrtc_stream {
           launch_session,
           allow_display_changes,
           pending_output_override_lease,
-          pending_adapter_hint
+          preferred_virtual_adapter
         );
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
@@ -3519,6 +3551,17 @@ namespace webrtc_stream {
 #endif
 
 #ifdef _WIN32
+        if (preferred_virtual_adapter) {
+          const auto adapter = select_virtual_capture_adapter(
+            launch_session->virtual_display_device_id,
+            *preferred_virtual_adapter
+          );
+          required_capture_adapter = platf::adapter_id_t {adapter.HighPart, adapter.LowPart};
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(adapter);
+          if (!launch_session->virtual_display_device_id.empty()) {
+            (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
+          }
+        }
         if (!video::has_successful_encoder_probe()) {
           VDISPLAY::ensure_display_result ensure_result {};
           auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
@@ -3555,6 +3598,9 @@ namespace webrtc_stream {
       // request afterward so the capture, session state, and cache key all
       // reflect the verified adapter rather than the pre-probe configuration.
       video_config = build_video_config(options, prefer_10bit_sdr);
+#ifdef _WIN32
+      video_config.required_capture_adapter = required_capture_adapter;
+#endif
       apply_rtsp_video_overrides(video_config, rtsp_config);
       video_config.capture_qualification = launch_session->capture_qualification;
       apply_rtx_hdr_stream_policy(video_config);
@@ -3624,7 +3670,21 @@ namespace webrtc_stream {
 #endif
         webrtc_capture.active.store(true, std::memory_order_release);
 
-        webrtc_capture.video_thread = std::thread([mail, video_config]() mutable {
+        webrtc_capture.video_thread = std::thread([
+          mail,
+          video_config
+#ifdef _WIN32
+          , pending_adapter_hint
+#endif
+        ]() mutable {
+#ifdef _WIN32
+          // Clear the verified lookup identity when this video worker exits.
+          auto adapter_hint_guard = util::fail_guard([&] {
+            if (pending_adapter_hint) {
+              (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+            }
+          });
+#endif
           video::capture(mail, video_config, nullptr);
         });
         webrtc_capture.audio_thread = std::thread([mail, audio_config]() mutable {
@@ -3639,6 +3699,9 @@ namespace webrtc_stream {
         launch_session->virtual_display_guid_bytes
       );
       webrtc_capture.pending_session_creations.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+      pending_adapter_hint_guard.disable();
+#endif
       return std::nullopt;
     }
 

@@ -14,7 +14,8 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
-parser.add_argument('--case', choices=('lookup', 'discovery', 'cleanup', 'power', 'webrtc'))
+cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'active')
+parser.add_argument('--case', choices=cases)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -40,6 +41,7 @@ prefix = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <memory>
@@ -59,8 +61,17 @@ prefix = r'''
 using namespace std::literals;
 struct LUID { unsigned long LowPart; long HighPart; };
 namespace mail {
-std::shared_ptr<safe::signal_t> process_shutdown_event() {
-  static auto event = std::make_shared<safe::signal_t>();
+static int adapter_waits;
+static std::function<void()> on_adapter_wait;
+struct shutdown_signal_t: safe::signal_t {
+  bool view(std::chrono::milliseconds) {
+    ++adapter_waits;
+    if (on_adapter_wait) on_adapter_wait();
+    return peek();
+  }
+};
+std::shared_ptr<shutdown_signal_t> process_shutdown_event() {
+  static auto event = std::make_shared<shutdown_signal_t>();
   return event;
 }
 }
@@ -82,7 +93,10 @@ struct resolution_t {
 static resolution_t configured, mapped, preferred;
 inline resolution_t resolve_adapter(const std::string &, const std::string &) { return configured; }
 inline resolution_t resolve_output_adapter(const std::string &) { return mapped; }
-inline resolution_t resolve_preferred_render_adapter(const std::string &, const std::string &) { pause_lookup(); return preferred; }
+inline resolution_t resolve_preferred_render_adapter(const std::string &name, const std::string &pnp) {
+  pause_lookup();
+  return name.empty() && pnp.empty() ? preferred : configured;
+}
 inline bool adapter_luid_equal(LUID a, LUID b) { return a.LowPart == b.LowPart && a.HighPart == b.HighPart; }
 inline const char *adapter_resolution_status_name(int) { return "missing"; }
 namespace dxgi {
@@ -179,7 +193,8 @@ static std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns;
 void cache_capabilities(probe_cache_key_t key) {
   state.valid = true;
   state.cache_key = std::move(key);
-  state.advertised_capabilities = state.cache_key->adapter_identity == "luid=0:93224" ?
+  state.advertised_capabilities = config::video.encoder == "software" ? advertised_encoder_capabilities_t {} :
+                                  state.cache_key->adapter_identity == "luid=0:93224" ?
                                   advertised_encoder_capabilities_t {3, 3, 2, {}} :
                                   advertised_encoder_capabilities_t {2, 0, 0, {}};
 }
@@ -188,7 +203,8 @@ int probe_encoders() {
   ++probes;
   const auto target = resolve_probe_target();
   probed_adapter = target.required_adapter;
-  if (fail_probe) return -1;
+  if (fail_probe || (config::video.encoder == "amdvce_ffmpeg" &&
+                     probed_adapter != platf::adapter_id_t {0, 106247})) return -1;
   cache_capabilities(build_probe_cache_key(&target));
   return 0;
 }
@@ -236,6 +252,7 @@ struct http_encoder_capabilities_t {
 void log_http_encoder_capabilities(const video::advertised_encoder_capabilities_t &,
                                    bool, std::string_view, std::string_view) {}
 static bool stream_active = false;
+static bool webrtc_capture_active = false;
 namespace rtsp_stream {
 bool has_pending_launch_or_startup(bool) { return false; }
 int session_count_no_cleanup() { return stream_active ? 1 : 0; }
@@ -245,7 +262,7 @@ std::atomic_uint running_sessions, teardown_sessions, cleanup_reservations;
 }
 namespace webrtc_stream {
 bool has_active_or_pending_sessions() { return false; }
-bool has_capture_active() { return false; }
+bool has_capture_active() { return webrtc_capture_active; }
 bool has_teardown_in_progress() { return false; }
 }
 namespace platf::virtual_display_cleanup {
@@ -263,6 +280,8 @@ std::mutex &stream_lifecycle_mutex() {
     definition('bool has_active_or_stopping_stream_session(',
                nvhttp[nvhttp.rindex('    bool has_active_or_stopping_stream_session('):]),
     definition('http_encoder_capabilities_t advertised_encoder_capabilities_for_http(', nvhttp),
+    definition('struct web_stream_capabilities_t', (root / 'src/nvhttp.h').read_text()) + ';',
+    definition('web_stream_capabilities_t get_web_stream_capabilities(', nvhttp),
 ])
 power_service = r'''
 namespace nvhttp::power_action {
@@ -278,12 +297,21 @@ prepare_begin = start_capture.index('        prepare_virtual_display_for_webrtc_
 prepare_call = start_capture[prepare_begin:start_capture.index('        );', prepare_begin) + len('        );\n')]
 hint_guard = ''
 if 'auto pending_adapter_hint_guard' in start_capture:
-    begin = start_capture.index('      std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;')
+    begin = start_capture.index('      std::optional<LUID> preferred_virtual_adapter;' if 'select_virtual_capture_adapter(' in start_capture
+                                else '      std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;')
     hint_guard = start_capture[begin:start_capture.index('#endif', begin)]
-probe_start = start_capture.index('        if (!video::has_successful_encoder_probe())')
+probe_start = start_capture.index('        if (preferred_virtual_adapter)' if 'select_virtual_capture_adapter(' in start_capture
+                                  else '        if (!video::has_successful_encoder_probe())')
 probe = start_capture[probe_start:start_capture.index('#else', probe_start)]
 validation_start = start_capture.index('      if (const auto capability_error = validate_requested_video_capabilities(options))')
 validation = start_capture[validation_start:start_capture.index('      // Capability probing', validation_start)]
+adapter_assignment = next((line for line in start_capture.splitlines()
+                           if 'video_config.required_capture_adapter =' in line), '')
+worker_start = start_capture.index('webrtc_capture.video_thread = std::thread(') + len('webrtc_capture.video_thread = std::thread(')
+worker = start_capture[worker_start:start_capture.index('\n        });', worker_start) + len('\n        }')]
+transfer = next((line for line in start_capture.splitlines() if 'pending_adapter_hint_guard.disable();' in line), '')
+select_adapter = (definition('LUID select_virtual_capture_adapter(', webrtc)
+                  if 'LUID select_virtual_capture_adapter(' in webrtc else '')
 
 web_startup = r'''
 struct SessionOptions { std::optional<std::string> codec; std::optional<bool> hdr; };
@@ -302,7 +330,13 @@ std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
 namespace policy { bool allow_generic_resume_fallback() { return false; } }
 }
 static bool create_virtual_display;
-''' + prepare_display[:prepare_display.index(') {') + 3] + r'''
+static std::function<void()> video_worker;
+namespace video {
+struct capture_config_t { std::optional<platf::adapter_id_t> required_capture_adapter; };
+static std::optional<platf::adapter_id_t> capture_adapter;
+void capture(int, const capture_config_t &config, void *) { capture_adapter = config.required_capture_adapter; }
+}
+''' + select_adapter + '\n' + prepare_display[:prepare_display.index(') {') + 3] + r'''
   (void) allow_display_changes;
   (void) output_override_lease;
   struct display_result_t {
@@ -327,7 +361,17 @@ std::optional<std::string> web_start(const SessionOptions &options, bool rtsp_ac
   std::optional<config::runtime_output_override_lease_t> pending_output_override_lease;
   const bool allow_display_changes = !rtsp_active;
 ''' + hint_guard + '  if (!rtsp_active) {\n' + prepare_call + probe + '  }\n' + validation + r'''
+  video::capture_config_t video_config;
+  const int mail = 0;
+''' + adapter_assignment + '\n' + r'''
+  webrtc_capture_active = true;
+  video_worker = ''' + worker + ';\n' + transfer + r'''
   return std::nullopt;
+}
+static void finish_video() {
+  webrtc_capture_active = false;
+  auto worker = std::exchange(video_worker, {});
+  worker();
 }
 '''
 main = r'''
@@ -452,6 +496,10 @@ static void hybrid_setup(bool virtual_output) {
   probed_adapter.reset();
   probes = VDISPLAY::ensures = VDISPLAY::cleanups = 0;
   fail_probe = stream_active = false;
+  webrtc_capture_active = false;
+  mail::adapter_waits = 0;
+  mail::on_adapter_wait = {};
+  video::capture_adapter.reset();
   stream::session::cleanup_reservations = 0;
   platf::virtual_display_cleanup::restoring = false;
   config::active_output = virtual_output ? "virtual-output" : "panel";
@@ -655,12 +703,15 @@ static void check_webrtc() {
       hybrid_setup(false);
       create_virtual_display = virtual_display;
       const auto &expected = virtual_display ? nvidia : amd;
+      platf::mapped.luid = expected;
       if (cached) cache_gpu(expected);
       const auto error = web_start({"hevc", virtual_display}, false);
       if (error) std::cerr << *error << '\n';
       assert((cached ? probes == 0 : probes == 1 && probed_adapter == adapter_id_from_luid(expected)) &&
              "WebRTC must probe or reuse the selected render adapter");
-      assert(!error && !state.pending_virtual_display_adapter_hint);
+      assert(!error);
+      finish_video();
+      assert(!state.pending_virtual_display_adapter_hint);
     }
   }
 
@@ -669,17 +720,92 @@ static void check_webrtc() {
   cache_gpu(amd);
   assert(!web_start({"hevc", false}, true));  // RTSP supplies the existing capture.
   assert(probes == 0 && !state.pending_virtual_display_adapter_hint);
+  finish_video();
 
   hybrid_setup(false);
+  platf::mapped.luid = nvidia;
   fail_probe = true;
   assert(web_start({"hevc", true}, false));
   assert(probed_adapter == adapter_id_from_luid(nvidia) && !state.pending_virtual_display_adapter_hint);
 
   hybrid_setup(false);
+  platf::mapped.luid = nvidia;
   cache_gpu(nvidia);
   assert(web_start({"h264", true}, false));  // Capability validation rejects H.264 HDR.
   assert(probes == 0 && !state.pending_virtual_display_adapter_hint);
   std::cout << "7 WebRTC adapter scenarios passed\n";
+}
+
+static void check_handoff() {
+  using namespace video;
+  for (const bool cached : {false, true}) {
+    for (const bool converge : {false, true}) {
+      hybrid_setup(false);
+      create_virtual_display = true;
+      if (cached) cache_gpu(nvidia);
+      if (converge) mail::on_adapter_wait = [] { platf::mapped.luid = nvidia; };
+      assert(!web_start({"h264", false}, false));
+      finish_video();
+      const auto expected = adapter_id_from_luid(converge ? nvidia : amd);
+      assert((!probes || probed_adapter == expected) && "WebRTCVirtualCaptureAdapterHandoff: probe follows output owner");
+      assert(capture_adapter == expected && "WebRTCVirtualCaptureAdapterHandoff: capture requires verified adapter");
+      assert(probes == (cached && converge ? 0 : 1));
+      assert(mail::adapter_waits == (converge ? 1 : 10));
+    }
+  }
+
+  hybrid_setup(false);
+  config::video.encoder = "amdvce_ffmpeg";
+  assert(!web_start({"h264", false}, false));
+  finish_video();
+  assert(probed_adapter == adapter_id_from_luid(amd) && capture_adapter == probed_adapter);
+
+  hybrid_setup(false);
+  config::video.encoder = "amdvce_ffmpeg";
+  config::video.adapter_pnp_id = "nvidia-pnp";
+  platf::configured.luid = nvidia;
+  assert(web_start({"h264", false}, false));
+  assert(probed_adapter == adapter_id_from_luid(nvidia) && !state.pending_virtual_display_adapter_hint);
+
+  hybrid_setup(false);
+  create_virtual_display = false;
+  assert(!web_start({"h264", false}, false));
+  finish_video();
+  assert(probed_adapter == adapter_id_from_luid(amd) && !capture_adapter && mail::adapter_waits == 0);
+  std::cout << "7 virtual capture handoff scenarios passed\n";
+}
+
+static void check_active_capabilities() {
+  for (const bool software : {false, true}) {
+    for (const bool cached : {false, true}) {
+      hybrid_setup(false);
+      create_virtual_display = true;
+      if (software) config::video.encoder = "software";
+      platf::mapped.luid = software ? amd : nvidia;
+      if (cached) cache_gpu(nvidia);
+      assert(!web_start({"h264", false}, false));
+      // Model stale DXGI metadata for a verified NVIDIA capture and an AMD
+      // output that never migrated for software capture. WGC has published neither.
+      platf::mapped.luid = amd;
+      const auto before = video::probes;
+      const auto caps = get_web_stream_capabilities();
+      assert(caps.h264 && caps.hevc == !software && "WebRTCActiveVirtualCapabilitiesBeforeOwnerConverges");
+      config::video.av1_mode = 2;
+      assert(!get_web_stream_capabilities().h264 && "Active lookup must use the full encoder key");
+      config::video.av1_mode = 0;
+      assert(video::probes == before && VDISPLAY::ensures == 0);
+
+      finish_video();
+      assert(!state.pending_virtual_display_adapter_hint);
+      config::active_output = "panel";
+      stream_active = true;
+      assert(get_web_stream_capabilities().h264 == software && video::probes == before);
+      cache_gpu(amd);
+      const auto panel = get_web_stream_capabilities();
+      assert(panel.h264 && panel.hevc == !software && !panel.av1);
+    }
+  }
+  std::cout << "4 active WebRTC capability scenarios passed\n";
 }
 
 int main(int argc, char **argv) {
@@ -690,6 +816,8 @@ int main(int argc, char **argv) {
   else if (name == "cleanup") check_cleanup_discovery();
   else if (name == "power") check_power();
   else if (name == "webrtc") check_webrtc();
+  else if (name == "handoff") check_handoff();
+  else if (name == "active") check_active_capabilities();
   else assert(false && "Unknown scenario");
 }
 '''
@@ -713,10 +841,8 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
         expected_failure = ('!unresolved.adapter_identity_resolved' if name == 'old-automatic-key'
                             else 'capture_tests == 0')
-        cases = (args.case,) if args.case else ('lookup', 'discovery', 'cleanup', 'power', 'webrtc')
-        if not expect_success:
-            cases = ('lookup',) if 'lookup' in cases else ()
-        for case in cases:
+        selected_cases = (args.case,) if args.case else cases
+        for case in selected_cases if expect_success else ('lookup',):
             result = subprocess.run([str(binary), case], env=env, capture_output=True, text=True, timeout=15)
             if expect_success != (result.returncode == 0):
                 raise AssertionError(f'{name}/{case}: unexpected exit {result.returncode}\n{result.stderr}')

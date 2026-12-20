@@ -3277,7 +3277,7 @@ namespace video {
         BOOST_LOG(info) << "Capture worker selecting source=" << static_cast<int>(capture_config.capture_source)
                         << " output='" << display_names[display_p] << "'.";
       }
-      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config);
+      disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config, capture_config.required_capture_adapter);
       if (disp) {
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
@@ -3684,7 +3684,7 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
+              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config, producer_config.required_capture_adapter);
               if (disp) {
                 break;
               }
