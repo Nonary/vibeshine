@@ -2384,7 +2384,7 @@ namespace platf {
               continue;
             }
 
-            std::vector<wchar_t> instance_id(instance_id_size, L'\\0');
+            std::vector<wchar_t> instance_id(instance_id_size, L'\0');
             if (!SetupDiGetDeviceInstanceIdW(
                   devices,
                   &device_info,
@@ -2395,7 +2395,7 @@ namespace platf {
               continue;
             }
 
-            const auto terminator = std::find(instance_id.begin(), instance_id.end(), L'\\0');
+            const auto terminator = std::find(instance_id.begin(), instance_id.end(), L'\0');
             if (terminator == instance_id.begin() || terminator == instance_id.end()) {
               continue;
             }
@@ -2424,7 +2424,7 @@ namespace platf {
                 }
 
                 std::vector<wchar_t> property_buffer(
-                  (registry_size + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\\0'
+                  (registry_size + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0'
                 );
                 if (!SetupDiGetDeviceRegistryPropertyW(
                       devices,
@@ -2438,7 +2438,7 @@ namespace platf {
                   continue;
                 }
 
-                const auto property_end = std::find(property_buffer.begin(), property_buffer.end(), L'\\0');
+                const auto property_end = std::find(property_buffer.begin(), property_buffer.end(), L'\0');
                 if (property_end != property_buffer.begin()) {
                   auto name = to_utf8(std::wstring(property_buffer.begin(), property_end));
                   if (!name.empty()) {
