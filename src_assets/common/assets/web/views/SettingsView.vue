@@ -420,29 +420,21 @@ const gpuOptions = computed<GpuOption[]>(() => {
   for (const gpu of hostMetadata.value.gpus ?? []) {
     const adapterName = gpu.description?.trim() ?? '';
     const pnpId = gpu.pnp_id?.trim() ?? '';
-    if (!adapterName) continue;
+    const vendorId = Number(gpu.vendor_id);
+    if (
+      !adapterName ||
+      !pnpId ||
+      !Number.isInteger(vendorId) ||
+      vendorId <= 0 ||
+      vendorId > 0xffff
+    ) {
+      continue;
+    }
     options.push({
       labelKey: '',
-      value: pnpId || adapterName,
+      value: pnpId,
       adapterName,
       pnpId,
-    });
-  }
-
-  const currentName = String(values.adapter_name ?? '');
-  const currentPnpId = String(values.adapter_pnp_id ?? '');
-  if (
-    currentName &&
-    !options.some(
-      (option) =>
-        option.adapterName === currentName && (!currentPnpId || option.pnpId === currentPnpId),
-    )
-  ) {
-    options.push({
-      labelKey: 'ui.settings.options.gpu.current',
-      value: currentPnpId || currentName,
-      adapterName: currentName,
-      pnpId: currentPnpId,
     });
   }
   return options;
