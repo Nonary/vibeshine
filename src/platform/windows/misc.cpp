@@ -2557,8 +2557,8 @@ namespace platf {
     std::vector<gpu_info_t> result;
 
     for (const auto &adapter : enumerate_dxgi_adapters().adapters) {
-      // Only expose adapters backed by a PCI PnP device. Virtual adapters
-      // such as ROOT\\DISPLAY can inherit DXGI vendor and memory values.
+      // Preserve each DXGI adapter and its associated Windows device identity;
+      // virtual display adapters must remain distinct from the physical GPU.
       gpu_info_t info {};
       info.description = to_utf8(adapter.desc.Description);
       info.pnp_id = adapter.pnp_id.value_or(std::string {});
