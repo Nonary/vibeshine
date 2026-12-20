@@ -100,7 +100,7 @@ const windowsAdapterOptions = computed<AdapterOption[]>(() => {
   const seenPnpIds = new Set<string>();
   for (const gpu of detectedAdapters.value.filter(
     (adapter) =>
-      adapter.pnpId.length > 0 &&
+      adapter.pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_') &&
       adapter.vendorId !== null &&
       Number.isInteger(adapter.vendorId) &&
       adapter.vendorId > 0 &&
