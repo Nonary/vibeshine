@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <csignal>
 #include <filesystem>
 #include <iomanip>
@@ -2326,6 +2327,139 @@ namespace platf {
       const LUID &adapter_luid,
       std::optional<std::string> *device_name = nullptr
     ) {
+      // Prefer the PnP display device whose DEVPKEY_Gpu_Luid matches this DXGI
+      // adapter. DisplayConfig's adapter interface path is not exposed by every
+      // virtual display driver, even though Windows publishes its PnP identity
+      // and LUID through SetupAPI.
+      {
+        static const DEVPROPKEY gpu_luid_key {
+          {0x60b193cb, 0x5276, 0x4d0f, {0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6}},
+          2
+        };
+        HDEVINFO devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+        if (devices != INVALID_HANDLE_VALUE) {
+          std::optional<std::string> matched_pnp_id;
+          std::optional<std::string> matched_device_name;
+          bool ambiguous_match = false;
+
+          for (DWORD index = 0;; ++index) {
+            SP_DEVINFO_DATA device_info {};
+            device_info.cbSize = sizeof(device_info);
+            if (!SetupDiEnumDeviceInfo(devices, index, &device_info)) {
+              break;
+            }
+
+            std::uint64_t raw_luid = 0;
+            DEVPROPTYPE property_type = 0;
+            DWORD property_size = 0;
+            if (!SetupDiGetDevicePropertyW(
+                  devices,
+                  &device_info,
+                  &gpu_luid_key,
+                  &property_type,
+                  reinterpret_cast<PBYTE>(&raw_luid),
+                  sizeof(raw_luid),
+                  &property_size,
+                  0
+                ) ||
+                property_type != DEVPROP_TYPE_UINT64 ||
+                property_size != sizeof(raw_luid)) {
+              continue;
+            }
+
+            LUID device_luid {};
+            std::memcpy(&device_luid, &raw_luid, sizeof(device_luid));
+            if (device_luid.LowPart != adapter_luid.LowPart ||
+                device_luid.HighPart != adapter_luid.HighPart) {
+              continue;
+            }
+
+            DWORD instance_id_size = 0;
+            SetLastError(ERROR_SUCCESS);
+            if (SetupDiGetDeviceInstanceIdW(
+                  devices, &device_info, nullptr, 0, &instance_id_size
+                ) ||
+                GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+                instance_id_size < 2) {
+              continue;
+            }
+
+            std::vector<wchar_t> instance_id(instance_id_size, L'\\0');
+            if (!SetupDiGetDeviceInstanceIdW(
+                  devices,
+                  &device_info,
+                  instance_id.data(),
+                  instance_id_size,
+                  nullptr
+                )) {
+              continue;
+            }
+
+            const auto terminator = std::find(instance_id.begin(), instance_id.end(), L'\\0');
+            if (terminator == instance_id.begin() || terminator == instance_id.end()) {
+              continue;
+            }
+
+            auto pnp_id = to_utf8(std::wstring(instance_id.begin(), terminator));
+            if (pnp_id.empty()) {
+              continue;
+            }
+            if (matched_pnp_id && !boost::iequals(*matched_pnp_id, pnp_id)) {
+              ambiguous_match = true;
+              break;
+            }
+            matched_pnp_id = std::move(pnp_id);
+
+            if (device_name && !matched_device_name) {
+              for (const DWORD property : {SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC}) {
+                DWORD registry_type = 0;
+                DWORD registry_size = 0;
+                SetLastError(ERROR_SUCCESS);
+                if (SetupDiGetDeviceRegistryPropertyW(
+                      devices, &device_info, property, &registry_type, nullptr, 0, &registry_size
+                    ) ||
+                    GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+                    registry_size < sizeof(wchar_t)) {
+                  continue;
+                }
+
+                std::vector<wchar_t> property_buffer(
+                  (registry_size + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\\0'
+                );
+                if (!SetupDiGetDeviceRegistryPropertyW(
+                      devices,
+                      &device_info,
+                      property,
+                      &registry_type,
+                      reinterpret_cast<PBYTE>(property_buffer.data()),
+                      static_cast<DWORD>(property_buffer.size() * sizeof(wchar_t)),
+                      nullptr
+                    )) {
+                  continue;
+                }
+
+                const auto property_end = std::find(property_buffer.begin(), property_buffer.end(), L'\\0');
+                if (property_end != property_buffer.begin()) {
+                  auto name = to_utf8(std::wstring(property_buffer.begin(), property_end));
+                  if (!name.empty()) {
+                    matched_device_name = std::move(name);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          SetupDiDestroyDeviceInfoList(devices);
+          if (matched_pnp_id && !ambiguous_match) {
+            if (device_name) {
+              *device_name = std::move(matched_device_name);
+            }
+            return matched_pnp_id;
+          }
+        }
+      }
+
       DISPLAYCONFIG_ADAPTER_NAME adapter_name {};
       adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
       adapter_name.header.size = sizeof(adapter_name);
