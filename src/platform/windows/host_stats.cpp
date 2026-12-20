@@ -213,7 +213,7 @@ namespace {
             (!name || !contains_case_insensitive(name, instance_contains))) {
           continue;
         }
-        if (!instance_contains_any.empty() &&
+        if (instance_contains_any.size() != 0 &&
             (!name || std::none_of(instance_contains_any.begin(), instance_contains_any.end(), [&](std::wstring_view pattern) {
               return contains_case_insensitive(name, pattern);
             }))) {
