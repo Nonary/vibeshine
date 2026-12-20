@@ -53,6 +53,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -130,6 +131,13 @@ namespace {
    * Uses a wildcard path; on each collect we read the cooked instance values
    * and sum them. Suitable for "\GPU Engine(*engtype_*)\Utilization Percentage".
    */
+  bool contains_case_insensitive(std::wstring_view value, std::wstring_view needle) {
+    return std::search(value.begin(), value.end(), needle.begin(), needle.end(),
+                       [](wchar_t lhs, wchar_t rhs) {
+                         return std::towlower(lhs) == std::towlower(rhs);
+                       }) != value.end();
+  }
+
   class pdh_wildcard_sum_t {
   public:
     explicit pdh_wildcard_sum_t(std::wstring path):
@@ -172,7 +180,7 @@ namespace {
      * @return -1.f on failure.
      */
     float
-      collect(float max_value = -1.f, const std::wstring &instance_contains = {}, float *qualified_value = nullptr, const std::wstring &qualified_instance = {}) {
+      collect(float max_value = -1.f, const std::wstring &instance_contains = {}, float *qualified_value = nullptr, const std::wstring &qualified_instance = {}, std::initializer_list<std::wstring_view> instance_contains_any = {}) {
       if (qualified_value) {
         *qualified_value = -1.f;
       }
@@ -198,11 +206,16 @@ namespace {
       double total = 0.0;
       hardware_metrics::qualified_counter_t qualified {qualified_instance};
       for (DWORD i = 0; i < item_count; ++i) {
-        if (!instance_contains.empty()) {
-          const wchar_t *name = items[i].szName;
-          if (!name || std::wstring_view {name}.find(instance_contains) == std::wstring_view::npos) {
-            continue;
-          }
+        const wchar_t *name = items[i].szName;
+        if (!instance_contains.empty() &&
+            (!name || !contains_case_insensitive(name, instance_contains))) {
+          continue;
+        }
+        if (!instance_contains_any.empty() &&
+            (!name || std::none_of(instance_contains_any.begin(), instance_contains_any.end(), [&](std::wstring_view pattern) {
+              return contains_case_insensitive(name, pattern);
+            }))) {
+          continue;
         }
         if (items[i].FmtValue.CStatus == ERROR_SUCCESS ||
             items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA ||
@@ -999,7 +1012,7 @@ namespace {
       if (_gpu_enc.open()) {
         _have_gpu_enc = true;
       } else {
-        BOOST_LOG(::info) << "host_stats(win): \\GPU Engine(*engtype_VideoEncode) counter unavailable";
+        BOOST_LOG(::info) << "host_stats(win): GPU video encoder engine counters unavailable";
       }
       if (_thermal_zone_temperature.open()) {
         _have_thermal_zone_temperature = true;
@@ -1090,7 +1103,13 @@ namespace {
         try_open_gpu_3d();
       }
       if (_have_gpu_enc) {
-        s.gpu_encoder_percent = _gpu_enc.collect(100.f, {}, &gpu.encoder_percent, _vram_adapter_instance);
+        // Windows exposes different engine names across vendors/drivers:
+        // NVIDIA VideoEncode, AMD Video Codec, and Intel VideoDecode engines.
+        // Match all known encoder-capable families in one pass. Each PDH
+        // instance is visited once, so overlapping patterns cannot double-count.
+        s.gpu_encoder_percent = _gpu_enc.collect(
+          100.f, {}, &gpu.encoder_percent, _vram_adapter_instance,
+          {L"engtype_videoencode", L"engtype_video codec", L"engtype_videodecode"});
       }
 
       // Windows reports thermal-zone temperatures in Kelvin. There is no
@@ -1415,7 +1434,7 @@ namespace {
     filetime_u64_t _last_user = 0;
 
     pdh_wildcard_sum_t _gpu_3d {L"\\GPU Engine(*engtype_3D)\\Utilization Percentage"};
-    pdh_wildcard_sum_t _gpu_enc {L"\\GPU Engine(*engtype_VideoEncode)\\Utilization Percentage"};
+    pdh_wildcard_sum_t _gpu_enc {L"\\GPU Engine(*engtype_*)\\Utilization Percentage"};
     pdh_wildcard_sum_t _gpu_adapter_mem {L"\\GPU Adapter Memory(*)\\Dedicated Usage"};
     pdh_wildcard_sum_t _gpu_mem {L"\\GPU Process Memory(*)\\Dedicated Usage"};
     pdh_wildcard_max_t _thermal_zone_temperature {L"\\Thermal Zone Information(*)\\Temperature"};
