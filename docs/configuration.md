@@ -502,6 +502,21 @@ editing the `conf` file in a text editor. Use the examples as reference.
         <td>Xbox One controller
             @note{This option applies to FreeBSD and Linux only.}</td>
     </tr>
+    <tr>
+        <td>xseries</td>
+        <td>Xbox Series X|S controller, presented over UHID as the controller is on Bluetooth
+            (045E:0B13), including its Share button and impulse trigger rumble. Automatic
+            selection picks it for Xbox clients that report a Share button. The kernel's
+            `hid-microsoft` driver handles it, and Steam Input reads the Share button through
+            its hidraw node.
+            @note{This option applies to Linux only and needs access to `/dev/uhid`.}
+            @note{The out-of-tree xpadneo driver takes over every Xbox Bluetooth controller,
+            this virtual one included, and hides its hidraw node. While xpadneo is installed,
+            Vibeshine uses the Xbox One controller instead and says so in its log. Uninstall
+            xpadneo, or mask both of its udev rules (`60-xpadneo.rules` and
+            `70-xpadneo-disable-hidraw.rules`, for example by linking them to `/dev/null` in
+            `/etc/udev/rules.d`) and unload its module, to use this controller.}</td>
+    </tr>
 </table>
 
 ### ds4_back_as_touchpad_click
