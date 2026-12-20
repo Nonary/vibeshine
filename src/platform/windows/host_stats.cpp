@@ -378,10 +378,7 @@ namespace {
       SP_DEVINFO_DATA device_info {};
       device_info.cbSize = sizeof(device_info);
       if (!SetupDiEnumDeviceInfo(devices, index, &device_info)) {
-        if (GetLastError() == ERROR_NO_MORE_ITEMS) {
-          break;
-        }
-        continue;
+        break;
       }
 
       wchar_t instance_id[512] {};
@@ -392,7 +389,7 @@ namespace {
 
       // A PCI\\VEN_ instance ID carries the hardware vendor ID. Virtual
       // display adapters such as ROOT\\DISPLAY devices do not match.
-      if (std::wstring_view {instance_id}.rfind(L"PCI\\\\VEN_", 0) != 0) {
+      if (std::wstring_view {instance_id}.rfind(L"PCI\\VEN_", 0) != 0) {
         continue;
       }
 
