@@ -1216,7 +1216,7 @@ TEST(LinuxPrivateDisplayHandoff, ReboundIntentSurvivesDesktopRestartAndVirtualOn
 
 TEST(LinuxPrivateDisplayHandoff, PendingBaselineSurvivesOrphanDisappearanceBeforeNewAcquisition) {
   const auto original = greeter_handoff_record()["topology"];
-  std::optional<json> snapshot = original;
+  std::optional<json> snapshot {std::in_place, original};
   auto current = orphan_desktop();
   current["outputs"].erase(2);
   unsigned writes = 0;
