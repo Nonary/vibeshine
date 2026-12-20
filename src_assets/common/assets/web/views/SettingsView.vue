@@ -423,7 +423,7 @@ const gpuOptions = computed<GpuOption[]>(() => {
     const vendorId = Number(gpu.vendor_id);
     if (
       !adapterName ||
-      !pnpId ||
+      !pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_') ||
       !Number.isInteger(vendorId) ||
       vendorId <= 0 ||
       vendorId > 0xffff
