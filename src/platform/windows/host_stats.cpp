@@ -62,12 +62,14 @@
 // platform includes
 #include <windows.h>
 
+#include <devguid.h>
 #include <dxgi.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
+#include <setupapi.h>
 #include <ws2tcpip.h>
 
 // local includes
@@ -78,6 +80,7 @@
   #pragma comment(lib, "iphlpapi.lib")
   #pragma comment(lib, "pdh.lib")
   #pragma comment(lib, "dxgi.lib")
+  #pragma comment(lib, "setupapi.lib")
   #pragma comment(lib, "ws2_32.lib")
 #endif
 
@@ -353,13 +356,81 @@ namespace {
   }
 
   /**
-   * @brief Query the best-fit DXGI adapter and return total VRAM bytes,
-   *        adapter LUID, and a printable description.
+   * @brief Resolve DXGI adapter LUIDs belonging to PnP display devices with
+   *        a PCI vendor ID. Virtual display drivers without a hardware vendor
+   *        ID (for example ROOT\\DISPLAY devices) are intentionally excluded.
+   */
+  std::vector<LUID>
+    enumerate_physical_display_luids() {
+    // DEVPKEY_Gpu_Luid is {60B193CB-5276-4D0F-96FC-F173ABAD3EC6}, PID 2.
+    static const DEVPROPKEY gpu_luid_key {
+      {0x60b193cb, 0x5276, 0x4d0f, {0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6}},
+      2
+    };
+
+    std::vector<LUID> result;
+    HDEVINFO devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE) {
+      return result;
+    }
+
+    for (DWORD index = 0;; ++index) {
+      SP_DEVINFO_DATA device_info {};
+      device_info.cbSize = sizeof(device_info);
+      if (!SetupDiEnumDeviceInfo(devices, index, &device_info)) {
+        if (GetLastError() == ERROR_NO_MORE_ITEMS) {
+          break;
+        }
+        continue;
+      }
+
+      wchar_t instance_id[512] {};
+      if (!SetupDiGetDeviceInstanceIdW(devices, &device_info, instance_id,
+                                       ARRAYSIZE(instance_id), nullptr)) {
+        continue;
+      }
+
+      // A PCI\\VEN_ instance ID carries the hardware vendor ID. Virtual
+      // display adapters such as ROOT\\DISPLAY devices do not match.
+      if (std::wstring_view {instance_id}.rfind(L"PCI\\\\VEN_", 0) != 0) {
+        continue;
+      }
+
+      std::uint64_t raw_luid = 0;
+      DEVPROPTYPE property_type = 0;
+      DWORD property_size = 0;
+      if (!SetupDiGetDevicePropertyW(devices, &device_info, &gpu_luid_key,
+                                     &property_type,
+                                     reinterpret_cast<PBYTE>(&raw_luid),
+                                     sizeof(raw_luid), &property_size, 0) ||
+          property_type != DEVPROP_TYPE_UINT64 || property_size != sizeof(raw_luid)) {
+        continue;
+      }
+
+      // The PnP property is a packed 64-bit LUID. Copy its bits into the DXGI
+      // LUID rather than interpreting either half as a signed integer.
+      LUID luid {};
+      std::memcpy(&luid, &raw_luid, sizeof(luid));
+      const bool already_added = std::any_of(result.begin(), result.end(), [&](const LUID &known) {
+        return known.LowPart == luid.LowPart && known.HighPart == luid.HighPart;
+      });
+      if (!already_added) {
+        result.push_back(luid);
+      }
+    }
+
+    SetupDiDestroyDeviceInfoList(devices);
+    return result;
+  }
+
+  /**
+   * @brief Query the physical DXGI adapter identified through its PnP LUID,
+   *        returning total VRAM bytes, adapter LUID, and a printable description.
    *
-   * On Windows we currently approximate the "host GPU" by selecting the
-   * non-software adapter with the largest dedicated VRAM. That is stable and
-   * good enough for host telemetry, but on hybrid/eGPU/multi-GPU systems it
-   * may not be the exact adapter used by capture or encode for the stream.
+   * DXGI can enumerate virtual display adapters alongside the physical GPU.
+   * Adapter names and dedicated VRAM are not sufficient to distinguish them;
+   * correlate AdapterLuid with DEVPKEY_Gpu_Luid from present PnP display devices
+   * that expose a PCI vendor ID before considering an adapter.
    */
   void
     query_dxgi(std::uint64_t &vram_total_bytes, LUID &adapter_luid, std::string &gpu_model) {
@@ -369,6 +440,12 @@ namespace {
 
     IDXGIFactory1 *factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)))) {
+      return;
+    }
+
+    const auto physical_luids = enumerate_physical_display_luids();
+    if (physical_luids.empty()) {
+      factory->Release();
       return;
     }
 
@@ -386,9 +463,13 @@ namespace {
       }
       DXGI_ADAPTER_DESC1 desc {};
       if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-        // skip the Basic Render Driver / WARP
+        const bool matches_physical_pnp_device = std::any_of(
+          physical_luids.begin(), physical_luids.end(), [&](const LUID &luid) {
+            return luid.LowPart == desc.AdapterLuid.LowPart &&
+                   luid.HighPart == desc.AdapterLuid.HighPart;
+          });
         if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
-            desc.DedicatedVideoMemory > best_vram) {
+            matches_physical_pnp_device && desc.DedicatedVideoMemory > best_vram) {
           if (best_adapter) {
             best_adapter->Release();
           }
