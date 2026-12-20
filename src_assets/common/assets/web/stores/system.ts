@@ -15,6 +15,7 @@ export interface HostMetadata extends ReadinessMetadata {
   gpus?: Array<{
     description?: string;
     pnp_id?: string;
+    device_name?: string;
     vendor_id?: number | string;
     dedicated_video_memory?: number | string;
   }>;

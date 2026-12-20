@@ -18,8 +18,7 @@ type AdapterOption = {
 type DetectedAdapter = {
   name: string;
   pnpId: string;
-  vendorId: number | null;
-  dedicatedVideoMemory: number | null;
+  deviceName: string;
 };
 
 const store = useConfigStore();
@@ -32,16 +31,10 @@ const platform = computed(() =>
 const detectedAdapters = computed<DetectedAdapter[]>(() => {
   const gpus = Array.isArray(metadata.value?.gpus) ? metadata.value.gpus : [];
   return gpus.map((gpu) => {
-    const vendorId = Number(gpu.vendor_id);
-    const dedicatedVideoMemory = Number(gpu.dedicated_video_memory);
     return {
       name: String(gpu.description || '').trim(),
       pnpId: String(gpu.pnp_id || '').trim(),
-      vendorId: Number.isFinite(vendorId) ? vendorId : null,
-      dedicatedVideoMemory:
-        Number.isFinite(dedicatedVideoMemory) && dedicatedVideoMemory > 0
-          ? dedicatedVideoMemory
-          : null,
+      deviceName: String(gpu.device_name || '').trim(),
     };
   });
 });
@@ -54,37 +47,12 @@ function setAdapterPair(name: string, pnpId: string): void {
   store.setAdapterPreference(name, pnpId);
 }
 
-function vendorLabel(vendorId: number | null): string {
-  switch (vendorId) {
-    case 0x10de:
-      return 'NVIDIA';
-    case 0x1002:
-    case 0x1022:
-      return 'AMD';
-    case 0x8086:
-      return 'Intel';
-    default:
-      return '';
-  }
-}
-
-function vramLabel(bytes: number | null): string {
-  if (!bytes) return '';
-  const gibibytes = bytes / 1024 ** 3;
-  if (gibibytes >= 1) {
-    const precision = gibibytes >= 10 || Number.isInteger(gibibytes) ? 0 : 1;
-    return `${gibibytes.toFixed(precision)} GiB VRAM`;
-  }
-  return `${Math.round(bytes / 1024 ** 2)} MiB VRAM`;
-}
-
 function pnpAdapterLabel(adapter: DetectedAdapter): string {
   const name = adapter.name || adapter.pnpId;
-  const details = [vendorLabel(adapter.vendorId), vramLabel(adapter.dedicatedVideoMemory)].filter(
-    (detail) => detail.length > 0,
-  );
-  const summary = details.length > 0 ? `${name} (${details.join(', ')})` : name;
-  return `${summary} - ${adapter.pnpId}`;
+  const displayName = adapter.pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_')
+    ? t('config.adapter_physical_display')
+    : adapter.deviceName || t('config.adapter_unknown_display');
+  return `${name} (${displayName})`;
 }
 
 const windowsAdapterOptions = computed<AdapterOption[]>(() => {
@@ -99,12 +67,7 @@ const windowsAdapterOptions = computed<AdapterOption[]>(() => {
 
   const seenPnpIds = new Set<string>();
   for (const gpu of detectedAdapters.value.filter(
-    (adapter) =>
-      adapter.pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_') &&
-      adapter.vendorId !== null &&
-      Number.isInteger(adapter.vendorId) &&
-      adapter.vendorId > 0 &&
-      adapter.vendorId <= 0xffff,
+    (adapter) => adapter.name.length > 0 && adapter.pnpId.length > 0,
   )) {
     const pnpKey = gpu.pnpId.toLocaleUpperCase();
     if (seenPnpIds.has(pnpKey)) continue;

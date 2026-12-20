@@ -961,7 +961,9 @@
     "dd_validation_mixed_final_required": "Pour les mappages mixtes, indiquez au moins un champ final.",
     "dd_validation_resolution": "Format invalide. Utilisez LARGEURxHAUTEUR, p. ex. {example} (x ou ×).",
     "dd_validation_refresh_rate": "Fréquence de rafraîchissement invalide. Utilisez un nombre positif, p. ex. 60 ou 59.94.",
-    "dd_manual_enforcement_notice": "Les substitutions ci-dessous sont désactivées lorsqu’une résolution ou une fréquence de rafraîchissement manuelle est imposée. Les fréquences manuelles sont appliquées de force et remplacent le changement de fréquence adapté au jeu sur les écrans virtuels."
+    "dd_manual_enforcement_notice": "Les substitutions ci-dessous sont désactivées lorsqu’une résolution ou une fréquence de rafraîchissement manuelle est imposée. Les fréquences manuelles sont appliquées de force et remplacent le changement de fréquence adapté au jeu sur les écrans virtuels.",
+    "adapter_physical_display": "Écran physique",
+    "adapter_unknown_display": "Périphérique d’affichage inconnu"
   },
   "index": {
     "description": "Vibeshine est un serveur de streaming auto-hébergé pour Moonlight.",

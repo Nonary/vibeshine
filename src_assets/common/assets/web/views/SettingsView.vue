@@ -75,6 +75,7 @@ interface SaveResult {
 interface GpuMetadata {
   description?: string;
   pnp_id?: string;
+  device_name?: string;
   vendor_id?: number | string;
   dedicated_video_memory?: number | string;
 }
@@ -87,6 +88,7 @@ interface DisplaySettingsGroup extends SettingsGroup {
 
 interface GpuOption extends SettingsOption {
   adapterName: string;
+  displayLabel: string;
   pnpId: string;
 }
 
@@ -414,26 +416,22 @@ const gpuOptions = computed<GpuOption[]>(() => {
       labelKey: 'ui.settings.options.gpu.auto',
       value: '',
       adapterName: '',
+      displayLabel: '',
       pnpId: '',
     },
   ];
   for (const gpu of hostMetadata.value.gpus ?? []) {
     const adapterName = gpu.description?.trim() ?? '';
     const pnpId = gpu.pnp_id?.trim() ?? '';
-    const vendorId = Number(gpu.vendor_id);
-    if (
-      !adapterName ||
-      !pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_') ||
-      !Number.isInteger(vendorId) ||
-      vendorId <= 0 ||
-      vendorId > 0xffff
-    ) {
-      continue;
-    }
+    if (!adapterName || !pnpId) continue;
+    const displayName = pnpId.toLocaleUpperCase().startsWith('PCI\\VEN_')
+      ? t('config.adapter_physical_display')
+      : gpu.device_name?.trim() || t('config.adapter_unknown_display');
     options.push({
       labelKey: '',
       value: pnpId,
       adapterName,
+      displayLabel: `${adapterName} (${displayName})`,
       pnpId,
     });
   }
@@ -553,7 +551,7 @@ function optionText(option: SettingsOption, fieldKey = ''): string {
   if (!option.value && fieldKey === 'encoder') return automaticEncoderLabel.value;
   const gpu = gpuOptions.value.find((candidate) => candidate.value === option.value);
   if (!option.labelKey) {
-    return gpu?.adapterName || option.value;
+    return gpu?.displayLabel || option.value;
   }
   return messageExists(option.labelKey)
     ? t(option.labelKey, { name: gpu?.adapterName ?? '', value: option.value })

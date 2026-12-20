@@ -2313,6 +2313,7 @@ namespace platf {
     struct enumerated_adapter_t {
       DXGI_ADAPTER_DESC1 desc {};
       std::optional<std::string> pnp_id;
+      std::optional<std::string> device_name;
     };
 
     struct adapter_enumeration_t {
@@ -2321,7 +2322,10 @@ namespace platf {
       bool identity_complete = true;
     };
 
-    std::optional<std::string> query_adapter_pnp_id(const LUID &adapter_luid) {
+    std::optional<std::string> query_adapter_pnp_id(
+      const LUID &adapter_luid,
+      std::optional<std::string> *device_name = nullptr
+    ) {
       DISPLAYCONFIG_ADAPTER_NAME adapter_name {};
       adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
       adapter_name.header.size = sizeof(adapter_name);
@@ -2450,6 +2454,42 @@ namespace platf {
       if (result.empty()) {
         return std::nullopt;
       }
+
+      if (device_name) {
+        for (const DWORD property : {SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC}) {
+          DWORD property_type = 0;
+          DWORD property_size = 0;
+          SetLastError(ERROR_SUCCESS);
+          if (SetupDiGetDeviceRegistryPropertyW(
+                device_info_set, &device_info, property, &property_type, nullptr, 0, &property_size
+              ) ||
+              GetLastError() != ERROR_INSUFFICIENT_BUFFER || property_size < sizeof(wchar_t)) {
+            continue;
+          }
+          std::vector<wchar_t> property_buffer(
+            (property_size + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0'
+          );
+          if (!SetupDiGetDeviceRegistryPropertyW(
+                device_info_set,
+                &device_info,
+                property,
+                &property_type,
+                reinterpret_cast<PBYTE>(property_buffer.data()),
+                static_cast<DWORD>(property_buffer.size() * sizeof(wchar_t)),
+                nullptr
+              )) {
+            continue;
+          }
+          const auto property_end = std::find(property_buffer.begin(), property_buffer.end(), L'\0');
+          if (property_end != property_buffer.begin()) {
+            auto name = to_utf8(std::wstring(property_buffer.begin(), property_end));
+            if (!name.empty()) {
+              *device_name = std::move(name);
+              break;
+            }
+          }
+        }
+      }
       return result;
     }
 
@@ -2485,13 +2525,15 @@ namespace platf {
           continue;
         }
 
-        auto pnp_id = query_adapter_pnp_id(desc.AdapterLuid);
+        std::optional<std::string> device_name;
+        auto pnp_id = query_adapter_pnp_id(desc.AdapterLuid, &device_name);
         if (!pnp_id) {
           result.identity_complete = false;
         }
         result.adapters.push_back(enumerated_adapter_t {
           .desc = desc,
           .pnp_id = std::move(pnp_id),
+          .device_name = std::move(device_name),
         });
       }
 
@@ -2517,13 +2559,10 @@ namespace platf {
     for (const auto &adapter : enumerate_dxgi_adapters().adapters) {
       // Only expose adapters backed by a PCI PnP device. Virtual adapters
       // such as ROOT\\DISPLAY can inherit DXGI vendor and memory values.
-      if (!adapter.pnp_id || !boost::istarts_with(*adapter.pnp_id, "PCI\\VEN_")) {
-        continue;
-      }
-
       gpu_info_t info {};
       info.description = to_utf8(adapter.desc.Description);
-      info.pnp_id = *adapter.pnp_id;
+      info.pnp_id = adapter.pnp_id.value_or(std::string {});
+      info.device_name = adapter.device_name.value_or(std::string {});
       info.vendor_id = adapter.desc.VendorId;
       info.device_id = adapter.desc.DeviceId;
       info.dedicated_video_memory = adapter.desc.DedicatedVideoMemory;

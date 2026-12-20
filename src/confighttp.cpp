@@ -3007,6 +3007,7 @@ namespace confighttp {
           nlohmann::json gpu_entry;
           gpu_entry["description"] = gpu.description;
           gpu_entry["pnp_id"] = gpu.pnp_id;
+          gpu_entry["device_name"] = gpu.device_name;
           gpu_entry["vendor_id"] = gpu.vendor_id;
           gpu_entry["device_id"] = gpu.device_id;
           gpu_entry["dedicated_video_memory"] = gpu.dedicated_video_memory;

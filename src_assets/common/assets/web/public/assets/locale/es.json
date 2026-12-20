@@ -958,7 +958,9 @@
     "dd_validation_mixed_final_required": "Para asignaciones mixtas, especifica al menos un campo final.",
     "dd_validation_resolution": "Formato no válido. Usa ANCHOxALTO, p. ej., {example} (x o ×).",
     "dd_validation_refresh_rate": "Frecuencia de actualización no válida. Usa un número positivo, p. ej., 60 o 59.94.",
-    "dd_manual_enforcement_notice": "Las anulaciones siguientes están deshabilitadas mientras se fuerce una resolución o frecuencia de actualización manual. Las frecuencias de actualización manuales se aplican de forma forzada y prevalecen sobre el cambio de frecuencia según el juego en pantallas virtuales."
+    "dd_manual_enforcement_notice": "Las anulaciones siguientes están deshabilitadas mientras se fuerce una resolución o frecuencia de actualización manual. Las frecuencias de actualización manuales se aplican de forma forzada y prevalecen sobre el cambio de frecuencia según el juego en pantallas virtuales.",
+    "adapter_physical_display": "Pantalla física",
+    "adapter_unknown_display": "Dispositivo de pantalla desconocido"
   },
   "index": {
     "description": "Vibeshine es un servidor de transmisión de juego autoalojado para Moonlight.",
