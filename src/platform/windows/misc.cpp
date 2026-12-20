@@ -2515,9 +2515,15 @@ namespace platf {
     std::vector<gpu_info_t> result;
 
     for (const auto &adapter : enumerate_dxgi_adapters().adapters) {
+      // Only expose adapters backed by a PCI PnP device. Virtual adapters
+      // such as ROOT\\DISPLAY can inherit DXGI vendor and memory values.
+      if (!adapter.pnp_id || !boost::istarts_with(*adapter.pnp_id, "PCI\\VEN_")) {
+        continue;
+      }
+
       gpu_info_t info {};
       info.description = to_utf8(adapter.desc.Description);
-      info.pnp_id = adapter.pnp_id.value_or(std::string {});
+      info.pnp_id = *adapter.pnp_id;
       info.vendor_id = adapter.desc.VendorId;
       info.device_id = adapter.desc.DeviceId;
       info.dedicated_video_memory = adapter.desc.DedicatedVideoMemory;
