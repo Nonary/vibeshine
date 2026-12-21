@@ -1,4 +1,4 @@
-"""CPU regression fixture for shared capture demand, not native FPS evidence.
+"""CPU regression fixture for shared capture demand and adapter selection.
 
 Compile the actual async subscription callback, display-create/reset calls and
 Windows rate initialization/selection with a fake display. Count distinct
@@ -32,9 +32,13 @@ def fixture(root):
     reinit = capture.index('case platf::capture_e::reinit:')
     retry_loop = capture.index('while (capture_ctx_queue->running()) {', capture.index('std::size_t display_retry_failures = 0;', reinit))
     retry = capture[capture.index('{', retry_loop) + 1:capture.index('// Release the display before', retry_loop)]
+    switch_output = capture[capture.index('// Process any pending display switch', retry_loop):capture.index(reset, retry_loop)]
+    switch_policy = capture[capture.index('const auto manual_switch_selection'):capture.index('// Get all the monitor names')]
+    switch_policy = switch_policy.removeprefix('const auto ')
     # The existing production reinit must release the old producer first.
     assert capture.index('disp.reset();', retry_loop) < capture.index(reset, retry_loop)
     windows = (root / 'src/platform/windows/display_base.cpp').read_text()
+    display_factory = windows[windows.index('  std::shared_ptr<display_t> display('):windows.index('    const auto &capture_mode = config::video.capture;')]
     rate_init = windows[windows.index('client_frame_rate = config.framerate;'):windows.index('\n    HRESULT status;', windows.index('client_frame_rate = config.framerate;'))]
     rate_adjust = block(windows, 'auto adjust_client_frame_rate = ')
     pacing_method = ''
@@ -72,6 +76,7 @@ def fixture(root):
 #include <cmath>
 #include <iostream>
 #include <future>
+#include <map>
 #include <set>
 #include <vector>
 using namespace std::chrono_literals;
@@ -85,18 +90,43 @@ AVRational framerateX100_to_rational(int value) {
 }
 }
 #define BOOST_LOG(level) std::cerr
+namespace platf {
+struct adapter_id_t { int high_part, low_part; };
+enum class mem_type_e { dxgi, system };
+}
+namespace config {
+struct { std::string adapter_name, adapter_pnp_id; } video;
+}
 struct config_t {
   int framerate = 30;
   int framerateX100 = 0;
   int encodingFramerate = 30000;
   int width = 1920;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
-  std::optional<int> required_capture_adapter;
+  std::optional<platf::adapter_id_t> required_capture_adapter;
+  std::string required_capture_adapter_pnp_id;
+  int videoFormat = 0;
 };
+namespace video { using config_t = ::config_t; }
+using video::capture_source_e;
 namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
-int output_owner = 0;
+struct LUID { int LowPart, HighPart; };
+struct adapter_resolution_t {
+  std::optional<LUID> luid;
+};
+std::map<std::string, int> output_owners {{"requested-output", 0}};
+std::map<std::string, int> configured_adapters;
+std::string opened_output;
+adapter_resolution_t resolve_output_adapter(const std::string &output) {
+  const auto found = output_owners.find(output);
+  return {found == output_owners.end() ? std::nullopt : std::optional {LUID {found->second, 0}}};
+}
+adapter_resolution_t resolve_adapter(const std::string &name, const std::string &pnp) {
+  const auto found = configured_adapters.find(pnp.empty() ? name : pnp);
+  return {found == configured_adapters.end() ? std::nullopt : std::optional {LUID {found->second, 0}}};
+}
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
@@ -118,14 +148,16 @@ struct display_t {
   }
 };
 namespace dxgi { using display_base_t = display_t; }
-std::shared_ptr<display_t> display(int, const std::string &, const config_t &config,
-                                   const std::optional<int> &required_adapter = std::nullopt) {
-  if (required_adapter && *required_adapter != output_owner) return {};
+''' + display_factory + r'''
+  // Fake the native exact-output and adapter filters at the driver boundary.
+  const auto owner = resolve_output_adapter(display_name).luid;
+  if (!owner || (required_adapter_luid && required_adapter_luid->LowPart != owner->LowPart)) return {};
+  opened_output = display_name;
   return std::make_shared<display_t>(config);
 }
 }
-void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name,
-                   const config_t &config, const std::optional<int> &required_adapter = std::nullopt) {
+void reset_display(std::shared_ptr<platf::display_t> &disp, platf::mem_type_e type, const std::string &name,
+                   const config_t &config, const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt) {
   disp = platf::display(type, name, config, required_adapter);
 }
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
@@ -143,16 +175,22 @@ struct run_t {
   std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);
   std::shared_ptr<platf::display_t> disp;
   config_t producer_config {};
-  struct formats_t { int dev_type = 0; } formats;
+  struct formats_t { platf::mem_type_e dev_type = platf::mem_type_e::dxgi; } formats;
   struct encoder_t { formats_t *platform_formats; } encoder {&formats};
   std::vector<std::string> display_names {"requested-output"};
   int display_p = 0;
   bool event_driven_capture;
   bool artificial_reinit = false;
-  auto add(int fps, int x100 = 0, std::optional<int> adapter = std::nullopt) {
+  video::policy::capture_selection_e manual_switch_selection;
+  auto add(int fps, int x100 = 0, std::optional<int> adapter = std::nullopt,
+           video::capture_source_e source = video::capture_source_e::active_output) {
     auto images = std::make_shared<image_event_t>();
     config_t config {fps, x100, fps * 1000};
-    config.required_capture_adapter = adapter;
+    if (adapter) {
+      config.required_capture_adapter = platf::adapter_id_t {0, *adapter};
+      config.required_capture_adapter_pnp_id = config::video.adapter_pnp_id;
+    }
+    config.capture_source = source;
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
     return images;
@@ -164,18 +202,19 @@ struct run_t {
   }
 ''' + pacing_method + r'''
   void start() {
-''' + initial + create + r'''
+''' + initial + switch_policy + create + r'''
   }
   void recreate() {
 ''' + retry + r'''
     disp.reset();
-''' + reset + r'''
+    // Model the refreshed list preferring the primary virtual output.
+    display_p = 0;
+''' + switch_output + reset + r'''
   }
+  std::shared_ptr<safe::event_t<int>> switch_display_event = std::make_shared<safe::event_t<int>>();
+  std::uint64_t switch_display_generation = 0;
+  std::optional<std::string> pending_switch_output;
   bool tick() {
-    auto switch_display_event = std::make_shared<safe::event_t<int>>();
-    std::uint64_t switch_display_generation = 0;
-    std::optional<std::string> pending_switch_output;
-    const auto manual_switch_selection = video::policy::capture_selection_e::process_preferred;
 ''' + callback + r'''
     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});
     const bool continued = push_captured_image_callback(std::move(img), true);
@@ -207,23 +246,89 @@ struct run_t {
 };
 int main() {
 ''' + parity + r'''
+  constexpr int amd = 1, nvidia = 2, new_amd = 3;
+  auto &owners = platf::output_owners;
   {
     run_t run(true);
-    constexpr int amd = 1, nvidia = 2;
     auto client = run.add(60, 0, nvidia);
-    platf::output_owner = amd;
+    owners["requested-output"] = amd;
     run.start();
     check(!run.disp, "initial capture refuses a device on the wrong adapter");
     run.disp.reset();
-    platf::output_owner = nvidia;
+    owners["requested-output"] = nvidia;
     run.start();
     check(bool(run.disp), "initial capture admits the verified adapter after convergence");
-    platf::output_owner = amd;
+    owners["requested-output"] = amd;
     run.recreate();
     check(!run.disp, "capture reinitialization still requires the verified adapter");
-    platf::output_owner = nvidia;
+    owners["requested-output"] = nvidia;
     run.recreate();
     check(bool(run.disp), "capture reinitialization succeeds on the verified adapter");
+  }
+  {
+    run_t run(true);
+    run.formats.dev_type = platf::mem_type_e::system;
+    auto client = run.add(60, 0, amd);
+    owners["requested-output"] = nvidia;
+    run.start();
+    check(bool(run.disp), "software capture opens the named output after a late handoff");
+    owners["requested-output"] = amd;
+    run.recreate();
+    check(bool(run.disp), "software capture can reopen on the original AMD adapter");
+    owners["requested-output"] = nvidia;
+    run.recreate();
+    check(bool(run.disp), "software capture follows a new owner on reinit");
+    owners.erase("requested-output");
+    owners["panel"] = amd;
+    run.recreate();
+    check(!run.disp, "software capture waits when the named output is unpublished");
+    owners["requested-output"] = nvidia;
+    run.recreate();
+    check(bool(run.disp), "software capture reopens the republished output on its current adapter");
+  }
+
+  for (const auto type : {platf::mem_type_e::system, platf::mem_type_e::dxgi}) {
+    for (const bool persistent : {false, true}) {
+      if (!persistent && type == platf::mem_type_e::dxgi) continue;
+      run_t run(true);
+      run.formats.dev_type = type;
+      config::video.adapter_pnp_id = persistent ? "amd-pnp" : "";
+      config::video.adapter_name = persistent ? "" : "AMD";
+      const auto identity = persistent ? "amd-pnp" : "AMD";
+      platf::configured_adapters[identity] = amd;
+      owners["requested-output"] = amd;
+      auto client = run.add(60, 0, amd);
+      run.start();
+      check(bool(run.disp), "initial capture uses the configured adapter");
+      platf::configured_adapters[identity] = new_amd;
+      owners["requested-output"] = new_amd;
+      run.recreate();
+      check(bool(run.disp), "capture reopens the same configured GPU after its LUID changes");
+      owners["requested-output"] = nvidia;
+      run.recreate();
+      check(!run.disp, "capture rejects an output on a different GPU");
+      platf::configured_adapters.erase(identity);
+      run.recreate();
+      check(!run.disp, "capture rejects an unavailable configured GPU");
+      config::video = {};
+    }
+  }
+
+  for (const bool exact : {false, true}) {
+    for (const bool same_adapter : {false, true}) {
+      run_t run(true);
+      run.formats.dev_type = platf::mem_type_e::system;
+      run.display_names.emplace_back("panel");
+      owners["requested-output"] = nvidia;
+      owners["panel"] = same_adapter ? nvidia : amd;
+      auto client = run.add(60, 0, nvidia, exact ? video::capture_source_e::exact_output : video::capture_source_e::active_output);
+      run.start();
+      if (!run.disp) return 1;
+      run.switch_display_event->raise(1);
+      check(run.tick() == exact, "only active-output software capture honors manual switches");
+      check(run.disp && platf::opened_output == (exact ? "requested-output" : "panel"),
+            "software capture opens the intentionally selected monitor");
+    }
   }
   for (bool event_driven : {false, true}) {
     {
@@ -338,7 +443,7 @@ int main() {
     }
   }
   check(platf::active == 0, "final producer released");
-  if (!failures) std::cout << "PASS: 26 source-derived scenarios; pending admission, effective Windows pacing and single producer checked\n";
+  if (!failures) std::cout << "PASS: adapter selection, pending admission, Windows pacing and single producer\n";
   return failures ? 1 : 0;
 }
 '''

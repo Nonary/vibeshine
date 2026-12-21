@@ -72,8 +72,10 @@ namespace video {
     // Input-only sessions use an in-memory black producer without desktop capture.
     capture_source_e capture_source {capture_source_e::active_output};
     std::optional<std::string> capture_output;
-    // Bind native capture and reopens to the adapter that validated its encoder.
+    // The adapter that validated the encoder at startup. Windows can refresh
+    // the binding for a persistent device identity or a software encoder.
     std::optional<platf::adapter_id_t> required_capture_adapter;
+    std::string required_capture_adapter_pnp_id {};
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.
     std::function<bool()> capture_target_valid;

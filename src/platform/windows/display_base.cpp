@@ -1630,6 +1630,21 @@ namespace platf {
         .LowPart = required_adapter->low_part,
         .HighPart = required_adapter->high_part,
       };
+      if (!config.required_capture_adapter_pnp_id.empty()) {
+        // A persistent identity can survive a driver restart. The encoder
+        // session initializes again on this device before it can send frames.
+        required_adapter_luid = resolve_adapter({}, config.required_capture_adapter_pnp_id).luid;
+      } else if (hwdevice_type == mem_type_e::system && config.videoFormat != 3 && config.required_capture_adapter) {
+        // CPU encoding can use the current owner of the selected output.
+        // A legacy adapter selection still constrains which GPU can open it.
+        const auto adapter = config::video.adapter_name.empty() ?
+                               resolve_output_adapter(display_name) :
+                               resolve_adapter(config::video.adapter_name, {});
+        required_adapter_luid = adapter.luid;
+      }
+      if (!required_adapter_luid) {
+        return nullptr;
+      }
     }
 
     const auto &capture_mode = config::video.capture;
