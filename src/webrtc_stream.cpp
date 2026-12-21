@@ -76,6 +76,7 @@
 #include "webrtc_stream.h"
 
 #ifdef _WIN32
+  #include "display_device.h"
   #include "remote_display_topology.h"
   #include "src/platform/common.h"
   #include "src/platform/windows/display_helper_integration.h"
