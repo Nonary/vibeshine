@@ -26,6 +26,8 @@ def fixture(root):
     capture = block(video, '  void captureThread(')
     callback = block(capture, 'auto push_captured_image_callback = ')
     reset = next(line.strip() for line in capture.splitlines() if 'reset_display(disp,' in line)
+    reset_display = block(video, '  void reset_display(').replace(
+        'std::this_thread::sleep_for(delay);', '(void) delay;')
     loop = 'while (capture_ctx_queue->running())'
     initial = block(capture, loop).replace(loop, loop[:-1] + ' && display_retry_failures < startup_attempts)', 1)
     reinit = capture.index('case platf::capture_e::reinit:')
@@ -33,7 +35,8 @@ def fixture(root):
     retry = block(capture[retry_loop:], loop).replace(loop, 'for (int attempt = 0; attempt < 2; ++attempt)', 1)
     helpers = {name: block(capture, f'const auto {name} = ') + ';'
                for name in ('validate_capture_encoder', 'try_hardware_display_switch',
-                            'revalidate_startup_adapter', 'apply_pending_display_switch')
+                            'revalidate_startup_adapter', 'validate_opened_adapter',
+                            'recover_virtual_adapter', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
     switch_helper = helpers.get('try_hardware_display_switch', '')
     shared_helpers = '\n'.join(helpers.values()) if 'apply_pending_display_switch' in helpers else ''
@@ -123,6 +126,7 @@ struct config_t {
   std::optional<std::string> capture_output;
   std::function<bool()> capture_target_valid;
   std::optional<unsigned> capture_adapter_hint_lease;
+  bool deferred_virtual_capture = false;
   int videoFormat = 0;
 };
 namespace video { using config_t = ::config_t; }
@@ -147,6 +151,8 @@ std::map<int, std::string> persistent_ids;
 auto missing_identity_status = adapter_resolution_status_e::unknown;
 std::string opened_output;
 int unavailable_owner_lookups = 0;
+std::map<std::string, int> native_attempts;
+std::string transient_failure_output;
 std::function<void()> before_native_open;
 adapter_resolution_t resolve_output_adapter(const std::string &output) {
   if (unavailable_owner_lookups > 0) {
@@ -190,6 +196,11 @@ namespace dxgi { using display_base_t = display_t; }
 ''' + display_factory + r'''
   // Fake the native exact-output and adapter filters at the driver boundary.
   if (auto hook = std::exchange(before_native_open, {})) hook();
+  ++native_attempts[display_name];
+  if (display_name == transient_failure_output) {
+    transient_failure_output.clear();
+    return {};
+  }
   const auto owner = output_owners.find(display_name);
   if (owner == output_owners.end() || (required_adapter_luid && required_adapter_luid->LowPart != owner->second)) return {};
   opened_output = display_name;
@@ -236,10 +247,12 @@ namespace capture_recovery {
 struct observations_t { int begin_capture() { return 1; } };
 observations_t observations() { return {}; }
 }
-void reset_display(std::shared_ptr<platf::display_t> &disp, platf::mem_type_e type, const std::string &name,
-                   const config_t &config, const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt) {
-  disp = platf::display(type, name, config, required_adapter);
+namespace display_helper_integration {
+int ms_since_last_apply() { return 5000; }
+std::optional<std::chrono::milliseconds> remaining_stream_start_budget() { return {}; }
 }
+''' + reset_display + r'''
+bool capture_adapter_handoff_pending(std::optional<unsigned>) { return true; }
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct formats_t { platf::mem_type_e dev_type = platf::mem_type_e::dxgi; };
 struct encoder_t {
@@ -311,7 +324,7 @@ struct run_t {
   video::policy::capture_selection_e manual_switch_selection;
   auto add(int fps, int x100 = 0, std::optional<int> adapter = std::nullopt,
            video::capture_source_e source = video::capture_source_e::active_output,
-           bool automatic_hardware = false, std::string pnp_id = {}, int codec = 2) {
+           bool automatic_hardware = false, std::string pnp_id = {}, int codec = 2, bool deferred = false) {
     auto images = std::make_shared<image_event_t>();
     config_t config {fps, x100, fps * 1000};
     if (adapter) {
@@ -323,6 +336,7 @@ struct run_t {
       config.videoFormat = codec;
     }
     config.capture_source = source;
+    config.deferred_virtual_capture = deferred;
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
     return images;
@@ -521,6 +535,65 @@ int main() {
           "startup hardware capture uses the verified final owner and keeps explicit selection strict");
     config::video = {};
     config::output_override.reset();
+  }
+
+  {
+    run_t run(true);
+    run.encoder.native_adapter = amd;
+    run.display_names = {"panel", "requested-output"};
+    owners["panel"] = amd;
+    owners["requested-output"] = nvidia;
+    auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, true);
+    run.start();
+    check(run.disp && run.disp->adapter == amd, "DeferredVirtualPanel opens the effective physical panel");
+    config::output_override = "virtual-device";
+    run.display_names = {"requested-output", "panel"};
+    reprobed_adapter = validated_adapter = 0;
+    run.recreate();
+    check(run.disp && run.disp->adapter == nvidia && reprobed_adapter == nvidia && validated_adapter == nvidia,
+          "DeferredVirtualPanel validates and opens the virtual owner on unlock");
+    config::output_override.reset();
+  }
+
+  for (const bool compatible : {false, true}) {
+    for (const bool exact_device : {false, true}) {
+      run_t run(true);
+      config::output_override = exact_device ? "virtual-device" : "another-device";
+      platf::persistent_ids.clear();
+      owners["requested-output"] = amd;
+      auto client = run.add(60, 0, amd, capture_source_e::active_output, true);
+      run.start();
+      check(run.disp && run.disp->adapter == amd, "AutomaticCaptureRepublishedLuid opens the startup LUID");
+      owners["requested-output"] = new_amd;
+      compatible_adapters = compatible ? std::set<int> {new_amd} : std::set<int> {};
+      validated_adapter = reprobed_adapter = 0;
+      run.recreate();
+      check(validated_adapter == (exact_device ? new_amd : 0) && reprobed_adapter == 0,
+            "AutomaticCaptureRepublishedLuid validates only the exact published device without changing offers");
+      check(compatible && exact_device ? run.disp && run.disp->adapter == new_amd : !run.disp,
+            "AutomaticCaptureRepublishedLuid requires a compatible owner");
+      if (compatible && exact_device) {
+        validated_adapter = 0;
+        run.recreate();
+        check(run.disp && run.disp->adapter == new_amd && !validated_adapter,
+              "AutomaticCaptureRepublishedLuid retains the validated binding");
+      }
+      config::output_override.reset();
+    }
+  }
+
+  {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    platf::transient_failure_output = "panel";
+    platf::native_attempts.clear();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && platf::native_attempts["panel"] == 2,
+          "ManualHardwareSwitchTransientOpen retries the requested panel before falling back");
   }
 
   for (const bool exact : {false, true}) {

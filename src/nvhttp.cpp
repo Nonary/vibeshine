@@ -4663,6 +4663,19 @@ namespace nvhttp {
   void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
   void cancel(resp_https_t response, req_https_t request);
 
+#ifdef _WIN32
+  static bool reject_pending_capture_adapter_handoff(pt::ptree &tree) {
+    if (!video::capture_adapter_handoff_pending()) {
+      return false;
+    }
+    tree.put("root.resume", 0);
+    tree.put("root.gamesession", 0);
+    tree.put("root.<xmlattr>.status_code", 503);
+    tree.put("root.<xmlattr>.status_message", "WebRTC is validating its capture adapter. Retry after the display is ready.");
+    return true;
+  }
+#endif
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, std::uint64_t trace_id = 0) {
     // Trace-enabled launch/resume routes correlate with a private trace ID;
     // do not emit raw request headers or query values into verbose logs.
@@ -4915,6 +4928,9 @@ namespace nvhttp {
         tree.put("root.gamesession", 0);
         return;
       }
+#ifdef _WIN32
+      if (reject_pending_capture_adapter_handoff(tree)) return;
+#endif
       if (synthetic_control == remote_session::control_e::resume ||
           synthetic_control == remote_session::control_e::running_game) {
         if (decision.resume_role == remote_session::role_e::game && current_appid > 0) {
@@ -5214,6 +5230,9 @@ launch_session->exact_target_hold.reset();
       succeed(launch_session->rtsp_url_scheme);
       return;
     }
+#ifdef _WIN32
+    if (reject_pending_capture_adapter_handoff(tree)) return;
+#endif
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
     auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);
     auto appid = requested_app ? util::from_view(requested_app->id) : util::from_view(appid_str);
@@ -5812,6 +5831,9 @@ launch_session->exact_target_hold.reset();
       return;
     }
 
+#ifdef _WIN32
+    if (reject_pending_capture_adapter_handoff(tree)) return;
+#endif
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex, std::defer_lock};
     if (normal_app_transition) {
       normal_transition_lock.lock();

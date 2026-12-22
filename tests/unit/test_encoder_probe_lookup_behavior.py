@@ -14,7 +14,7 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
-cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed')
+cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed', 'deferred', 'rtsp-offer')
 parser.add_argument('--case', choices=cases)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
@@ -23,6 +23,8 @@ nvhttp = (root / 'src/nvhttp.cpp').read_text()
 power = (root / 'src/power_action.cpp').read_text()
 video_header = (root / 'src/video.h').read_text()
 webrtc = (root / 'src/webrtc_stream.cpp').read_text()
+rtsp = (root / 'src/rtsp.cpp').read_text()
+config_source = (root / 'src/config.cpp').read_text()
 
 
 def definition(marker, source=source):
@@ -50,6 +52,7 @@ prefix = r'''
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <shared_mutex>
 #include <thread>
 #include <utility>
 #include "src/power_action.h"
@@ -185,7 +188,10 @@ http_discovery = r'''
 namespace video {
 using encoder_probe_adapter_hint_lease_t = std::uint64_t;
 ''' + '\n'.join([
-    definition('encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint('),
+    definition('encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(').replace(
+        'bool handoff_pending)', 'bool handoff_pending = false)'),
+    (definition('bool capture_adapter_handoff_pending(').replace('> lease)', '> lease = std::nullopt)')
+     if 'bool capture_adapter_handoff_pending(' in source else ''),
     definition('bool mark_pending_virtual_display_adapter_hint_ready_for_verification('),
     definition('bool clear_pending_virtual_display_adapter_hint('),
 ]) + r'''
@@ -304,17 +310,18 @@ hint_guard = ''
 if 'auto pending_adapter_hint_guard' in start_capture:
     begin = start_capture.rindex('#ifdef _WIN32\n', 0, start_capture.index('auto pending_adapter_hint_guard')) + len('#ifdef _WIN32\n')
     hint_guard = start_capture[begin:start_capture.index('#endif', begin)]
-probe_marker = next(marker for marker in (
+probe_start = min(start_capture.index(marker) for marker in (
+    '        const bool automatic_adapter =',
     '        const auto select_capture_adapter', '        if (preferred_virtual_adapter)',
     '        if (!video::has_successful_encoder_probe())',
 ) if marker in start_capture)
-probe_start = start_capture.index(probe_marker)
 probe = start_capture[probe_start:start_capture.index('#else', probe_start)]
 validation = definition('if (const auto capability_error = validate_requested_video_capabilities(options))', start_capture)
 if 'const auto validate_selected_adapter' in probe:
     validation = 'if (rtsp_active) { ' + validation + ' }'
 adapter_assignment = '\n'.join(line for line in start_capture.splitlines()
-                               if 'video_config.required_capture_adapter' in line or 'video_config.capture_adapter_hint_lease' in line)
+                               if 'video_config.required_capture_adapter' in line or 'video_config.capture_adapter_hint_lease' in line
+                               or 'video_config.deferred_virtual_capture' in line)
 worker_start = start_capture.index('webrtc_capture.video_thread = std::thread(') + len('webrtc_capture.video_thread = std::thread(')
 worker = start_capture[worker_start:start_capture.index('\n        });', worker_start) + len('\n        }')]
 transfer = next((line for line in start_capture.splitlines() if 'pending_adapter_hint_guard.disable();' in line), '')
@@ -327,7 +334,14 @@ confirm_adapter = (definition('void confirm_capture_adapter(', source).replace('
 
 web_startup = r'''
 struct SessionOptions { std::optional<std::string> codec; std::optional<bool> hdr; };
-namespace config { using runtime_output_override_lease_t = int; }
+namespace config {
+using runtime_output_override_lease_t = int;
+std::shared_mutex g_output_override_mutex;
+std::optional<std::string> g_deferred_virtual_output_name_override;
+runtime_output_override_lease_t g_deferred_virtual_output_override_lease;
+''' + (definition('bool runtime_output_override_is_deferred(', config_source)
+       if 'bool runtime_output_override_is_deferred(' in config_source else '') + r'''
+}
 namespace rtsp_stream {
 struct launch_session_t {
   bool virtual_display = false, virtual_display_failed = false;
@@ -335,6 +349,10 @@ struct launch_session_t {
   std::optional<int> virtual_display_ready_since;
   std::optional<bool> virtual_display_hdr_enabled;
 };
+struct {
+  bool session_raise(std::shared_ptr<launch_session_t>) { return true; }
+} server;
+''' + definition('bool launch_session_raise(', rtsp) + r'''
 }
 namespace VDISPLAY {
 std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
@@ -342,12 +360,15 @@ std::optional<std::string> resolveActiveVirtualDisplayDeviceIdForStableId(
 namespace policy { bool allow_generic_resume_fallback() { return false; } }
 }
 static bool create_virtual_display;
+static bool defer_virtual_display;
 static std::function<void()> video_worker;
 namespace video {
+int active_av1_mode = 1;
 struct capture_config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter;
   std::string required_capture_adapter_pnp_id;
   std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
+  bool deferred_virtual_capture = false;
 };
 }
 namespace platf {
@@ -378,8 +399,14 @@ void capture(int, const capture_config_t &config, void *) {
   const auto display_info = create_virtual_display ?
     std::optional {display_result_t {"virtual-output", 0, true}} : std::nullopt;
   const std::string client_label = "fixture";
-  const auto publish_output_override = [](const std::string &name) {
-    config::active_output = name;
+  const auto publish_output_override = [&](const std::string &name) {
+    output_override_lease = 1;
+    if (defer_virtual_display) {
+      config::g_deferred_virtual_output_name_override = name;
+      config::g_deferred_virtual_output_override_lease = *output_override_lease;
+    } else {
+      config::active_output = name;
+    }
   };
 ''' + prepare_display[prepare_display.index('      if (display_info) {'):
                       prepare_display.index('        VDISPLAY::VirtualDisplayRecoveryParams recovery_params;')] + r'''
@@ -410,6 +437,8 @@ static const LUID a {1, 0}, b {2, 0};
 static void reset() {
   config::video = {};
   config::active_output.clear();
+  defer_virtual_display = false;
+  config::g_deferred_virtual_output_name_override.reset();
   platf::configured = {}; platf::mapped = {}; platf::preferred = {};
   platf::output_lookup = {};
   platf::dxgi::wgc.reset();
@@ -954,6 +983,62 @@ static void check_observed_binding() {
   std::cout << "Confirmed capture identity and lease ownership passed\n";
 }
 
+static void check_deferred_panel() {
+  using namespace video;
+  for (const auto &[deferred, explicit_adapter] : {std::pair {true, false}, {false, false}, {true, true}}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    defer_virtual_display = deferred;
+    platf::mapped.luid = nvidia;
+    platf::output_lookup = [](const std::string &output) {
+      return platf::resolution_t {output == "virtual-output" ? nvidia : amd};
+    };
+    if (explicit_adapter) {
+      config::video.adapter_name = "NVIDIA";
+      platf::configured.luid = nvidia;
+    }
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    if (deferred && !explicit_adapter) {
+      assert(probed_adapter == adapter_id_from_luid(amd) && !capture_adapter &&
+             "DeferredVirtualPanel probes the effective panel without imposing the virtual GPU");
+    } else {
+      assert(capture_adapter == adapter_id_from_luid(nvidia) &&
+             "DeferredVirtualPanel preserves published and explicitly configured virtual bindings");
+    }
+  }
+}
+
+static bool describe_offers_av1() {
+  std::stringstream ss;
+''' + definition('if (video::active_av1_mode != 1)', rtsp) + r'''
+  return ss.str().find("AV1/90000") != std::string::npos;
+}
+
+static void check_rtsp_offer_during_handoff() {
+  hybrid_setup(false);
+  create_virtual_display = true;
+  platf::mapped.luid = nvidia;
+  cache_gpu(nvidia);
+  video::active_av1_mode = 2;
+  assert(!web_start({"h264", false}, false));
+  const auto can_describe = [] {
+    std::lock_guard gate(stream_lifecycle_mutex());
+    return rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>());
+  };
+  bool offered_av1 = false;
+  std::thread resume([&] { offered_av1 = can_describe() && describe_offers_av1(); });
+  resume.join();
+  assert(!offered_av1 && "SharedRtspOfferDuringWebRtcHandoff must wait for the active encoder selection");
+  video::on_capture = [&](const auto &capture_config) {
+    video::active_av1_mode = 1;  // The replacement owner supports H.264 only.
+    video::confirm_capture_adapter(capture_config, {adapter_id_from_luid(amd)});
+    assert(can_describe() && !describe_offers_av1());
+  };
+  finish_video();
+  assert(can_describe());
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view name = argv[1];
@@ -967,6 +1052,8 @@ int main(int argc, char **argv) {
   else if (name == "active") check_active_capabilities();
   else if (name == "binding") check_persistent_binding();
   else if (name == "observed") check_observed_binding();
+  else if (name == "deferred") check_deferred_panel();
+  else if (name == "rtsp-offer") check_rtsp_offer_during_handoff();
   else assert(false && "Unknown scenario");
 }
 '''

@@ -445,6 +445,7 @@ namespace video {
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
       std::uint64_t next_pending_virtual_display_adapter_hint_lease = 0;
       bool pending_virtual_display_adapter_hint_ready_for_verification = false;
+      bool capture_adapter_handoff_pending = false;
 #endif
 
       // Track failed probe attempts per cache key for diagnostics.
@@ -2882,18 +2883,25 @@ namespace video {
     return advertised_capabilities_for_status(key, encoder_probe_status_for_key(key), probe_complete, adapter_identity);
   }
 
-  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid) {
+  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const std::optional<LUID> &adapter_luid, bool handoff_pending) {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
     state.pending_virtual_display_adapter_hint = adapter_luid;
     state.pending_virtual_display_adapter_hint_lease = lease;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
+    state.capture_adapter_handoff_pending = handoff_pending;
     BOOST_LOG(verbose)
       << "Published pending virtual-display adapter identity "
-      << luid_cache_identity(adapter_luid)
+      << (adapter_luid ? luid_cache_identity(*adapter_luid) : "deferred")
       << " for encoder capability matching (lease=" << lease << ").";
     return lease;
+  }
+
+  bool capture_adapter_handoff_pending(std::optional<encoder_probe_adapter_hint_lease_t> lease) {
+    auto &state = encoder_probe_cache_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.capture_adapter_handoff_pending && (!lease || state.pending_virtual_display_adapter_hint_lease == *lease);
   }
 
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(
@@ -2920,6 +2928,7 @@ namespace video {
     state.pending_virtual_display_adapter_hint.reset();
     state.pending_virtual_display_adapter_hint_lease = 0;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
+    state.capture_adapter_handoff_pending = false;
     BOOST_LOG(verbose)
       << "Cleared pending virtual-display adapter identity (lease="
       << lease << ").";
@@ -2938,6 +2947,7 @@ namespace video {
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
       state.pending_virtual_display_adapter_hint = LUID {adapter->low_part, adapter->high_part};
+      state.capture_adapter_handoff_pending = config.deferred_virtual_capture;
     }
   }
 #endif
@@ -3279,7 +3289,8 @@ namespace video {
       auto switch_config = producer_config;
       switch_config.required_capture_adapter = adapter;
       switch_config.required_capture_adapter_pnp_id.clear();
-      auto candidate = platf::display(capture_encoder->platform_formats->dev_type, output, switch_config, adapter);
+      std::shared_ptr<platf::display_t> candidate;
+      reset_display(candidate, capture_encoder->platform_formats->dev_type, output, switch_config, adapter);
       if (!candidate || candidate->capture_adapter_id() != adapter) {
         return false;
       }
@@ -3296,18 +3307,80 @@ namespace video {
       switched_device_id = device_id;
       switched_adapter = owner;
       disp = std::move(candidate);
-      disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
       return true;
     };
 
-    const auto revalidate_startup_adapter = [&](const std::string &output) {
-      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter ||
+    const auto revalidate_startup_adapter = [&](const std::string &output) -> bool {
+      if (!producer_config.capture_adapter_hint_lease ||
           producer_config.capture_source != capture_source_e::active_output || producer_config.videoFormat == 3 ||
           !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
-        return;
+        return false;
       }
       // Only reconsider the verified startup GPU for the session's published
       // virtual device. An arbitrary fallback display cannot change it.
+      const auto device_id = config::runtime_output_name_override();
+      if (!device_id || display_device::active_device_id_for_display_name(output) != device_id) {
+        return false;
+      }
+      const auto owner = platf::resolve_output_adapter(output);
+      if (!owner) {
+        return false;
+      }
+      const auto adapter = adapter_id_from_luid(*owner.luid);
+      if (adapter == producer_config.required_capture_adapter) {
+        return true;
+      }
+
+      // A stream start or stop may hold this gate while the worker is active.
+      // Retry without blocking behind it before changing the shared encoder.
+      std::unique_lock lifecycle_lock {nvhttp::stream_lifecycle_mutex(), std::try_to_lock};
+      if (!lifecycle_lock.owns_lock() || !capture_adapter_handoff_pending(producer_config.capture_adapter_hint_lease)) {
+        return false;
+      }
+      // Synthetic startup validation can succeed before the real output moves.
+      // Probe its confirmed owner, including a different encoder implementation,
+      // then retry the native open with that exact binding.
+      const probe_target_t target {
+        .display_name = output,
+        .required_adapter = adapter,
+        .adapter_identity = {adapter_cache_identity(adapter), "virtual-output-owner", true},
+      };
+      const auto shutdown = mail::process_shutdown_event();
+      if (probe_encoders_impl(shutdown.get(), &target).value_or(-1) != 0) {
+        return false;
+      }
+      capture_encoder = chosen_encoder;
+      auto &config = capture_ctxs.front().config;
+      config.required_capture_adapter = adapter;
+      config.required_capture_adapter_pnp_id = owner.pnp_id;
+      producer_config.required_capture_adapter = adapter;
+      producer_config.required_capture_adapter_pnp_id = owner.pnp_id;
+      rebound_startup_adapter = true;
+      return true;
+    };
+
+    const auto validate_opened_adapter = [&]() {
+      if (rebound_startup_adapter) {
+        if (!switched_device_id && !validate_capture_encoder(disp)) {
+          BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
+          return false;
+        }
+        capture_ctxs.front().config.deferred_virtual_capture = false;
+        producer_config.deferred_virtual_capture = false;
+        rebound_startup_adapter = false;
+      }
+      confirm_capture_adapter(producer_config, *disp);
+      return true;
+    };
+
+    const auto recover_virtual_adapter = [&](const std::string &output) {
+      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter ||
+          !producer_config.required_capture_adapter_pnp_id.empty() || switched_device_id ||
+          producer_config.capture_source != capture_source_e::active_output || producer_config.videoFormat == 3 ||
+          capture_encoder->platform_formats->dev_type != platf::mem_type_e::dxgi ||
+          !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
+        return;
+      }
       const auto device_id = config::runtime_output_name_override();
       if (!device_id || display_device::active_device_id_for_display_name(output) != device_id) {
         return;
@@ -3321,29 +3394,19 @@ namespace video {
         return;
       }
 
-      // A stream start or stop may hold this gate while the worker is active.
-      // Retry without blocking behind it before changing the shared encoder.
-      std::unique_lock lifecycle_lock {nvhttp::stream_lifecycle_mutex(), std::try_to_lock};
-      if (!lifecycle_lock.owns_lock()) {
+      auto retry_config = producer_config;
+      retry_config.required_capture_adapter = adapter;
+      std::shared_ptr<platf::display_t> candidate;
+      reset_display(candidate, capture_encoder->platform_formats->dev_type, output, retry_config, adapter);
+      if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate) ||
+          config::runtime_output_name_override() != device_id || display_device::active_device_id_for_display_name(output) != device_id) {
         return;
       }
-      // Synthetic startup validation can succeed before the real output moves.
-      // Probe its confirmed owner, including a different encoder implementation,
-      // then retry the native open with that exact binding.
-      const probe_target_t target {
-        .display_name = output,
-        .required_adapter = adapter,
-        .adapter_identity = {adapter_cache_identity(adapter), "virtual-output-owner", true},
-      };
-      const auto shutdown = mail::process_shutdown_event();
-      if (probe_encoders_impl(shutdown.get(), &target).value_or(-1) != 0) {
-        return;
-      }
-      capture_encoder = chosen_encoder;
+
       auto &config = capture_ctxs.front().config;
-      config.required_capture_adapter = adapter;
-      config.required_capture_adapter_pnp_id = owner.pnp_id;
-      rebound_startup_adapter = true;
+      config.required_capture_adapter = producer_config.required_capture_adapter = adapter;
+      config.required_capture_adapter_pnp_id = producer_config.required_capture_adapter_pnp_id = owner.pnp_id;
+      disp = std::move(candidate);
     };
 #endif
 
@@ -3413,6 +3476,13 @@ namespace video {
         continue;
       }
 
+#ifdef _WIN32
+      if (capture_config.deferred_virtual_capture && config::runtime_output_name_override() &&
+          !revalidate_startup_adapter(display_names[display_p])) {
+        wait_before_display_retry(display_retry_failures);
+        continue;
+      }
+#endif
       apply_pending_display_switch();
 
       if (log_display_retry) {
@@ -3427,12 +3497,9 @@ namespace video {
       }
       if (disp) {
 #ifdef _WIN32
-        if (rebound_startup_adapter && !switched_device_id && !validate_capture_encoder(disp)) {
-          BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
+        if (!validate_opened_adapter()) {
           return;
         }
-        rebound_startup_adapter = false;
-        confirm_capture_adapter(capture_config, *disp);
 #endif
         break;
       }
@@ -3847,6 +3914,13 @@ namespace video {
                 continue;
               }
 
+#ifdef _WIN32
+              if (producer_config.deferred_virtual_capture && config::runtime_output_name_override() &&
+                  !revalidate_startup_adapter(display_names[display_p])) {
+                wait_before_display_retry(display_retry_failures);
+                continue;
+              }
+#endif
               apply_pending_display_switch();
 
 #ifdef _WIN32
@@ -3859,6 +3933,11 @@ namespace video {
                 // reset_display() will sleep between retries
                 reset_display(disp, capture_encoder->platform_formats->dev_type, display_names[display_p], producer_config, producer_config.required_capture_adapter);
               }
+#ifdef _WIN32
+              if (!disp && !producer_config.deferred_virtual_capture) {
+                recover_virtual_adapter(display_names[display_p]);
+              }
+#endif
               if (disp) {
 #ifdef _WIN32
                 if (switched_device_id && display_device::active_device_id_for_display_name(display_names[display_p]) != switched_device_id) {
@@ -3868,7 +3947,9 @@ namespace video {
                   display_p = -1;
                   continue;
                 }
-                confirm_capture_adapter(producer_config, *disp);
+                if (!validate_opened_adapter()) {
+                  return;
+                }
 #endif
                 break;
               }

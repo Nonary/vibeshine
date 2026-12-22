@@ -1604,6 +1604,12 @@ namespace rtsp_stream {
   rtsp_server_t server {};
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+#ifdef _WIN32
+    // The HTTP caller holds the lifecycle gate through pending-launch admission.
+    if (video::capture_adapter_handoff_pending()) {
+      return false;
+    }
+#endif
     return server.session_raise(std::move(launch_session));
   }
 

@@ -3459,6 +3459,7 @@ namespace webrtc_stream {
       platf::adapter_resolution_t preferred_virtual_adapter;
       std::optional<platf::adapter_id_t> required_capture_adapter;
       std::string required_capture_adapter_pnp_id;
+      bool deferred_virtual_capture = false;
       std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
       auto pending_adapter_hint_guard = util::fail_guard([&] {
         if (pending_adapter_hint) {
@@ -3565,17 +3566,20 @@ namespace webrtc_stream {
 #endif
 
 #ifdef _WIN32
+        const bool automatic_adapter = config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty();
+        deferred_virtual_capture = automatic_adapter && pending_output_override_lease &&
+                                   config::runtime_output_override_is_deferred(*pending_output_override_lease);
         const auto select_capture_adapter = [&](const platf::adapter_resolution_t &adapter) {
           required_capture_adapter = platf::adapter_id_t {adapter.luid->HighPart, adapter.luid->LowPart};
           required_capture_adapter_pnp_id = config::video.adapter_pnp_id.empty() ?
                                               adapter.pnp_id :
                                               config::video.adapter_pnp_id;
-          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(*adapter.luid);
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(adapter.luid, automatic_adapter);
           if (!launch_session->virtual_display_device_id.empty()) {
             (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
           }
         };
-        if (preferred_virtual_adapter) {
+        if (preferred_virtual_adapter && !deferred_virtual_capture) {
           select_capture_adapter(select_virtual_capture_adapter(
             launch_session->virtual_display_device_id,
             preferred_virtual_adapter
@@ -3605,7 +3609,6 @@ namespace webrtc_stream {
           }
           return validate_requested_video_capabilities(options);
         };
-        const bool automatic_adapter = config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty();
         auto capability_error = validate_selected_adapter();
         if (capability_error && automatic_adapter && pending_adapter_hint &&
             !launch_session->virtual_display_device_id.empty()) {
@@ -3623,6 +3626,11 @@ namespace webrtc_stream {
         }
         if (capability_error) {
           return capability_error;
+        }
+        if (deferred_virtual_capture) {
+          // The probe above used the effective physical output. Keep shared
+          // admission paused until capture validates the deferred virtual one.
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(std::nullopt, true);
         }
         // Configured adapters have a live resolver for active cache lookups.
         if (!automatic_adapter && pending_adapter_hint) {
@@ -3653,6 +3661,7 @@ namespace webrtc_stream {
       video_config.required_capture_adapter = required_capture_adapter;
       video_config.required_capture_adapter_pnp_id = std::move(required_capture_adapter_pnp_id);
       video_config.capture_adapter_hint_lease = pending_adapter_hint;
+      video_config.deferred_virtual_capture = deferred_virtual_capture;
 #endif
       apply_rtsp_video_overrides(video_config, rtsp_config);
       video_config.capture_qualification = launch_session->capture_qualification;

@@ -3230,6 +3230,13 @@ namespace config {
     return g_runtime_output_name_override;
   }
 
+#ifdef _WIN32
+  bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_deferred_virtual_output_name_override && g_deferred_virtual_output_override_lease == lease;
+  }
+#endif
+
   std::string get_active_output_name() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
     if (g_runtime_output_name_override) {

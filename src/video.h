@@ -82,6 +82,7 @@ namespace video {
     std::string required_capture_adapter_pnp_id {};
 #ifdef _WIN32
     std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
+    bool deferred_virtual_capture = false;
 #endif
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.
@@ -516,7 +517,8 @@ namespace video {
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.
-  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid);
+  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const std::optional<LUID> &adapter_luid, bool handoff_pending = false);
+  bool capture_adapter_handoff_pending(std::optional<encoder_probe_adapter_hint_lease_t> lease = std::nullopt);
   // Once the replacement output is published, capability identity must agree
   // with its WGC/DXGI adapter before a successful probe can remain cached.
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(encoder_probe_adapter_hint_lease_t lease);
