@@ -4894,6 +4894,7 @@ namespace VDISPLAY_SUNSHINE {
       state.capture_lease_id = lease->lease_id;
       state.capture_display_id = lease->display_id;
       state.capture_device_id = lease->device_id;
+      mail::man->event<std::string>(mail::recover_capture_display)->raise(*state.capture_device_id);
       mail::man->event<int>(mail::switch_display)->raise(-1);
       // Capture reinitializes outside the operation lock. Keep this observation
       // until a frame from the new capture instance arrives.
@@ -5121,6 +5122,7 @@ namespace VDISPLAY_SUNSHINE {
                                   << state.describe_target();
                   break;
                 case video::capture_recovery::confirmation_status::retry:
+                  mail::man->event<std::string>(mail::recover_capture_display)->raise(*state.capture_device_id);
                   mail::man->event<int>(mail::switch_display)->raise(-1);
                   break;
                 case video::capture_recovery::confirmation_status::stalled:

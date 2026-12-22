@@ -614,8 +614,13 @@ namespace display_device {
     try {
       DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
       WinDisplayDevice dd(std::make_shared<WinApiLayer>());
+      auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+      if (devices.empty()) {
+        // Topology changes can briefly leave the entire inventory unavailable.
+        devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
+      }
       std::optional<std::string> device_id;
-      for (const auto &device : dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal)) {
+      for (const auto &device : devices) {
         if (boost::iequals(device.m_display_name, display_name)) {
           if (device_id || device.m_device_id.empty()) {
             return std::nullopt;

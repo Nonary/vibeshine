@@ -182,9 +182,12 @@ std::wstring from_utf8(const std::string &s) {return {s.begin(),s.end()};}
 }
 namespace mail {
 constexpr char switch_display[]="switch";
+constexpr char recover_capture_display[]="recover";
+std::optional<std::string> recovery_device_id;
 struct Manager {
  template<class T> Manager *event(const char*) {return this;}
  void raise(int value) {assert(value==-1);++resets;}
+ void raise(const std::string &device_id) {recovery_device_id=device_id;}
 };
 Manager manager;Manager *man=&manager;
 }
@@ -565,6 +568,7 @@ int main() {
  ccd_paths={{"virtual1","monitor1",DISPLAYCONFIG_PATH_ACTIVE}};
  assert(reactivate_owned_virtual_display(state,{}));
  assert(resets==1&&state.capture_confirmation.pending());
+ assert(mail::recovery_device_id=="virtual1");
  assert(state.capture_lease_id==2&&state.capture_display_id==1);
  assert(state.capture_device_id=="virtual1");
  // If the tracked device identity changes after watch installation, the

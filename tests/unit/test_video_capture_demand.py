@@ -63,7 +63,8 @@ def fixture(root):
     retry_loop = capture.index(loop, capture.index('std::size_t display_retry_failures = 0;', reinit))
     retry = block(capture[retry_loop:], loop).replace(loop, 'for (int attempt = 0; attempt < 2; ++attempt)', 1)
     helpers = {name: block(capture, f'const auto {name} = ') + ';'
-               for name in ('validate_capture_encoder', 'try_hardware_display_switch',
+               for name in ('clear_manual_display_switch', 'matches_device_id', 'resolve_capture_device', 'take_display_recovery_request',
+                            'validate_capture_encoder', 'try_hardware_display_switch',
                             'revalidate_startup_adapter', 'validate_opened_adapter',
                             'recover_virtual_adapter', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
@@ -77,6 +78,8 @@ def fixture(root):
                       if 'make_capture_probe_encoder(' in backend else '')
     colorspace = block((root / 'src/video_colorspace.cpp').read_text(),
                        'sunshine_colorspace_t colorspace_from_client_config(')
+    observe_frame = block(video, 'void observe_recovery_capture_frame(').replace(
+        'return device.m_device_id; }', 'return device.m_device_id; }, recovery_time')
     handoff = '\n'.join(block(video, marker) for marker in (
         'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter('))
     switch_helper = helpers.get('try_hardware_display_switch', '')
@@ -143,6 +146,7 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
 '''
     return r'''
 #include "src/video_capture_source.h"
+#include "src/capture_recovery.h"
 #include "src/video_policy.h"
 #include "src/pyrowave_policy.h"
 #include "src/amf/amf_initialization_policy.h"
@@ -263,7 +267,7 @@ DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
   int adapter = 0;
-  int recovery_capture_instance = 0;
+  std::uint64_t recovery_capture_instance = 0;
   bool stable_images;
   bool is_hdr() const { return true; }
   auto alloc_img() const { return std::make_shared<img_t>(); }
@@ -329,10 +333,15 @@ auto enumerate_devices() {
   return devices;
 }
 bool fail_next_reverse_lookup = false;
+int empty_reverse_lookups = 0;
 struct WinDisplayDevice {
   explicit WinDisplayDevice(std::shared_ptr<WinApiLayer>) {}
   std::vector<device_t> enumAvailableDevices(DeviceEnumerationDetail) {
     if (std::exchange(fail_next_reverse_lookup, false)) return {};
+    if (empty_reverse_lookups > 0) {
+      --empty_reverse_lookups;
+      return {};
+    }
     return enumerate_devices();
   }
 };
@@ -382,13 +391,13 @@ std::mutex &stream_lifecycle_mutex() {
   return mutex;
 }
 }
-namespace capture_recovery {
-struct observations_t { int begin_capture() { return 1; } };
-observations_t observations() { return {}; }
-}
+namespace capture_recovery = video::capture_recovery;
 namespace display_helper_integration {
 int ms_since_last_apply() { return 5000; }
 std::optional<std::chrono::milliseconds> remaining_stream_start_budget() { return {}; }
+std::optional<std::vector<display_device::device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
+  return display_device::enumerate_devices();
+}
 }
 ''' + reset_display + r'''
 using LUID = platf::LUID;
@@ -488,7 +497,8 @@ bool refresh_displays(platf::mem_type_e, std::vector<std::string> &, int &index,
 }
 bool ensure_virtual_display_ready(const std::vector<std::string> &names, int &, bool) { return !names.empty(); }
 std::shared_ptr<platf::display_t> make_black_display(const config_t &) { return {}; }
-void observe_recovery_capture_frame(const std::string &, int) {}
+constexpr auto recovery_time = capture_recovery::confirmation_t::clock::time_point {};
+''' + observe_frame + r'''
 struct capture_ctx_t {
   std::shared_ptr<image_event_t> images;
   config_t config;
@@ -556,6 +566,9 @@ struct run_t {
   std::shared_ptr<safe::event_t<int>> switch_display_event = std::make_shared<safe::event_t<int>>();
   std::uint64_t switch_display_generation = 0;
   std::optional<std::string> pending_switch_output;
+  std::shared_ptr<safe::event_t<std::string>> recover_capture_display_event = std::make_shared<safe::event_t<std::string>>();
+  std::uint64_t recover_capture_display_generation = 0;
+  std::optional<std::string> required_reopen_device_id;
   bool tick() {
 ''' + callback + r'''
     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});
@@ -981,6 +994,81 @@ int main() {
       check(run.disp && platf::opened_output == (exact ? "requested-output" : "panel"),
             "software capture opens the intentionally selected monitor");
     }
+  }
+  for (const auto condition : {"empty-before", "empty-after", "empty-twice", "ambiguous", "reassigned"}) {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    const std::string_view mode = condition;
+    if (mode == "empty-before") display_device::fail_next_reverse_lookup = true;
+    if (mode == "empty-after") platf::before_native_open = [] { display_device::fail_next_reverse_lookup = true; };
+    if (mode == "empty-twice") display_device::empty_reverse_lookups = 2;
+    if (mode == "ambiguous") display_device::active_devices["another-panel"] = "panel";
+    if (mode == "reassigned") platf::before_native_open = [] {
+      display_device::active_devices.erase("panel-device");
+      display_device::active_devices["another-panel"] = "panel";
+    };
+    run.switch_display_event->raise(1);
+    run.tick();
+    const bool transient = mode == "empty-before" || mode == "empty-after";
+    check(run.disp && platf::opened_output == (transient ? "panel" : "requested-output"), condition);
+    display_device::empty_reverse_lookups = 0;
+    display_device::active_devices.erase("another-panel");
+    display_device::active_devices["panel-device"] = "panel";
+  }
+  for (const bool compatible : {true, false}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = nvidia;
+    owners["panel"] = amd;
+    platf::persistent_ids.clear();
+    compatible_adapters = {amd};
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "LUID change starts on the panel without a PnP ID");
+    owners["panel"] = new_amd;
+    if (compatible) compatible_adapters.insert(new_amd);
+    validated_adapter = 0;
+    run.recreate();
+    check(validated_adapter == new_amd, "LUID change validates the negotiated AV1 codec on the current owner");
+    check(run.disp && run.disp->adapter == (compatible ? new_amd : nvidia) &&
+            platf::opened_output == (compatible ? "panel" : "requested-output"),
+          "LUID change keeps a compatible panel or resumes the published virtual output");
+    config::output_override.reset();
+  }
+  {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    run.switch_display_event->raise(-1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "ordinary restart retains the connected panel");
+    run.recover_capture_display_event->raise("other-virtual-device");
+    run.switch_display_event->raise(-1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "unrelated recovery retains the connected panel");
+    capture_recovery::confirmation_t confirmation;
+    confirmation.start(capture_recovery::observations().watch({"virtual-device"}), recovery_time);
+    config::output_override = "VIRTUAL-DEVICE";
+    run.display_names = {"panel", "requested-output"};
+    run.recover_capture_display_event->raise("virtual-device");
+    run.switch_display_event->raise(-1);
+    run.tick();
+    run.tick();
+    check(run.disp && platf::opened_output == "requested-output" &&
+            confirmation.poll(recovery_time) == capture_recovery::confirmation_status::confirmed,
+          "owned recovery confirms a fresh frame on the published virtual output");
+    config::output_override.reset();
   }
   for (const auto [request, owner, compatible] : {std::tuple {true, amd, true}, std::tuple {true, amd, false},
                                                    std::tuple {true, nvidia, true}, std::tuple {false, amd, true}}) {
