@@ -1900,7 +1900,7 @@ namespace video {
   // never open a desktop/WGC/DD capture target. Reuse the synthetic D3D source
   // and feed black frames at the client cadence.
   std::shared_ptr<platf::display_t> make_black_display(const config_t &config) {
-    auto display = std::make_shared<synthetic_vram_display_t>(config, std::nullopt);
+    auto display = std::make_shared<synthetic_vram_display_t>(config, config.required_capture_adapter);
     if (!display->valid()) return {};
     display->client_frame_rate = std::max(1, config.framerate);
     return display;
@@ -1935,6 +1935,7 @@ namespace video {
   int start_capture_sync(capture_thread_sync_ctx_t &ctx);
   void end_capture_sync(capture_thread_sync_ctx_t &ctx);
   int start_capture_async(capture_thread_async_ctx_t &ctx);
+  int start_capture_async_with_encoder(capture_thread_async_ctx_t &ctx, const encoder_t *encoder);
   void end_capture_async(capture_thread_async_ctx_t &ctx);
 
   // Keep a reference counter to ensure the capture thread only runs when other threads have a reference to the capture thread
@@ -2871,6 +2872,24 @@ namespace video {
   }
 
 #ifdef _WIN32
+  bool bind_verified_input_yuv444(config_t &config) {
+    // Read the encoder and its verified capabilities as one probe result.
+    std::unique_lock probe_lock {encoder_probe_mutex, std::try_to_lock};
+    if (!probe_lock.owns_lock()) {
+      return false;
+    }
+    const auto shutdown = mail::process_shutdown_event();
+    const auto target = resolve_probe_target(false, shutdown.get());
+    const auto status = encoder_probe_status_for_key(build_probe_cache_key(&target));
+    const encoder_t *encoder = chosen_encoder;
+    if (!target.required_adapter || !encoder || !status.advertised_capabilities.yuv444_for_codec[0]) {
+      return false;
+    }
+    config.required_capture_adapter = target.required_adapter;
+    config.private_capture_encoder = encoder;
+    return true;
+  }
+
   advertised_encoder_capabilities_t cached_encoder_capabilities(
     const std::optional<LUID> &idle_virtual_adapter,
     bool *probe_complete,
@@ -3462,7 +3481,8 @@ namespace video {
         return false;
       }
       auto owner = platf::resolve_output_adapter(output);
-      if (owner.status == platf::adapter_resolution_status_e::unknown) {
+      if (owner.status == platf::adapter_resolution_status_e::unknown ||
+          owner.status == platf::adapter_resolution_status_e::not_found) {
         // A transient DXGI lookup failure must not consume the switch request.
         owner = platf::resolve_output_adapter(output);
       }
@@ -7233,7 +7253,12 @@ namespace video {
     capture_source_lease_t source {
       config.capture_source,
       capture_thread_async,
-      start_capture_async,
+      [&](capture_thread_async_ctx_t &ctx) {
+        if (config.private_capture_encoder) {
+          return start_capture_async_with_encoder(ctx, config.private_capture_encoder);
+        }
+        return start_capture_async(ctx);
+      },
       end_capture_async
     };
     if (!source.get()) {
@@ -8777,7 +8802,11 @@ namespace video {
 #endif
 
   int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {
-    capture_thread_ctx.encoder_p = chosen_encoder;
+    return start_capture_async_with_encoder(capture_thread_ctx, chosen_encoder);
+  }
+
+  int start_capture_async_with_encoder(capture_thread_async_ctx_t &capture_thread_ctx, const encoder_t *encoder) {
+    capture_thread_ctx.encoder_p = encoder;
     capture_thread_ctx.reinit_event.reset();
 
     capture_thread_ctx.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);

@@ -28,6 +28,8 @@ extern "C" {
 struct AVPacket;
 
 namespace video {
+  struct encoder_t;
+
 #ifdef _WIN32
   using encoder_probe_adapter_hint_lease_t = std::uint64_t;
 #endif
@@ -80,6 +82,8 @@ namespace video {
     // the binding for a persistent device identity or a software encoder.
     std::optional<platf::adapter_id_t> required_capture_adapter;
     std::string required_capture_adapter_pnp_id {};
+    // Keep a verified private producer on its startup encoder through a shared handoff.
+    const encoder_t *private_capture_encoder = nullptr;
 #ifdef _WIN32
     std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
     bool deferred_virtual_capture = false;
@@ -519,6 +523,7 @@ namespace video {
   // request from clearing a newer session's identity.
   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const std::optional<LUID> &adapter_luid, bool handoff_pending = false);
   bool capture_adapter_handoff_pending(std::optional<encoder_probe_adapter_hint_lease_t> lease = std::nullopt);
+  bool bind_verified_input_yuv444(config_t &config);
   // Once the replacement output is published, capability identity must agree
   // with its WGC/DXGI adapter before a successful probe can remain cached.
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(encoder_probe_adapter_hint_lease_t lease);

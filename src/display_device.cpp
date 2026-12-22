@@ -639,7 +639,12 @@ namespace display_device {
             return std::nullopt;
           }
           auto device_id = api.getDeviceId(path);
-          if (device_id.empty() || !source->device_ids.insert(std::move(device_id)).second) {
+          if (device_id.empty()) {
+            // A missing ID can hide a clone member, just like a missing name.
+            complete = false;
+            break;
+          }
+          if (!source->device_ids.insert(std::move(device_id)).second) {
             return std::nullopt;
           }
         }
@@ -660,21 +665,22 @@ namespace display_device {
     try {
       DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
       WinDisplayDevice dd(std::make_shared<WinApiLayer>());
-      auto devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
-      if (devices.empty()) {
-        // Topology changes can briefly leave the entire inventory unavailable.
-        devices = dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal);
-      }
-      std::optional<std::string> device_id;
-      for (const auto &device : devices) {
-        if (boost::iequals(device.m_display_name, display_name)) {
-          if (device_id || device.m_device_id.empty()) {
-            return std::nullopt;
+      // One active name can be missing even when other devices enumerate.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        std::optional<std::string> device_id;
+        for (const auto &device : dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal)) {
+          if (boost::iequals(device.m_display_name, display_name)) {
+            if (device_id || device.m_device_id.empty()) {
+              return std::nullopt;
+            }
+            device_id = device.m_device_id;
           }
-          device_id = device.m_device_id;
+        }
+        if (device_id) {
+          return device_id;
         }
       }
-      return device_id;
+      return std::nullopt;
     } catch (...) {
       return std::nullopt;
     }

@@ -3616,7 +3616,12 @@ namespace webrtc_stream {
         if (capability_error && automatic_adapter && pending_adapter_hint &&
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
-          if (!(shutdown && shutdown->peek())) {
+          constexpr auto recheck_interval = std::chrono::milliseconds(50);
+          constexpr int max_rechecks = 4;
+          for (int recheck = 0; capability_error && recheck < max_rechecks; ++recheck) {
+            if (shutdown && shutdown->peek()) {
+              break;
+            }
             const auto output = display_device::map_output_name(launch_session->virtual_display_device_id);
             if (!output.empty() && display_device::output_is_active(output)) {
               const auto owner = platf::resolve_output_adapter(output);
@@ -3624,6 +3629,22 @@ namespace webrtc_stream {
                 select_capture_adapter(owner);
                 capability_error = validate_selected_adapter();
               }
+            }
+            // A different owner can be visible while the render preference is
+            // taking effect. Require a fresh owner observation even if WGC
+            // has previously captured this output on the preferred adapter.
+            if (!capability_error || !preferred_virtual_adapter ||
+                *required_capture_adapter == platf::adapter_id_t {
+                  preferred_virtual_adapter.luid->HighPart, preferred_virtual_adapter.luid->LowPart
+                } || recheck + 1 == max_rechecks) {
+              break;
+            }
+            if (shutdown) {
+              if (shutdown->view(recheck_interval)) {
+                break;
+              }
+            } else {
+              std::this_thread::sleep_for(recheck_interval);
             }
           }
         }

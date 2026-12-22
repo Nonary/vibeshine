@@ -328,6 +328,7 @@ std::map<int, std::string> persistent_ids;
 auto missing_identity_status = adapter_resolution_status_e::unknown;
 std::string opened_output;
 int unavailable_owner_lookups = 0;
+auto unavailable_owner_status = adapter_resolution_status_e::unknown;
 std::map<std::string, int> native_attempts;
 std::string transient_failure_output;
 std::string failed_output;
@@ -337,7 +338,7 @@ std::optional<int> next_native_adapter;
 adapter_resolution_t resolve_output_adapter(const std::string &output) {
   if (unavailable_owner_lookups > 0) {
     --unavailable_owner_lookups;
-    return {std::nullopt, {}, adapter_resolution_status_e::unknown};
+    return {std::nullopt, {}, unavailable_owner_status};
   }
   const auto found = output_owners.find(output);
   if (found == output_owners.end()) return {std::nullopt, {}, adapter_resolution_status_e::not_found};
@@ -428,6 +429,10 @@ auto enumerate_devices() {
 }
 bool fail_next_reverse_lookup = false;
 int empty_reverse_lookups = 0;
+int missing_panel_names = 0;
+int missing_device_ids = 0;
+bool duplicate_clone_id = false;
+std::string_view final_panel_conflict;
 bool inventory_available() {
   if (std::exchange(fail_next_reverse_lookup, false)) return false;
   if (empty_reverse_lookups <= 0) return true;
@@ -462,13 +467,33 @@ struct WinApiLayer {
     }
     return path.name;
   }
-  std::string getDeviceId(const active_path_t &path) { return path.device_id; }
+  std::string getDeviceId(const active_path_t &path) {
+    if (path.device_id == "clone-target" && std::exchange(duplicate_clone_id, false)) return virtual_uuid;
+    if ((path.device_id == "clone-target" || path.device_id == "panel-device") && missing_device_ids > 0) {
+      --missing_device_ids;
+      return {};
+    }
+    return path.device_id;
+  }
 };
 struct WinDisplayDevice {
   explicit WinDisplayDevice(std::shared_ptr<WinApiLayer>) {}
   std::vector<device_t> enumAvailableDevices(DeviceEnumerationDetail) {
     if (!inventory_available()) return {};
-    return enumerate_devices();
+    auto devices = enumerate_devices();
+    if (missing_panel_names > 0) {
+      --missing_panel_names;
+      for (auto &device : devices) {
+        if (device.m_device_id == "panel-device") device.m_display_name.clear();
+      }
+    }
+    if (const auto conflict = std::exchange(final_panel_conflict, {}); !conflict.empty()) {
+      for (auto &device : devices) {
+        if (conflict == "duplicate" && device.m_device_id == "virtual-device") device.m_display_name = "panel";
+        if (conflict == "reassigned" && device.m_device_id == "panel-device") device.m_device_id = "replacement-panel";
+      }
+    }
+    return devices;
   }
 };
 ''' + device_lookup + r'''
@@ -771,7 +796,7 @@ using video::same_capture_pacing;
 using video::same_capture_demand;
 using video::await_capture_config;
 int failures = 0;
-void check(bool value, const char *label) {
+void check(bool value, std::string_view label) {
   if (!value) { ++failures; std::cerr << "FAIL: " << label << '\n'; }
 }
 struct run_t {
@@ -1116,7 +1141,8 @@ int main() {
 
   for (const bool sunshine : {true, false}) {
     for (const std::string_view topology : {"stable", "classification-outage", "changed-between-snapshots",
-                                            "recycled", "changed-before", "changed-during"}) {
+                                            "recycled", "changed-before", "changed-during",
+                                            "missing-id", "missing-id-twice", "duplicate-id"}) {
       run_t run(true);
       const std::string gdi = R"(\\.\DISPLAY12)";
       const auto &uuid = display_device::virtual_uuid;
@@ -1137,8 +1163,11 @@ int main() {
       // The initial inventory is healthy. A second lookup of the virtual
       // member by device ID can be temporarily unavailable.
       coordinator.fail_on_enumeration = topology == "classification-outage" ? 2 : 0;
+      display_device::missing_device_ids = topology == "missing-id" ? 1 : topology == "missing-id-twice" ? 2 : 0;
+      display_device::duplicate_clone_id = topology == "duplicate-id";
       const auto lease = config::set_runtime_output_name_override_with_lease(gdi);
       coordinator.fail_on_enumeration = 0;
+      display_device::duplicate_clone_id = false;
       const bool deferred = config::runtime_output_override_is_deferred(lease);
       auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
       run.start();
@@ -1152,11 +1181,10 @@ int main() {
       run.display_names = {gdi, "panel"};
       platf::native_attempts.clear();
       run.recreate(5);
-      const bool opens = topology == "stable" || topology == "classification-outage";
+      const bool opens = topology == "stable" || topology == "classification-outage" || topology == "missing-id";
       check(platf::native_attempts[gdi] == (opens || topology == "changed-during" ? 1 : 0) &&
             (opens ? run.disp && run.disp->adapter == nvidia : !run.disp) && admit_rtsp() == opens,
-            opens ? "DeferredClonedGdiOverride opens a stable clone on unlock" :
-                    "DeferredClonedGdiOverride keeps admission blocked after a membership change");
+            "DeferredClonedGdiOverride: " + std::string(topology));
       platf::before_native_open = {};
       config::set_runtime_output_name_override_impl(std::nullopt);
       display_device::active_devices.erase(uuid);
@@ -1549,13 +1577,17 @@ int main() {
     config::output_override.reset();
   }
 
-  for (const int failed_lookups : {0, 1, 2}) {
+  for (const auto [failed_lookups, status] : {
+         std::pair {0, platf::adapter_resolution_status_e::unknown},
+         {1, platf::adapter_resolution_status_e::unknown}, {2, platf::adapter_resolution_status_e::unknown},
+         {1, platf::adapter_resolution_status_e::not_found}, {2, platf::adapter_resolution_status_e::not_found}}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
     owners["requested-output"] = owners["panel"] = nvidia;
     auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
     run.start();
     platf::unavailable_owner_lookups = failed_lookups;
+    platf::unavailable_owner_status = status;
     platf::transient_failure_output = failed_lookups ? "" : "panel";
     platf::native_attempts.clear();
     run.switch_display_event->raise(1);
@@ -1565,9 +1597,12 @@ int main() {
             "ManualHardwareSwitchTransientOwner falls back after the bounded retry");
     } else {
       check(run.disp && platf::opened_output == "panel" && platf::native_attempts["panel"] == (failed_lookups ? 1 : 2),
-            "ManualHardwareSwitchTransientOwner opens the requested panel after a transient lookup or native open failure");
+            status == platf::adapter_resolution_status_e::not_found ?
+              "ManualHardwareSwitchTransientOwner recovers from a missing DXGI output" :
+              "ManualHardwareSwitchTransientOwner recovers from a transient lookup or native open failure");
     }
     platf::unavailable_owner_lookups = 0;
+    platf::unavailable_owner_status = platf::adapter_resolution_status_e::unknown;
   }
 
   for (const bool exact : {false, true}) {
@@ -1587,7 +1622,8 @@ int main() {
     }
   }
   for (const auto condition : {"empty-before", "empty-after", "empty-twice", "name-before", "name-after",
-                               "name-twice", "ambiguous", "reassigned"}) {
+                               "name-twice", "ambiguous", "reassigned", "id-before", "id-after", "id-twice",
+                               "partial-final", "partial-final-twice", "duplicate-final", "reassigned-final"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
     owners["requested-output"] = owners["panel"] = nvidia;
@@ -1600,18 +1636,33 @@ int main() {
     if (mode == "name-before") display_device::unrelated_name_failures = 1;
     if (mode == "name-after") platf::before_native_open = [] { display_device::unrelated_name_failures = 1; };
     if (mode == "name-twice") display_device::unrelated_name_failures = 2;
+    if (mode == "id-before") display_device::missing_device_ids = 1;
+    if (mode == "id-after") platf::before_native_open = [] { display_device::missing_device_ids = 1; };
+    if (mode == "id-twice") display_device::missing_device_ids = 2;
+    if (mode == "partial-final") platf::before_native_open = [] { display_device::missing_panel_names = 1; };
+    if (mode == "partial-final-twice") platf::before_native_open = [] { display_device::missing_panel_names = 2; };
+    if (mode == "duplicate-final") platf::before_native_open = [] { display_device::final_panel_conflict = "duplicate"; };
+    if (mode == "reassigned-final") platf::before_native_open = [] { display_device::final_panel_conflict = "reassigned"; };
     if (mode == "ambiguous") display_device::active_devices["another-panel"] = "panel";
     if (mode == "reassigned") platf::before_native_open = [] {
       display_device::active_devices.erase("panel-device");
       display_device::active_devices["another-panel"] = "panel";
     };
+    platf::native_attempts.clear();
     run.switch_display_event->raise(1);
     run.tick();
     const bool transient = mode == "empty-before" || mode == "empty-after" ||
-                           mode == "name-before" || mode == "name-after";
+                           mode == "name-before" || mode == "name-after" ||
+                           mode == "id-before" || mode == "id-after" || mode == "partial-final";
     check(run.disp && platf::opened_output == (transient ? "panel" : "requested-output"), condition);
+    if (mode.ends_with("-final") || mode == "partial-final-twice") {
+      check(platf::native_attempts["panel"] == 1, "Final inventory runs after the panel opens");
+    }
     display_device::empty_reverse_lookups = 0;
     display_device::unrelated_name_failures = 0;
+    display_device::missing_device_ids = 0;
+    display_device::missing_panel_names = 0;
+    display_device::final_panel_conflict = {};
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
   }

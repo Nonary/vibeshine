@@ -1610,8 +1610,8 @@ namespace rtsp_stream {
       if (!launch_session || launch_session->role != remote_session::role_e::input) {
         return false;
       }
-      // Input uses a private black source and can negotiate the baseline
-      // format without relying on adapter-specific capability offers.
+      // Input uses a private black source and can negotiate SDR H.264
+      // independently of the shared producer.
       launch_session->input_h264_only = true;
     }
 #endif
@@ -2403,7 +2403,8 @@ namespace rtsp_stream {
 
   static bool accepts_handoff_video_format(const launch_session_t &session, const video::config_t &config) {
     return !session.input_h264_only ||
-           (config.videoFormat == 0 && config.dynamicRange == 0 && config.chromaSamplingType == 0);
+           (config.videoFormat == 0 && config.dynamicRange == 0 &&
+            (config.chromaSamplingType == 0 || config.chromaSamplingType == 1));
   }
 
   bool cmd_announce(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
@@ -2560,6 +2561,12 @@ namespace rtsp_stream {
           if (pending_launch->new_monitor_display) {
             nvhttp::end_remote_monitor_transport(client_uuid, pending_launch->role_generation, "Remote Monitor transport is incompatible");
           }
+#ifdef _WIN32
+        } else if (pending_launch->input_h264_only && config.monitor.chromaSamplingType == 1 &&
+                   !video::bind_verified_input_yuv444(config.monitor)) {
+          startup_status = 400;
+          startup_error = "H.264 4:4:4 is unavailable on the verified Remote Input encoder";
+#endif
         } else {
           // A second ANNOUNCE may still refer to the same HTTP launch. Claim
           // this layout once, under the admission/lifecycle lock, so only one

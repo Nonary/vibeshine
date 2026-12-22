@@ -59,6 +59,7 @@ prefix = r'''
 #include "src/pyrowave_protocol.h"
 #include "src/thread_safe.h"
 #include "src/video_encoder_probe_policy.h"
+#include "third-party/moonlight-common-c/src/Limelight.h"
 #ifndef _WIN32
 #define _WIN32 1
 #endif
@@ -207,7 +208,7 @@ void cache_capabilities(probe_cache_key_t key) {
   state.cache_key = std::move(key);
   state.advertised_capabilities = config::video.encoder == "software" ? advertised_encoder_capabilities_t {} :
                                   state.cache_key->adapter_identity == "luid=0:93224" ?
-                                  advertised_encoder_capabilities_t {3, 3, 2, {}} :
+                                  advertised_encoder_capabilities_t {3, 3, 2, {true}} :
                                   advertised_encoder_capabilities_t {2, 0, 0, {}};
 }
 }
@@ -373,7 +374,19 @@ namespace video {
 int active_hevc_mode = 1, active_pyrowave_mode = 1;
 int active_av1_mode = 1;
 bool last_encoder_probe_supported_ref_frames_invalidation = false;
-struct config_t { int videoFormat = 0, dynamicRange = 0, chromaSamplingType = 0; };
+struct encoder_t {};
+static encoder_t verified_encoder;
+static std::atomic<encoder_t *> chosen_encoder {&verified_encoder};
+static std::mutex encoder_probe_mutex;
+struct config_t {
+  int videoFormat = 0, dynamicRange = 0, chromaSamplingType = 0;
+  int framerate = 60;
+  std::optional<platf::adapter_id_t> required_capture_adapter {};
+  const encoder_t *private_capture_encoder = nullptr;
+};
+''' + (definition('bool bind_verified_input_yuv444(', source)
+       if 'bool bind_verified_input_yuv444(' in source else
+       'bool bind_verified_input_yuv444(config_t &) { return false; }') + r'''
 struct capture_config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter;
   std::string required_capture_adapter_pnp_id;
@@ -388,7 +401,13 @@ struct display_t {
 };
 }
 namespace video {
-''' + confirm_adapter + r'''
+struct synthetic_vram_display_t : platf::display_t {
+  int client_frame_rate = 0;
+  synthetic_vram_display_t(const config_t &, std::optional<platf::adapter_id_t> required_adapter)
+      : platf::display_t {required_adapter} {}
+  bool valid() const { return true; }
+};
+''' + definition('std::shared_ptr<platf::display_t> make_black_display(', source) + '\n' + confirm_adapter + r'''
 static std::optional<platf::adapter_id_t> capture_adapter;
 static std::string capture_pnp_id;
 static std::function<void(const capture_config_t &)> on_capture;
@@ -846,10 +865,10 @@ static void check_handoff() {
   finish_video();
   assert(probed_adapter == adapter_id_from_luid(amd) && !capture_adapter && mail::adapter_waits == 0);
 
-  for (const std::string_view mode : {"handoff", "steady", "configured"}) {
+  for (const std::string_view mode : {"handoff", "delayed-wgc", "delayed", "steady", "configured", "shutdown"}) {
     hybrid_setup(false);
     create_virtual_display = true;
-    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
+    if (mode != "delayed") platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
     cache_gpu(nvidia);
     const bool automatic = mode != "configured";
     if (!automatic) {
@@ -857,20 +876,30 @@ static void check_handoff() {
       platf::configured.luid = amd;
     }
     int lookups = 0;
+    const int move_after = mode == "delayed-wgc" ? 12 : mode == "delayed" ? 14 : 11;
+    const bool moves = mode == "handoff" || mode == "delayed-wgc" || mode == "delayed";
     platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
       assert(output == "virtual-output");
-      return {++lookups > 11 && mode != "steady" ? nvidia : amd};
+      return {++lookups > move_after && moves ? nvidia : amd};
     };
-    const bool moves = mode == "handoff";
+    if (mode == "shutdown") mail::on_adapter_wait = [] {
+      if (mail::adapter_waits > 10) mail::process_shutdown_event()->raise(true);
+    };
     const auto error = web_start({"av1", false}, false);
+    if (error.has_value() == moves) std::cerr << "AV1 handoff scenario: " << mode << '\n';
     assert(error.has_value() != moves && "AV1 must follow a confirmed handoff and reject a stale WGC identity");
-    assert(mail::adapter_waits == (automatic ? 10 : 0) && probes == (moves ? 2 : 1));
+    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? 13 : 11;
+    assert(mail::adapter_waits == expected_waits && probes == (moves ? 2 : 1));
+    if (mode == "shutdown") {
+      assert(lookups == 12 && !video_worker && !state.pending_virtual_display_adapter_hint);
+      mail::process_shutdown_event()->reset();
+    }
     if (!error) {
       finish_video();
       assert(capture_adapter == adapter_id_from_luid(nvidia));
     }
   }
-  std::cout << "10 virtual capture handoff scenarios passed\n";
+  std::cout << "13 virtual capture handoff scenarios passed\n";
 }
 
 static void check_amf_final_lookup() {
@@ -1049,6 +1078,13 @@ static bool describe_offers_av1(const rtsp_stream::launch_session_t &session = {
   return ss.str().find("AV1/90000") != std::string::npos;
 }
 
+static bool server_advertises_h264_444() {
+  const auto advertised_video = advertised_encoder_capabilities_for_http().advertised;
+''' + nvhttp[nvhttp.index('    uint32_t codec_mode_flags = SCM_H264;'):
+            nvhttp.index('    if (advertised_video.hevc_mode >= 2)', nvhttp.index('    uint32_t codec_mode_flags = SCM_H264;'))] + r'''
+  return (codec_mode_flags & SCM_H264_HIGH8_444) != 0;
+}
+
 static void check_rtsp_offer_during_handoff() {
   hybrid_setup(false);
   create_virtual_display = true;
@@ -1094,7 +1130,28 @@ static void check_input_during_locked_fallback() {
     assert(accepts_handoff_video_format(*input, {}));
     assert(!accepts_handoff_video_format(*input, {.videoFormat = 2}));
     assert(!accepts_handoff_video_format(*input, {.dynamicRange = 1}));
-    assert(!accepts_handoff_video_format(*input, {.chromaSamplingType = 1}));
+    assert(!accepts_handoff_video_format(*input, {.chromaSamplingType = 2}));
+    const bool advertised_444 = server_advertises_h264_444();
+    assert(advertised_444);
+    for (const bool client_supports_444 : {false, true}) {
+      // Moonlight's H.264 selection uses the /serverinfo bit even without
+      // advanced codec markers in DESCRIBE.
+      const auto selected_chroma = advertised_444 && client_supports_444 ? 1 : 0;
+      video::config_t announced {.chromaSamplingType = selected_chroma};
+      assert(accepts_handoff_video_format(*input, announced) &&
+             "Advertised H.264 4:4:4 remains negotiable for Remote Input");
+      if (client_supports_444) {
+        assert(video::bind_verified_input_yuv444(announced));
+        assert(announced.required_capture_adapter == adapter_id_from_luid(nvidia));
+        assert(announced.private_capture_encoder == &video::verified_encoder && !video::probes);
+        const auto black = video::make_black_display(announced);
+        assert(black && black->capture_adapter_id() == adapter_id_from_luid(nvidia));
+      }
+    }
+    config::video.av1_mode = 2;  // The prior cache belongs to a different configuration.
+    video::config_t unverified {.chromaSamplingType = 1};
+    assert(!video::bind_verified_input_yuv444(unverified));
+    config::video.av1_mode = 0;
     assert(!rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>()));
   };
   finish_video();
