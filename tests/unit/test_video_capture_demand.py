@@ -25,12 +25,22 @@ def config_declaration_fixture(root):
     source = (root / 'src/config.cpp').read_text()
     header = '#include "platform/windows/virtual_display.h"'
     declarations = block(source, 'namespace VDISPLAY {') if 'namespace VDISPLAY {' in source else ''
+    deferred_source = ('std::optional<display_device::active_display_source_t> g_deferred_virtual_output_source;'
+                       if 'g_deferred_virtual_output_source' in source else '')
+    if deferred_source:
+        declarations += '\nnamespace display_device {\n' + block(
+            (root / 'src/display_device.h').read_text(), 'struct active_display_source_t ') + r''';
+std::optional<active_display_source_t> active_display_source_for_display_name(const std::string &);
+}
+'''
     return r'''
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <set>
 #include <string>
 #define _WIN32 1
 #define BOOST_LOG(level) std::cerr
@@ -42,7 +52,7 @@ std::optional<std::string> g_runtime_output_name_override, g_deferred_virtual_ou
 std::uint64_t g_runtime_output_override_lease, g_deferred_virtual_output_override_lease;
 std::uint64_t g_next_runtime_output_override_lease;
 void schedule_deferred_virtual_output_reapply();
-''' + '\n'.join(block(source, marker) for marker in (
+''' + deferred_source + '\n' + '\n'.join(block(source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl('
     ) if marker in source) + r'''
 }
@@ -66,7 +76,7 @@ def fixture(root):
                for name in ('clear_manual_display_switch', 'matches_device_id', 'source_has_device',
                             'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
                             'recovery_is_published', 'take_display_recovery_request',
-                            'validate_capture_encoder', 'try_hardware_display_switch',
+                            'validate_capture_encoder', 'try_hardware_display_switch', 'startup_capture_source',
                             'revalidate_startup_adapter', 'startup_open_is_current', 'validate_opened_adapter',
                             'recover_virtual_adapter', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
@@ -74,6 +84,14 @@ def fixture(root):
         'pyrowave::host::session_params_t pyrowave_session_params(',
         'const encoder_t &capture_consumer_encoder(', 'bool legacy_amf_format_compatible(',
         'bool validate_capture_config(') if marker in video)
+    make_session = video[video.index('  std::unique_ptr<encode_session_t> make_encode_session('):]
+    nvenc_validation = block(video, 'std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(') + '\n'
+    nvenc_validation += make_session[:make_session.index(') {\n') + 2] + block(make_session, ') {\n')[2:] + '\n'
+    nvenc_validation += block(video, 'enum validate_flag_e ') + ';\n'
+    nvenc_validation += block(video[video.index('enum validate_flag_e '):], 'int validate_config(').replace(
+        'int validate_config(', 'int validate_nvenc_config(', 1).replace(
+        'std::this_thread::sleep_for(std::chrono::milliseconds {50});', '(void)0;')
+    nvenc_cancel_arg = ', capture_cancelled' if ' &capture_cancelled' in nvenc_validation else ''
     pyrowave_params = block((root / 'src/pyrowave_host.h').read_text(), 'struct session_params_t ') + ';'
     backend = (root / 'src/platform/windows/pyrowave_encode.cpp').read_text()
     pyrowave_probe = (block(backend, 'std::unique_ptr<encoder_t> make_capture_probe_encoder(')
@@ -113,7 +131,8 @@ def fixture(root):
         'void schedule_deferred_virtual_output_reapply()', 'void schedule_reapply_worker()')
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
-        'bool runtime_output_override_is_deferred(', 'void request_runtime_output_recovery(',
+        'bool runtime_output_override_is_deferred(', 'bool runtime_output_matches_deferred_source(',
+        'void request_runtime_output_recovery(',
         'std::optional<runtime_output_recovery_t> published_runtime_output_recovery(') if marker in config_source)
     driver_test = ''
     for driver in ('sunshine', 'sudovda'):
@@ -169,6 +188,7 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
 #include "src/video_policy.h"
 #include "src/pyrowave_policy.h"
 #include "src/amf/amf_initialization_policy.h"
+#include <boost/pointer_cast.hpp>
 #include <algorithm>
 #include <atomic>
 #include <boost/algorithm/string/predicate.hpp>
@@ -298,15 +318,17 @@ adapter_resolution_t resolve_adapter(const std::string &name, const std::string 
 }
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
+bool codec_supported = true;
 struct display_t {
   int adapter = 0;
+  int width = 1920, height = 1080;
   std::uint64_t recovery_capture_instance = 0;
   bool stable_images;
   bool is_hdr() const { return true; }
   auto alloc_img() const { return std::make_shared<img_t>(); }
   int dummy_img(img_t *img) const { img->capture_id = adapter; return 0; }
   auto capture_adapter_id() const { return std::optional {adapter_id_t {0, static_cast<std::uint32_t>(adapter)}}; }
-  bool is_codec_supported(const std::string &, const config_t &) const { return true; }
+  bool is_codec_supported(const std::string &, const config_t &) const { return codec_supported; }
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
@@ -426,6 +448,7 @@ bool has_active_physical_display() { return true; }
 namespace mail {
 constexpr char switch_display[] = "switch";
 constexpr char recover_capture_display[] = "recover";
+constexpr char video_packets[] = "video";
 struct manager_t {
   std::shared_ptr<safe::event_t<int>> restart;
   std::shared_ptr<safe::event_t<std::string>> recovery;
@@ -449,6 +472,7 @@ std::optional<std::string> g_deferred_virtual_output_name_override;
 std::uint64_t g_runtime_output_override_lease = 0, g_deferred_virtual_output_override_lease = 0;
 std::uint64_t g_next_runtime_output_override_lease = 0;
 std::uint64_t g_runtime_output_recovery_lease = 0;
+std::optional<display_device::active_display_source_t> g_deferred_virtual_output_source;
 std::counting_semaphore<> reapply_idle {0};
 struct reapply_wake_t {
   std::condition_variable cv;
@@ -528,8 +552,10 @@ using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct formats_t { platf::mem_type_e dev_type = platf::mem_type_e::dxgi; };
 struct encoder_t {
   enum { REF_FRAMES_RESTRICT };
+  using codec_flags_t = int;
   formats_t *platform_formats;
   int native_adapter = 0;
+  int flags = 0;
   struct codec_t {
     std::string name;
     int capability_flags() const { return 0; }
@@ -539,6 +565,7 @@ struct encoder_t {
 };
 formats_t amf_formats;
 encoder_t amdvce_experimental {&amf_formats}, amdvce_ffmpeg {&amf_formats};
+encoder_t nvenc {&amf_formats};
 std::atomic_bool native_amf_probe_retry_allowed {false};
 struct { bool is_quarantined() const { return unsafe; } bool unsafe = false; } native_amf_lifecycle_gate;
 enum class amf_result { success, encoder_init, device_setup, unsupported, unsafe };
@@ -548,6 +575,67 @@ bool legacy_amf_succeeds = true;
 std::set<int> compatible_adapters;
 int validated_adapter = 0;
 std::mutex encode_session_teardown_mutex;
+using initialization_cancel_t = std::function<bool()>;
+constexpr int OWNER_THREAD_TEARDOWN = 1;
+int nvenc_initializations = 0, nvenc_cleanups = 0, nvenc_failures = 0;
+bool nvenc_device_available = true, nvenc_cleanup_succeeds = true, nvenc_produces_idr = true;
+std::function<void()> during_failed_init;
+namespace platf {
+struct encode_device_t { virtual ~encode_device_t() = default; };
+struct avcodec_encode_device_t: encode_device_t {};
+struct amf_encode_device_t: encode_device_t {};
+struct nvenc_encode_device_t: encode_device_t {
+  int colorspace = 0;
+  bool init_encoder(const config_t &, int) {
+    ++nvenc_initializations;
+    if (nvenc_failures == 0) return true;
+    --nvenc_failures;
+    if (during_failed_init) during_failed_init();
+    return false;
+  }
+  bool prepare_to_destroy() {
+    ++nvenc_cleanups;
+    return nvenc_cleanup_succeeds;
+  }
+};
+}
+struct encode_session_t {
+  virtual ~encode_session_t() = default;
+  int convert(platf::img_t &) { return 0; }
+  void request_idr_frame() {}
+};
+struct nvenc_encode_session_t: encode_session_t {
+  explicit nvenc_encode_session_t(std::unique_ptr<platf::nvenc_encode_device_t> device): device(std::move(device)) {}
+  std::unique_ptr<platf::nvenc_encode_device_t> device;
+};
+struct amf_encode_session_t: encode_session_t {};
+std::unique_ptr<encode_session_t> make_avcodec_encode_session(
+    platf::display_t *, const encoder_t &, const config_t &, int, int,
+    std::unique_ptr<platf::avcodec_encode_device_t>, std::optional<int>) { return {}; }
+std::unique_ptr<encode_session_t> make_amf_encode_session(
+    const config_t &, std::unique_ptr<platf::amf_encode_device_t>, std::chrono::steady_clock::time_point,
+    const initialization_cancel_t &, bool &, bool &, amf::lifecycle::initialization_failure_e &) { return {}; }
+struct legacy_bundle_t { std::unique_ptr<encode_session_t> session; };
+std::optional<legacy_bundle_t> make_legacy_amf_session_bounded(
+    const std::shared_ptr<platf::display_t> &, const config_t &, int, int, std::chrono::steady_clock::time_point,
+    const initialization_cancel_t &, bool &, bool &, std::optional<sunshine_colorspace_t>, std::nullptr_t, int) { return {}; }
+std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &, const encoder_t &, const config_t &) {
+  if (!nvenc_device_available) return {};
+  return std::make_unique<platf::nvenc_encode_device_t>();
+}
+void destroy_encode_session_bounded(std::unique_ptr<encode_session_t> &session, std::string_view) { session.reset(); }
+void destroy_legacy_amf_session_bounded(std::unique_ptr<encode_session_t> &, std::string_view) {}
+struct packet_raw_t { virtual ~packet_raw_t() = default; bool is_idr() const { return nvenc_produces_idr; } };
+struct packet_raw_avcodec: packet_raw_t { int av_packet; };
+using packet_t = std::unique_ptr<packet_raw_t>;
+constexpr int AV_CODEC_ID_H265 = 1, AV_CODEC_ID_H264 = 2;
+namespace cbs { bool validate_sps(int, int) { return true; } }
+int encode(int64_t, encode_session_t &, safe::mail_raw_t::queue_t<packet_t> &packets, void *,
+           std::optional<int>, std::optional<int>) {
+  packets->raise(std::make_unique<packet_raw_t>());
+  return 0;
+}
+''' + nvenc_validation + r'''
 namespace pyrowave::host {
 ''' + pyrowave_params + r'''
 struct encoder_t { virtual ~encoder_t() = default; };
@@ -567,8 +655,12 @@ auto make_encoder_impl(const session_params_t &params, const std::shared_ptr<pla
 ''' + pyrowave_probe + r'''
 }
 int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config,
-                    safe::signal_t *, int, bool &amf_retry, bool *amf_init_failed = nullptr) {
+                    safe::signal_t *shutdown, int flags, bool &amf_retry, bool *amf_init_failed = nullptr,
+                    const std::function<bool()> &capture_cancelled = {}) {
   validated_adapter = disp->adapter;
+  if (&encoder == &nvenc) {
+    return validate_nvenc_config(disp, encoder, config, shutdown, flags, amf_retry, amf_init_failed''' + nvenc_cancel_arg + r''');
+  }
   if (&encoder == &amdvce_experimental) {
     ++native_amf_attempts;
     validated_amf_codec = config.videoFormat;
@@ -597,9 +689,15 @@ formats_t reprobe_formats;
 encoder_t reprobed_encoder {&reprobe_formats};
 auto *chosen_encoder = &reprobed_encoder;
 int reprobed_adapter = 0;
-std::optional<int> probe_encoders_impl(safe::signal_t *, const probe_target_t *target) {
+std::function<void()> during_probe;
+bool probe_selects_nvenc = false;
+std::optional<int> probe_encoders_impl(safe::signal_t *, const probe_target_t *target,
+                                      const std::function<bool()> &can_publish = {}) {
   reprobed_adapter = target->required_adapter->low_part;
-  reprobed_encoder.native_adapter = reprobed_adapter;
+  if (auto hook = std::exchange(during_probe, {})) hook();
+  if (can_publish && !can_publish()) return std::nullopt;
+  chosen_encoder = probe_selects_nvenc ? &nvenc : &reprobed_encoder;
+  chosen_encoder->native_adapter = reprobed_adapter;
   return 0;
 }
 void wait_before_display_retry(std::size_t &failures) { ++failures; }
@@ -943,6 +1041,132 @@ int main() {
   const auto admit_rtsp = [] {
     return rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>());
   };
+  for (const bool stable : {false, true}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    owners["requested-output"] = nvidia;
+    display_device::source_adapters["requested-output"] = 7;
+    chosen_encoder = &reprobed_encoder;
+    reprobed_encoder.native_adapter = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true, {}, 0);
+    reprobed_adapter = 0;
+    platf::before_native_open = [&] { owners["requested-output"] = amd; };
+    if (!stable) during_probe = [&] { owners["requested-output"] = nvidia; };
+    run.start(5);
+    const auto expected = stable ? amd : nvidia;
+    check(reprobed_adapter == amd && run.disp && run.disp->adapter == expected &&
+          chosen_encoder->native_adapter == expected && admit_rtsp(),
+          stable ? "AdapterChangesDuringProbe publishes a stable AMD handoff" :
+                   "AdapterChangesDuringProbe keeps NVIDIA after a discarded AMD probe");
+    config::output_override.reset();
+    display_device::source_adapters.clear();
+  }
+
+  for (const bool sunshine : {true, false}) {
+    for (const std::string_view topology : {"stable", "recycled", "changed-before", "changed-during"}) {
+      run_t run(true);
+      const std::string gdi = R"(\\.\DISPLAY12)";
+      const auto &uuid = display_device::virtual_uuid;
+      display_device::active_devices[uuid] = gdi;
+      display_device::active_devices["clone-target"] = gdi;
+      VDISPLAY::sunshine_driver = sunshine;
+      run.display_names = {"panel", gdi};
+      owners["panel"] = amd;
+      owners[gdi] = nvidia;
+      platf::locked = true;
+      const auto lease = config::set_runtime_output_name_override_with_lease(gdi);
+      const bool deferred = config::runtime_output_override_is_deferred(lease);
+      auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
+      run.start();
+      check(deferred && run.disp && platf::opened_output == "panel" && !admit_rtsp(),
+            "DeferredClonedGdiOverride starts on the panel and blocks admission");
+      const auto replace_clone = [&] {
+        display_device::active_devices.erase("clone-target");
+        display_device::active_devices["replacement-target"] = gdi;
+      };
+      if (topology == "recycled") display_device::active_devices.erase(uuid);
+      if (topology == "changed-before") replace_clone();
+      if (topology == "changed-during") platf::before_native_open = replace_clone;
+      platf::locked = false;
+      check(config::reapply_on_unlock(), "DeferredClonedGdiOverride republishes on unlock");
+      run.display_names = {gdi, "panel"};
+      platf::native_attempts.clear();
+      run.recreate(5);
+      const bool opens = topology == "stable";
+      check(platf::native_attempts[gdi] == (opens || topology == "changed-during" ? 1 : 0) &&
+            (opens ? run.disp && run.disp->adapter == nvidia : !run.disp) && admit_rtsp() == opens,
+            opens ? "DeferredClonedGdiOverride opens a stable clone on unlock" :
+                    "DeferredClonedGdiOverride keeps admission blocked after a membership change");
+      platf::before_native_open = {};
+      config::set_runtime_output_name_override_impl(std::nullopt);
+      display_device::active_devices.erase(uuid);
+      display_device::active_devices.erase("clone-target");
+      display_device::active_devices.erase("replacement-target");
+      owners.erase(gdi);
+    }
+  }
+
+  for (const std::string_view outcome : {"healthy", "transient", "persistent", "unsupported", "no-device",
+                                        "unsafe-cleanup", "cancelled", "no-idr"}) {
+    run_t run(true);
+    run.display_names = {"panel", "requested-output"};
+    owners["panel"] = owners["requested-output"] = nvidia;
+    platf::locked = true;
+    const auto lease = config::set_runtime_output_name_override_with_lease("virtual-device");
+    auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0,
+                          config::runtime_output_override_is_deferred(lease));
+    run.start();
+    check(run.disp && platf::opened_output == "panel" && !admit_rtsp(),
+          "DeferredH264NvencInitRetry starts with pending admission");
+    platf::locked = false;
+    check(config::reapply_on_unlock(), "DeferredH264NvencInitRetry publishes the virtual output");
+    run.display_names = {"requested-output", "panel"};
+    probe_selects_nvenc = true;
+    nvenc_initializations = nvenc_cleanups = 0;
+    nvenc_failures = outcome == "persistent" ? 3 :
+                     outcome == "transient" || outcome == "cancelled" || outcome == "unsafe-cleanup" ? 1 : 0;
+    platf::codec_supported = outcome != "unsupported";
+    nvenc_device_available = outcome != "no-device";
+    nvenc_cleanup_succeeds = outcome != "unsafe-cleanup";
+    nvenc_produces_idr = outcome != "no-idr";
+    if (outcome == "cancelled") during_failed_init = [&] { client->stop(); };
+    const int expected_attempts = outcome == "transient" || outcome == "persistent" ? 2 :
+                                  outcome == "unsupported" || outcome == "no-device" ? 0 : 1;
+    const int expected_cleanups = std::min(nvenc_failures, expected_attempts);
+    run.recreate();
+    const bool opens = outcome == "healthy" || outcome == "transient";
+    check(nvenc_initializations == expected_attempts && nvenc_cleanups == expected_cleanups &&
+          (opens ? run.disp && platf::opened_output == "requested-output" : !admit_rtsp()) &&
+          admit_rtsp() == opens,
+          outcome == "transient" ? "DeferredH264NvencInitRetry recovers after a clean initialization failure" :
+          outcome == "persistent" ? "DeferredH264NvencInitRetry stops after two failed initializations" :
+                                   "DeferredH264NvencInitRetry honors success, cancellation and failure classification");
+    during_failed_init = {};
+    nvenc_device_available = nvenc_cleanup_succeeds = nvenc_produces_idr = platf::codec_supported = true;
+    probe_selects_nvenc = false;
+    config::set_runtime_output_name_override_impl(std::nullopt);
+  }
+
+  {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    display_device::source_adapters["panel"] = 7;
+    config::output_override = "virtual-device";
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    platf::native_attempts.clear();
+    run.recreate();
+    check(platf::native_attempts["panel"] == 1 && run.disp && platf::opened_output == "panel" &&
+          run.disp->adapter == nvidia, "ManualSwitchToIndependentIndirectDisplay opens the selected same-GPU source");
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel",
+          "ManualSwitchToIndependentIndirectDisplay retains the verified selection on reinit");
+    display_device::source_adapters.clear();
+    config::output_override.reset();
+  }
+
   for (const bool sunshine : {true, false}) {
     for (const std::string_view topology : {"stable", "recycled", "changed", "startup"}) {
       run_t run(true);

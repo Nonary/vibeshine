@@ -68,6 +68,7 @@
 #endif
 
 #ifdef _WIN32
+  #include "display_device.h"
   #include "platform/windows/hotkey_manager.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/rtx_hdr_runtime.h"
@@ -2555,6 +2556,7 @@ namespace config {
 #ifdef _WIN32
     std::optional<std::string> g_deferred_virtual_output_name_override;
     std::uint64_t g_deferred_virtual_output_override_lease {0};
+    std::optional<display_device::active_display_source_t> g_deferred_virtual_output_source;
     std::uint64_t g_runtime_output_recovery_lease {0};
 #endif
 
@@ -2998,6 +3000,9 @@ namespace config {
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+#ifdef _WIN32
+      g_deferred_virtual_output_source.reset();
+#endif
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3019,6 +3024,14 @@ namespace config {
         // Keep the identity from the same inventory that identified the virtual output.
         if (device_id) {
           output_name = std::move(device_id);
+        } else if (auto source = display_device::active_display_source_for_display_name(*output_name);
+                   source && source->device_ids.size() > 1 &&
+                   std::any_of(source->device_ids.begin(), source->device_ids.end(), [](const auto &member) {
+                     return VDISPLAY::is_virtual_display_output(member);
+                   })) {
+          // A cloned GDI name cannot be canonicalized to one target. Keep the
+          // source and its complete membership until this override is retired.
+          g_deferred_virtual_output_source = std::move(source);
         }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";
@@ -3185,6 +3198,9 @@ namespace config {
       g_deferred_virtual_output_override_lease = 0;
       cleared = true;
     }
+    if (cleared) {
+      g_deferred_virtual_output_source.reset();
+    }
 #endif
     return cleared;
   }
@@ -3226,6 +3242,11 @@ namespace config {
   bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease) {
     std::shared_lock lock(g_output_override_mutex);
     return g_deferred_virtual_output_name_override && g_deferred_virtual_output_override_lease == lease;
+  }
+
+  bool runtime_output_matches_deferred_source(const std::string &output_name, const display_device::active_display_source_t &source) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_runtime_output_name_override == output_name && g_deferred_virtual_output_source == source;
   }
 
   void request_runtime_output_recovery(runtime_output_override_lease_t lease) {

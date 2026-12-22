@@ -2955,7 +2955,7 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, const probe_target_t *target = nullptr);
+  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, const probe_target_t *target = nullptr, const std::function<bool()> &can_publish = {});
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -3208,7 +3208,8 @@ namespace video {
     safe::signal_t *shutdown,
     const encoder_t::codec_flags_t &probe_flags,
     bool &amf_retry,
-    bool *amf_init_failed = nullptr
+    bool *amf_init_failed = nullptr,
+    const std::function<bool()> &capture_cancelled = {}
   );
 
   pyrowave::host::session_params_t pyrowave_session_params(const config_t &config, const sunshine_colorspace_t &colorspace) {
@@ -3259,7 +3260,8 @@ namespace video {
     const encoder_t &capture_encoder,
     const config_t &config,
     safe::signal_t *shutdown,
-    bool amf_uses_legacy
+    bool amf_uses_legacy,
+    const std::function<bool()> &capture_cancelled
   ) {
     if (consumer_is_pyrowave(config)) {
   #ifdef SUNSHINE_ENABLE_PYROWAVE
@@ -3280,8 +3282,10 @@ namespace video {
     const auto validate = [&](const encoder_t &implementation, bool *amf_init_failed = nullptr) {
       const auto &codec = implementation.codec_from_config(config);
       bool amf_retry = false;
+      const bool retry_capture_nvenc = &implementation == &nvenc && config.videoFormat == 0;
       return candidate->is_codec_supported(codec.name, config) &&
-             validate_config(candidate, implementation, config, shutdown, codec.capability_flags(), amf_retry, amf_init_failed) >= 0;
+             validate_config(candidate, implementation, config, shutdown, codec.capability_flags(), amf_retry,
+                             amf_init_failed, retry_capture_nvenc ? capture_cancelled : std::function<bool()> {}) >= 0;
     };
     const bool allow_amf_fallback = &encoder == &amdvce_experimental && config::video.encoder.empty() &&
                                     legacy_amf_format_compatible(config);
@@ -3425,14 +3429,18 @@ namespace video {
       }
     };
 
-    const auto validate_capture_encoder = [&](const std::shared_ptr<platf::display_t> &candidate) {
+    const auto validate_capture_encoder = [&](const std::shared_ptr<platf::display_t> &candidate, bool startup_handoff = false) {
       const auto shutdown = mail::process_shutdown_event();
       return std::all_of(capture_ctxs.begin(), capture_ctxs.end(), [&](const auto &ctx) {
         if (!ctx.images->running()) {
           return true;
         }
+        std::function<bool()> capture_cancelled;
+        if (startup_handoff) {
+          capture_cancelled = [&] { return !capture_ctx_queue->running() || !ctx.images->running(); };
+        }
         return validate_capture_config(candidate, *capture_encoder, ctx.config, shutdown.get(),
-                                       ctx.amf_uses_legacy->load(std::memory_order_acquire));
+                                       ctx.amf_uses_legacy->load(std::memory_order_acquire), capture_cancelled);
       });
     };
 
@@ -3455,12 +3463,21 @@ namespace video {
         return false;
       }
       const auto adapter = adapter_id_from_luid(*owner.luid);
+      const auto previous = switched_adapter ? adapter_id_from_luid(*switched_adapter.luid) :
+                                               *producer_config.required_capture_adapter;
       std::optional<std::string> indirect_device_id;
       if (adapter != platf::adapter_id_t {source->adapter_high_part, source->adapter_low_part}) {
         // An indirect display's CCD source and DXGI render adapter have separate identities.
-        indirect_device_id = config::runtime_output_name_override();
-        if (!indirect_device_id || !source_has_device(source, *indirect_device_id) ||
-            !VDISPLAY::is_virtual_display_output(*indirect_device_id)) {
+        auto published = config::runtime_output_name_override();
+        if (published && source_has_device(source, *published)) {
+          if (!VDISPLAY::is_virtual_display_output(*published)) {
+            return false;
+          }
+          indirect_device_id = std::move(published);
+        } else if (adapter != previous ||
+                   std::any_of(source->device_ids.begin(), source->device_ids.end(), [](const auto &member) {
+                     return VDISPLAY::is_virtual_display_output(member);
+                   })) {
           return false;
         }
       }
@@ -3473,8 +3490,6 @@ namespace video {
         return false;
       }
 
-      const auto previous = switched_adapter ? adapter_id_from_luid(*switched_adapter.luid) :
-                                               *producer_config.required_capture_adapter;
       if ((adapter != previous || rebound_startup_adapter) && !validate_capture_encoder(candidate)) {
         BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
         return false;
@@ -3498,6 +3513,16 @@ namespace video {
       return true;
     };
 
+    const auto startup_capture_source = [&](const std::string &output, const std::string &published_output) {
+      auto source = display_device::active_display_source_for_display_name(output);
+      if (source_has_device(source, published_output) ||
+          (source && boost::iequals(output, published_output) &&
+           config::runtime_output_matches_deferred_source(published_output, *source))) {
+        return source;
+      }
+      return std::optional<display_device::active_display_source_t> {};
+    };
+
     const auto revalidate_startup_adapter = [&](const std::string &output, const std::string &device_id)
       -> std::optional<display_device::active_display_source_t> {
       if (!producer_config.capture_adapter_hint_lease ||
@@ -3507,7 +3532,7 @@ namespace video {
       }
       // Only reconsider the verified startup GPU for the session's published
       // virtual device. An arbitrary fallback display cannot change it.
-      auto source = capture_source_for_device(output, device_id);
+      auto source = startup_capture_source(output, device_id);
       if (!source) {
         return std::nullopt;
       }
@@ -3535,9 +3560,16 @@ namespace video {
         .adapter_identity = {adapter_cache_identity(adapter), "virtual-output-owner", true},
       };
       const auto shutdown = mail::process_shutdown_event();
-      if (probe_encoders_impl(shutdown.get(), &target).value_or(-1) != 0 ||
-          display_device::active_display_source_for_display_name(output) != source ||
-          !matches_device_id(config::runtime_output_name_override(), device_id)) {
+      const auto can_publish = [&] {
+        if (!capture_adapter_handoff_pending(producer_config.capture_adapter_hint_lease) ||
+            !matches_device_id(config::runtime_output_name_override(), device_id) ||
+            startup_capture_source(output, device_id) != source) {
+          return false;
+        }
+        const auto current_owner = platf::resolve_output_adapter(output);
+        return current_owner && adapter_id_from_luid(*current_owner.luid) == adapter;
+      };
+      if (probe_encoders_impl(shutdown.get(), &target, can_publish).value_or(-1) != 0) {
         return std::nullopt;
       }
       capture_encoder = chosen_encoder;
@@ -3556,13 +3588,13 @@ namespace video {
       const std::optional<std::string> &device_id
     ) {
       return disp->capture_adapter_id() == producer_config.required_capture_adapter &&
-             display_device::active_display_source_for_display_name(output) == source &&
-             config::runtime_output_name_override() == device_id;
+             config::runtime_output_name_override() == device_id &&
+             startup_capture_source(output, *device_id) == source;
     };
 
     const auto validate_opened_adapter = [&]() {
       if (rebound_startup_adapter) {
-        if (!switched_source && !validate_capture_encoder(disp)) {
+        if (!switched_source && !validate_capture_encoder(disp, true)) {
           BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
           return false;
         }
@@ -5136,9 +5168,17 @@ namespace video {
     return session;
   }
 
-  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(const config_t &client_config, std::unique_ptr<platf::nvenc_encode_device_t> encode_device) {
+  std::unique_ptr<nvenc_encode_session_t> make_nvenc_encode_session(
+    const config_t &client_config,
+    std::unique_ptr<platf::nvenc_encode_device_t> encode_device,
+    bool *clean_init_failure
+  ) {
     if (!encode_device->init_encoder(client_config, encode_device->colorspace)) {
-      if (!encode_device->prepare_to_destroy()) {
+      if (encode_device->prepare_to_destroy()) {
+        if (clean_init_failure) {
+          *clean_init_failure = true;
+        }
+      } else {
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
         native_nvenc_runtime_quarantined.store(true, std::memory_order_release);
 #endif
@@ -5348,7 +5388,8 @@ namespace video {
     bool *operation_cancelled_out = nullptr,
     bool *gate_contended_out = nullptr,
     amf::lifecycle::initialization_failure_e *failure_out = nullptr,
-    std::optional<encoder_t::codec_flags_t> probe_flags = std::nullopt) {
+    std::optional<encoder_t::codec_flags_t> probe_flags = std::nullopt,
+    bool *nvenc_clean_init_failure = nullptr) {
     if (!cancelled) cancelled = []() { return false; };
     if (operation_cancelled_out) *operation_cancelled_out = false;
     if (gate_contended_out) *gate_contended_out = false;
@@ -5359,7 +5400,7 @@ namespace video {
       return make_avcodec_encode_session(disp, encoder, config, width, height, std::move(avcodec_encode_device), probe_flags);
     } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
       auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
-      return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
+      return make_nvenc_encode_session(config, std::move(nvenc_encode_device), nvenc_clean_init_failure);
     } else if (dynamic_cast<platf::amf_encode_device_t *>(encode_device.get())) {
       auto amf_encode_device = boost::dynamic_pointer_cast<platf::amf_encode_device_t>(std::move(encode_device));
       amf::lifecycle::initialization_failure_e failure;
@@ -7493,9 +7534,16 @@ namespace video {
     safe::signal_t *shutdown,
     const encoder_t::codec_flags_t &probe_flags,
     [[maybe_unused]] bool &amf_retry,
-    [[maybe_unused]] bool *amf_init_failed
+    [[maybe_unused]] bool *amf_init_failed,
+    const std::function<bool()> &capture_cancelled
   ) {
-    const int max_attempts = config.videoFormat >= 1 ? 3 : 1;  // HEVC/AV1 can fail transiently during probing
+    // Only H.264 NVENC capture handoffs supply a cancellation callback and
+    // get a second attempt after clean initialization failure.
+    const bool retry_capture_init = static_cast<bool>(capture_cancelled);
+    const int max_attempts = config.videoFormat >= 1 ? 3 : (retry_capture_init ? 2 : 1);
+    const auto cancelled = [&] {
+      return (shutdown && shutdown->peek()) || (capture_cancelled && capture_cancelled());
+    };
     // The tight submission/wall-clock bounds exist for AMF drivers that stall in
     // INPUT_FULL; probing for every other encoder keeps the pre-existing limits
     // so this AMD-only change cannot alter NVENC/QSV/software negotiation.
@@ -7527,9 +7575,10 @@ namespace video {
     }
 #endif
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
-      if (shutdown && shutdown->peek()) {
+      if (cancelled()) {
         return -1;
       }
+      bool nvenc_clean_init_failure = false;
       auto validate_once = [&]() -> util::optional_t<int> {
         std::unique_ptr<encode_session_t> session;
 #ifdef _WIN32
@@ -7548,11 +7597,12 @@ namespace video {
 #endif
         {
           auto encode_device = make_encode_device(*disp, encoder, config);
-          if (encode_device && !(shutdown && shutdown->peek())) {
+          if (encode_device && !cancelled()) {
             amf::lifecycle::initialization_failure_e failure = amf::lifecycle::initialization_failure_e::device_or_capture;
             session = make_encode_session(
               disp.get(), encoder, config, disp->width, disp->height,
-              std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags);
+              std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags,
+              retry_capture_init ? &nvenc_clean_init_failure : nullptr);
 #ifdef _WIN32
             if (&encoder == &amdvce_experimental) {
               const bool initialization_failed = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
@@ -7587,7 +7637,7 @@ namespace video {
           destroy_encode_session_bounded(session, "probe"sv);
         });
 
-        if (shutdown && shutdown->peek()) {
+        if (cancelled()) {
           return util::false_v<util::optional_t<int>>;
         }
 
@@ -7615,7 +7665,7 @@ namespace video {
         // HEVC/AV1 retries below, keeping the complete validation below one watchdog
         // interval while still leaving ample time for a cold hardware encoder.
         for (int probe_attempts = 0; !packets->peek(); ++probe_attempts) {
-          if (shutdown && shutdown->peek()) {
+          if (cancelled()) {
             return util::false_v<util::optional_t<int>>;
           }
           const auto now = std::chrono::steady_clock::now();
@@ -7665,7 +7715,7 @@ namespace video {
       };
 
       auto result = validate_once();
-      if (shutdown && shutdown->peek()) {
+      if (cancelled()) {
         return -1;
       }
 #ifdef _WIN32
@@ -7683,7 +7733,10 @@ namespace video {
         return *result;
       }
 
-      if (attempt < max_attempts && (!amf_probe || std::chrono::steady_clock::now() < probe_deadline)) {
+      if (retry_capture_init && !nvenc_clean_init_failure) {
+        break;
+      }
+      if (attempt < max_attempts && (!(amf_probe || retry_capture_init) || std::chrono::steady_clock::now() < probe_deadline)) {
         BOOST_LOG(debug) << "Encoder probe: failed to validate "sv << codec_name << " config (attempt "sv
                          << attempt << "/" << max_attempts << "), retrying."sv;
         std::this_thread::sleep_for(std::chrono::milliseconds {50});
@@ -8059,7 +8112,11 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, const probe_target_t *target) {
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    const probe_target_t *target,
+    const std::function<bool()> &can_publish
+  ) {
     const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
     if (shutdown) {
@@ -8077,14 +8134,14 @@ namespace video {
     }
     const auto &required_adapter = probe_target.required_adapter;
     const auto cache_key = build_probe_cache_key(&probe_target);
-    if (!shutdown) {
+    if (!shutdown && !can_publish) {
       mark_probe_attempted(cache_key);
     }
     // Attempt ownership is frozen with the target selected at probe start.
     // A topology/configuration change during validation must remain unattempted
     // under its new key so the next request can probe it immediately.
     auto final_attempt_key_guard = util::fail_guard([&]() {
-      if (cancelled()) {
+      if (cancelled() || can_publish) {
         return;
       }
       try {
@@ -8093,6 +8150,12 @@ namespace video {
         BOOST_LOG(warning) << "Unable to record the final encoder probe adapter key.";
       }
     });
+    const auto record_probe_failure = [&] {
+      // A speculative handoff must preserve the previous successful cache entry.
+      if (!can_publish) {
+        update_probe_cache(cache_key, false, false, false, false, false, false);
+      }
+    };
 #ifdef _WIN32
     {
       const auto adapter_resolution = platf::resolve_adapter(
@@ -8126,6 +8189,9 @@ namespace video {
     const bool wants_av1_hdr = config::video.av1_mode == 3 || av1_mode_auto;
 
     if (probe_cache_matches(cache_key, wants_hdr, wants_hevc, wants_hevc_hdr, wants_av1, wants_av1_hdr)) {
+      if (can_publish && (!can_publish() || cancelled())) {
+        return std::nullopt;
+      }
       BOOST_LOG(debug) << "Encoder probe skipped (cached success).";
       return 0;
     }
@@ -8135,7 +8201,7 @@ namespace video {
     }
     if (!allow_encoder_probing()) {
       // Error already logged
-      update_probe_cache(cache_key, false, false, false, false, false, false);
+      record_probe_failure();
       return -1;
     }
     const auto previous_encoder = chosen_encoder;
@@ -8182,7 +8248,7 @@ namespace video {
         encoder, expect_failure, adapter, observed_adapter, probe_target.display_name,
         hevc_mode, av1_mode, shutdown, flags, amf_retry
       );
-      if (!shutdown) {
+      if (!shutdown && !can_publish) {
         flags.publish(encoder);
 #ifdef _WIN32
         native_amf_probe_retry_allowed.store(amf_retry, std::memory_order_release);
@@ -8350,7 +8416,7 @@ namespace video {
       if (cancelled()) {
         return std::nullopt;
       }
-      update_probe_cache(cache_key, false, false, false, false, false, false);
+      record_probe_failure();
       return -1;
     }
 
@@ -8478,7 +8544,7 @@ namespace video {
         if (cancelled()) {
           return std::nullopt;
         }
-        update_probe_cache(cache_key, false, false, false, false, false, false);
+        record_probe_failure();
         return -1;
       }
       successful_cache_key.adapter_identity = "unresolved-actual-probe-adapter";
@@ -8496,10 +8562,15 @@ namespace video {
       .pyrowave_mode = pyrowave_mode,
       .yuv444_for_codec = yuv444_for_codec,
     };
-    if (cancelled()) {
+    // Validate the caller's binding while the probe still owns its tentative
+    // result. A stale handoff must not change flags, modes or encoder selection.
+    if ((can_publish && !can_publish()) || cancelled()) {
       return std::nullopt;
     }
-    if (shutdown) {
+    if (can_publish) {
+      mark_probe_attempted(cache_key);
+    }
+    if (shutdown || can_publish) {
       for (const auto &[candidate, candidate_flags] : probe_flags) {
         candidate_flags.publish(*candidate);
       }
