@@ -3016,22 +3016,19 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      std::optional<std::string> device_id;
+      std::set<std::string> device_ids;
       if (!output_name->empty() && platf::is_lock_screen_active() &&
           (VDISPLAY::is_virtual_display_selection(*output_name) ||
-           VDISPLAY::is_virtual_display_output(*output_name, &device_id)) &&
+           VDISPLAY::is_virtual_display_output(*output_name, &device_ids)) &&
           VDISPLAY::has_active_physical_display()) {
         // Keep the identity from the same inventory that identified the virtual output.
-        if (device_id) {
-          output_name = std::move(device_id);
-        } else if (auto source = display_device::active_display_source_for_display_name(*output_name);
-                   source && source->device_ids.size() > 1 &&
-                   std::any_of(source->device_ids.begin(), source->device_ids.end(), [](const auto &member) {
-                     return VDISPLAY::is_virtual_display_output(member);
-                   })) {
-          // A cloned GDI name cannot be canonicalized to one target. Keep the
-          // source and its complete membership until this override is retired.
-          g_deferred_virtual_output_source = std::move(source);
+        if (device_ids.size() == 1) {
+          output_name = *device_ids.begin();
+        } else if (device_ids.size() > 1) {
+          auto source = display_device::active_display_source_for_display_name(*output_name);
+          if (source && source->device_ids == device_ids) {
+            g_deferred_virtual_output_source = std::move(source);
+          }
         }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";

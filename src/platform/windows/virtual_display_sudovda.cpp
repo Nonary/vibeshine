@@ -5117,7 +5117,7 @@ namespace VDISPLAY_SUDOVDA {
     return std::nullopt;
   }
 
-  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::optional<std::string> *device_id = nullptr) {
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr) {
     if (output_identifier.empty()) return std::nullopt;
     const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
     if (!devices) {
@@ -5134,8 +5134,15 @@ namespace VDISPLAY_SUDOVDA {
       if (!matches_output(device)) continue;
       matched = true;
       if (is_virtual_display_device(device)) {
-        if (device_id && !device.m_device_id.empty() && std::count_if(devices->begin(), devices->end(), matches_output) == 1) {
-          *device_id = device.m_device_id;
+        if (device_ids) {
+          std::set<std::string> members;
+          for (const auto &member : *devices) {
+            if (matches_output(member) &&
+                (member.m_device_id.empty() || !members.insert(member.m_device_id).second)) {
+              return true;
+            }
+          }
+          *device_ids = std::move(members);
         }
         return true;
       }

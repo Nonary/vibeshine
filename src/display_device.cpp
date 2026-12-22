@@ -614,35 +614,40 @@ namespace display_device {
     try {
       DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
       WinApiLayer api;
-      auto topology = api.queryDisplayConfig(QueryType::Active);
-      if (!topology || topology->m_paths.empty()) {
-        topology = api.queryDisplayConfig(QueryType::Active);
-        if (!topology) {
-          return std::nullopt;
-        }
-      }
-      std::optional<active_display_source_t> source;
-      for (const auto &path : topology->m_paths) {
-        const auto name = api.getDisplayName(path);
-        if (name.empty()) {
-          return std::nullopt;
-        }
-        if (!boost::iequals(name, display_name)) {
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto topology = api.queryDisplayConfig(QueryType::Active);
+        if (!topology || topology->m_paths.empty()) {
           continue;
         }
-        const auto &info = path.sourceInfo;
-        if (!source) {
-          source = active_display_source_t {info.adapterId.HighPart, info.adapterId.LowPart, info.id, {}};
-        } else if (source->adapter_high_part != info.adapterId.HighPart ||
-                   source->adapter_low_part != info.adapterId.LowPart || source->source_id != info.id) {
-          return std::nullopt;
+        std::optional<active_display_source_t> source;
+        bool complete = true;
+        for (const auto &path : topology->m_paths) {
+          const auto name = api.getDisplayName(path);
+          if (name.empty()) {
+            // A missing name may hide a clone member. Retry the whole snapshot.
+            complete = false;
+            break;
+          }
+          if (!boost::iequals(name, display_name)) {
+            continue;
+          }
+          const auto &info = path.sourceInfo;
+          if (!source) {
+            source = active_display_source_t {info.adapterId.HighPart, info.adapterId.LowPart, info.id, {}};
+          } else if (source->adapter_high_part != info.adapterId.HighPart ||
+                     source->adapter_low_part != info.adapterId.LowPart || source->source_id != info.id) {
+            return std::nullopt;
+          }
+          auto device_id = api.getDeviceId(path);
+          if (device_id.empty() || !source->device_ids.insert(std::move(device_id)).second) {
+            return std::nullopt;
+          }
         }
-        auto device_id = api.getDeviceId(path);
-        if (device_id.empty() || !source->device_ids.insert(std::move(device_id)).second) {
-          return std::nullopt;
+        if (complete) {
+          return source;
         }
       }
-      return source;
+      return std::nullopt;
     } catch (...) {
       return std::nullopt;
     }

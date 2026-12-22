@@ -2790,7 +2790,7 @@ namespace video {
     &software
   };
 
-  static encoder_t *chosen_encoder;
+  static std::atomic<encoder_t *> chosen_encoder {nullptr};
 #ifdef _WIN32
   // A transient native initialization failure during startup probing does not
   // permanently opt later streams out of the preferred implementation.
@@ -3481,9 +3481,17 @@ namespace video {
             return false;
           }
           indirect_device_id = std::move(published);
-        } else if (!is_independent_source(*source) ||
-                   (adapter != previous && (!config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()))) {
-          return false;
+        } else {
+          if (adapter != previous && (!config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty())) {
+            return false;
+          }
+          if (!is_independent_source(*source)) {
+            // Only a manual switch on the current GPU may select an unowned permanent target.
+            if (expected_device_id || adapter != previous || source->device_ids.size() != 1 ||
+                !VDISPLAY::is_permanent_sunshine_display(*source->device_ids.begin())) {
+              return false;
+            }
+          }
         }
       }
       auto switch_config = producer_config;
@@ -6652,7 +6660,7 @@ namespace video {
     std::uint64_t &switch_display_generation,
     std::optional<std::string> &pending_switch_output
   ) {
-    const auto *enc_ptr = chosen_encoder;
+    const encoder_t *enc_ptr = chosen_encoder;
     if (!enc_ptr) {
       BOOST_LOG(error) << "No encoder available for sync encoding"sv;
       return encode_e::error;
@@ -7305,7 +7313,11 @@ namespace video {
         continue;
       }
 
-      const auto *enc_ptr = chosen_encoder;
+      // The private black producer can outlive a shared display adapter handoff.
+      const encoder_t *enc_ptr = source_ctx.encoder_p;
+      if (config.capture_source != capture_source_e::synthetic_black) {
+        enc_ptr = chosen_encoder;
+      }
       if (!enc_ptr) {
         BOOST_LOG(error) << "No encoder available for async capture"sv;
         return;
@@ -7527,7 +7539,7 @@ namespace video {
       if (ticket) ticket->cancel();
     });
     // Snapshot the encoder pointer to avoid races with concurrent probe_encoders() calls
-    auto *encoder = chosen_encoder;
+    const encoder_t *encoder = chosen_encoder;
     if (!encoder) {
       BOOST_LOG(error) << "No encoder available for capture"sv;
       return;
@@ -8252,7 +8264,7 @@ namespace video {
       record_probe_failure();
       return -1;
     }
-    const auto previous_encoder = chosen_encoder;
+    encoder_t *const previous_encoder = chosen_encoder;
     int hevc_mode = config::video.hevc_mode;
     int av1_mode = config::video.av1_mode;
 #ifdef __linux__

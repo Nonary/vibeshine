@@ -4664,8 +4664,8 @@ namespace nvhttp {
   void cancel(resp_https_t response, req_https_t request);
 
 #ifdef _WIN32
-  static bool reject_pending_capture_adapter_handoff(pt::ptree &tree) {
-    if (!video::capture_adapter_handoff_pending()) {
+  static bool reject_pending_capture_adapter_handoff(pt::ptree &tree, remote_session::role_e role = remote_session::role_e::game) {
+    if (role == remote_session::role_e::input || !video::capture_adapter_handoff_pending()) {
       return false;
     }
     tree.put("root.resume", 0);
@@ -4928,8 +4928,9 @@ namespace nvhttp {
         tree.put("root.gamesession", 0);
         return;
       }
+      const auto role = synthetic_control == remote_session::control_e::input ? remote_session::role_e::input : remote_session::role_e::monitor;
 #ifdef _WIN32
-      if (reject_pending_capture_adapter_handoff(tree)) return;
+      if (reject_pending_capture_adapter_handoff(tree, role)) return;
 #endif
       if (synthetic_control == remote_session::control_e::resume ||
           synthetic_control == remote_session::control_e::running_game) {
@@ -5126,7 +5127,7 @@ namespace nvhttp {
         return;
       }
       launch_session->role_generation = launch_session->id;
-      launch_session->role = synthetic_control == remote_session::control_e::input ? remote_session::role_e::input : remote_session::role_e::monitor;
+      launch_session->role = role;
       if (monitor_profile) launch_session->monitor_profile_uuid = monitor_profile->uuid;
       launch_session->new_monitor_display = new_monitor_display;
       launch_session->host_audio = remote_session::uses_host_audio(launch_session->role);

@@ -316,6 +316,7 @@ classifier_program = r'''
 #include <algorithm>
 #include <cassert>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 namespace display_device {

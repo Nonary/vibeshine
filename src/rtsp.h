@@ -57,6 +57,7 @@ namespace rtsp_stream {
 
     uint32_t id;
     remote_session::role_e role {remote_session::role_e::game};
+    bool input_h264_only = false;
     std::uint64_t role_generation {};
     // Pending launch only, protected by the stream lifecycle mutex. Once a
     // monitor stream is published its join path owns transport-loss handling.

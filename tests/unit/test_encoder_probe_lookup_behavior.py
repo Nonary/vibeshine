@@ -56,6 +56,7 @@ prefix = r'''
 #include <thread>
 #include <utility>
 #include "src/power_action.h"
+#include "src/pyrowave_protocol.h"
 #include "src/thread_safe.h"
 #include "src/video_encoder_probe_policy.h"
 #ifndef _WIN32
@@ -342,8 +343,14 @@ runtime_output_override_lease_t g_deferred_virtual_output_override_lease;
 ''' + (definition('bool runtime_output_override_is_deferred(', config_source)
        if 'bool runtime_output_override_is_deferred(' in config_source else '') + r'''
 }
+namespace remote_session {
+enum class role_e { game, input, monitor };
+enum class control_e { input, monitor };
+}
 namespace rtsp_stream {
 struct launch_session_t {
+  remote_session::role_e role = remote_session::role_e::game;
+  bool input_h264_only = false;
   bool virtual_display = false, virtual_display_failed = false;
   std::string virtual_display_device_id, unique_id;
   std::optional<int> virtual_display_ready_since;
@@ -363,7 +370,10 @@ static bool create_virtual_display;
 static bool defer_virtual_display;
 static std::function<void()> video_worker;
 namespace video {
+int active_hevc_mode = 1, active_pyrowave_mode = 1;
 int active_av1_mode = 1;
+bool last_encoder_probe_supported_ref_frames_invalidation = false;
+struct config_t { int videoFormat = 0, dynamicRange = 0, chromaSamplingType = 0; };
 struct capture_config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter;
   std::string required_capture_adapter_pnp_id;
@@ -1009,9 +1019,33 @@ static void check_deferred_panel() {
   }
 }
 
-static bool describe_offers_av1() {
+''' + definition('static void describe_video_formats(', rtsp).replace(
+    'const launch_session_t &', 'const rtsp_stream::launch_session_t &') + '\n' + definition(
+    'static bool accepts_handoff_video_format(', rtsp).replace(
+    'const launch_session_t &', 'const rtsp_stream::launch_session_t &') + r'''
+namespace pt {
+struct ptree {
+  int status = 200;
+  void put(std::string_view field, int value) {
+    if (field == "root.<xmlattr>.status_code") status = value;
+  }
+  void put(std::string_view, std::string_view) {}
+};
+}
+''' + definition('static bool reject_pending_capture_adapter_handoff(', nvhttp) + r'''
+static int synthetic_launch_status(remote_session::control_e synthetic_control) {
+  pt::ptree tree;
+''' + nvhttp[nvhttp.index('      const auto role = synthetic_control == remote_session::control_e::input'):
+            nvhttp.index('      if (synthetic_control == remote_session::control_e::resume ||',
+                         nvhttp.index('      const auto role = synthetic_control == remote_session::control_e::input'))].replace(
+    'if (reject_pending_capture_adapter_handoff(tree, role)) return;',
+    'if (reject_pending_capture_adapter_handoff(tree, role)) return tree.status;') + r'''
+  return tree.status;
+}
+
+static bool describe_offers_av1(const rtsp_stream::launch_session_t &session = {}) {
   std::stringstream ss;
-''' + definition('if (video::active_av1_mode != 1)', rtsp) + r'''
+  describe_video_formats(ss, session);
   return ss.str().find("AV1/90000") != std::string::npos;
 }
 
@@ -1039,6 +1073,36 @@ static void check_rtsp_offer_during_handoff() {
   assert(can_describe());
 }
 
+static void check_input_during_locked_fallback() {
+  hybrid_setup(false);
+  create_virtual_display = defer_virtual_display = true;
+  platf::mapped.luid = nvidia;
+  cache_gpu(nvidia);
+  video::active_av1_mode = 2;
+  assert(!web_start({"h264", false}, false));
+  video::on_capture = [&](const auto &capture_config) {
+    assert(capture_config.deferred_virtual_capture);
+    video::confirm_capture_adapter(capture_config, {adapter_id_from_luid(nvidia)});
+    std::lock_guard gate(stream_lifecycle_mutex());
+    auto input = std::make_shared<rtsp_stream::launch_session_t>();
+    input->role = remote_session::role_e::input;
+    assert(rtsp_stream::launch_session_raise(input) &&
+           "Remote Input must be admitted while the physical fallback is streaming");
+    assert(synthetic_launch_status(remote_session::control_e::input) == 200);
+    assert(synthetic_launch_status(remote_session::control_e::monitor) == 503);
+    assert(input->input_h264_only && !describe_offers_av1(*input));
+    assert(accepts_handoff_video_format(*input, {}));
+    assert(!accepts_handoff_video_format(*input, {.videoFormat = 2}));
+    assert(!accepts_handoff_video_format(*input, {.dynamicRange = 1}));
+    assert(!accepts_handoff_video_format(*input, {.chromaSamplingType = 1}));
+    assert(!rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>()));
+  };
+  finish_video();
+  auto input = std::make_shared<rtsp_stream::launch_session_t>();
+  input->role = remote_session::role_e::input;
+  assert(rtsp_stream::launch_session_raise(input) && describe_offers_av1(*input));
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view name = argv[1];
@@ -1053,7 +1117,10 @@ int main(int argc, char **argv) {
   else if (name == "binding") check_persistent_binding();
   else if (name == "observed") check_observed_binding();
   else if (name == "deferred") check_deferred_panel();
-  else if (name == "rtsp-offer") check_rtsp_offer_during_handoff();
+  else if (name == "rtsp-offer") {
+    check_rtsp_offer_during_handoff();
+    check_input_during_locked_fallback();
+  }
   else assert(false && "Unknown scenario");
 }
 '''

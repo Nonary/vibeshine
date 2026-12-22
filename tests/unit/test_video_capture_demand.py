@@ -142,13 +142,42 @@ def fixture(root):
             backend, 'bool equals_ci(const std::string &lhs, const std::string &rhs)') + r'''
 bool is_virtual_display_device(const display_device::device_t &device) { return device.managed; }
 ''' + block(backend, 'std::optional<bool> classify_virtual_display_output(') + '\n' + block(
-            backend, 'bool is_virtual_display_output(const std::string &output_identifier) {') + '\n}\n'
+            backend, 'bool is_virtual_display_output(const std::string &output_identifier) {') + '\n'
+        if driver == 'sunshine':
+            driver_test += r'''
+struct transport_t { bool valid() const { return true; } };
+auto control_transport_snapshot() { return std::make_shared<transport_t>(); }
+std::optional<std::string> monitor_container_id_from_device_path(const std::string &path) {
+  return path.empty() ? std::nullopt : std::optional(path);
+}
+bool IsEqualGUID(const std::string &left, const std::string &right) { return left == right; }
+namespace sunshine_driver {
+constexpr unsigned kDisplayStateKindPermanent = 1, kMaxDisplayStateEntries = 2;
+std::string to_windows_guid(const std::string &id) { return id; }
+struct ControlClient {
+  explicit ControlClient(const transport_t &) {}
+  struct result_t {
+    bool ok() const { return true; }
+    struct {
+      unsigned entry_count = 2;
+      struct { unsigned kind; std::string container_id; } entries[2] {
+        {kDisplayStateKindPermanent, "permanent-device"}, {2, display_device::virtual_uuid}
+      };
+    } value;
+  };
+  result_t query_display_state() { return {}; }
+};
+}
+''' + block(backend, 'bool is_permanent_display(') + '\n'
+        driver_test += '}\n'
     facade = (root / 'src/platform/windows/virtual_display.cpp').read_text()
     driver_test += 'namespace VDISPLAY {\nbool sunshine_driver = true;\n'
     driver_test += 'bool use_sunshine_driver() { return sunshine_driver; }\n'
-    driver_test += 'bool is_virtual_display_output(const std::string &, std::optional<std::string> * = nullptr);\n'
+    driver_test += 'bool is_virtual_display_output(const std::string &, std::set<std::string> * = nullptr);\n'
     driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
                          'bool is_virtual_display_output(const std::string &output_identifier') + '\n'
+    driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
+                         'bool is_permanent_sunshine_display(') + '\n'
     driver_test += 'struct tracked_target_t { std::string device_id; };\n'
     driver_test += 'std::vector<tracked_target_t> tracked_display_cleanup_targets() { return {}; }\n'
     driver_test += block(facade, 'std::optional<bool> is_any_managed_virtual_display_output(') + '\n'
@@ -224,6 +253,7 @@ AVRational framerateX100_to_rational(int value) {
 }
 #define BOOST_LOG(level) std::cerr
 namespace platf {
+const std::string &from_utf8(const std::string &value) { return value; }
 struct adapter_id_t {
   std::int32_t high_part;
   std::uint32_t low_part;
@@ -372,6 +402,7 @@ namespace dxgi { using display_base_t = display_t; }
 namespace display_device {
 std::map<std::string, std::string> active_devices {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
 std::map<std::string, int> source_adapters;
+int unrelated_name_failures = 0;
 std::optional<std::string> active_display_name_for_device_id(const std::string &device) {
   const auto found = active_devices.find(device);
   if (found == active_devices.end()) return std::nullopt;
@@ -384,12 +415,14 @@ struct device_t {
   std::string m_device_id, m_display_name, m_monitor_device_path, m_friendly_name;
   std::optional<int> m_edid;
   bool managed;
+  bool m_info = true;
 };
 const std::string virtual_uuid = "{abcdef01-1234-5678-abcd-123456789abc}";
 auto enumerate_devices() {
   std::vector<device_t> devices;
   for (const auto &[id, name] : active_devices) {
-    devices.push_back({id, name, "monitor", "display", 1, id == virtual_uuid || id == "virtual-device"});
+    devices.push_back({id, name, id, "display", 1,
+                       id == virtual_uuid || id == "virtual-device" || id == "permanent-device"});
   }
   return devices;
 }
@@ -422,7 +455,13 @@ struct WinApiLayer {
     }
     return topology;
   }
-  std::string getDisplayName(const active_path_t &path) { return path.name; }
+  std::string getDisplayName(const active_path_t &path) {
+    if (path.device_id == "virtual-device" && unrelated_name_failures > 0) {
+      --unrelated_name_failures;
+      return {};
+    }
+    return path.name;
+  }
   std::string getDeviceId(const active_path_t &path) { return path.device_id; }
 };
 struct WinDisplayDevice {
@@ -438,9 +477,12 @@ namespace platf::display_helper {
 struct Coordinator {
   static Coordinator &instance() { static Coordinator coordinator; return coordinator; }
   int enumerations = 0, fail_on_enumeration = 0;
+  std::function<void()> after_enumeration;
   std::optional<std::vector<display_device::device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
     if (++enumerations == fail_on_enumeration) return std::nullopt;
-    return display_device::enumerate_devices();
+    auto devices = display_device::enumerate_devices();
+    if (auto callback = std::exchange(after_enumeration, {})) callback();
+    return devices;
   }
 };
 }
@@ -536,8 +578,12 @@ struct {
 auto &encoder_probe_cache_state() { return probe_cache; }
 ''' + handoff + r'''
 namespace video { using ::capture_adapter_handoff_pending; }
+namespace remote_session { enum class role_e { game, input }; }
 namespace rtsp_stream {
-struct launch_session_t {};
+struct launch_session_t {
+  remote_session::role_e role = remote_session::role_e::game;
+  bool input_h264_only = false;
+};
 struct {
   bool session_raise(std::shared_ptr<launch_session_t>) { return true; }
 } server;
@@ -1069,7 +1115,8 @@ int main() {
   }
 
   for (const bool sunshine : {true, false}) {
-    for (const std::string_view topology : {"stable", "recycled", "changed-before", "changed-during"}) {
+    for (const std::string_view topology : {"stable", "classification-outage", "changed-between-snapshots",
+                                            "recycled", "changed-before", "changed-during"}) {
       run_t run(true);
       const std::string gdi = R"(\\.\DISPLAY12)";
       const auto &uuid = display_device::virtual_uuid;
@@ -1080,16 +1127,23 @@ int main() {
       owners["panel"] = amd;
       owners[gdi] = nvidia;
       platf::locked = true;
+      auto &coordinator = platf::display_helper::Coordinator::instance();
+      coordinator.enumerations = 0;
+      const auto replace_clone = [&] {
+        display_device::active_devices.erase("clone-target");
+        display_device::active_devices["replacement-target"] = gdi;
+      };
+      if (topology == "changed-between-snapshots") coordinator.after_enumeration = replace_clone;
+      // The initial inventory is healthy. A second lookup of the virtual
+      // member by device ID can be temporarily unavailable.
+      coordinator.fail_on_enumeration = topology == "classification-outage" ? 2 : 0;
       const auto lease = config::set_runtime_output_name_override_with_lease(gdi);
+      coordinator.fail_on_enumeration = 0;
       const bool deferred = config::runtime_output_override_is_deferred(lease);
       auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
       run.start();
       check(deferred && run.disp && platf::opened_output == "panel" && !admit_rtsp(),
             "DeferredClonedGdiOverride starts on the panel and blocks admission");
-      const auto replace_clone = [&] {
-        display_device::active_devices.erase("clone-target");
-        display_device::active_devices["replacement-target"] = gdi;
-      };
       if (topology == "recycled") display_device::active_devices.erase(uuid);
       if (topology == "changed-before") replace_clone();
       if (topology == "changed-during") platf::before_native_open = replace_clone;
@@ -1098,7 +1152,7 @@ int main() {
       run.display_names = {gdi, "panel"};
       platf::native_attempts.clear();
       run.recreate(5);
-      const bool opens = topology == "stable";
+      const bool opens = topology == "stable" || topology == "classification-outage";
       check(platf::native_attempts[gdi] == (opens || topology == "changed-during" ? 1 : 0) &&
             (opens ? run.disp && run.disp->adapter == nvidia : !run.disp) && admit_rtsp() == opens,
             opens ? "DeferredClonedGdiOverride opens a stable clone on unlock" :
@@ -1153,10 +1207,14 @@ int main() {
     config::set_runtime_output_name_override_impl(std::nullopt);
   }
 
-  for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "changed-source", "unpublished"}) {
+  for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "changed-source", "unpublished",
+                                         "unpublished-same-gpu",
+                                         "permanent", "permanent-changed"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
-    const int owner = outcome == "same-gpu" ? nvidia : second_nvidia;
+    const bool permanent = outcome.starts_with("permanent");
+    const bool unpublished = outcome.starts_with("unpublished");
+    const int owner = outcome == "same-gpu" || outcome == "unpublished-same-gpu" || permanent ? nvidia : second_nvidia;
     owners["requested-output"] = nvidia;
     owners["panel"] = owner;
     compatible_adapters = outcome == "incompatible" ? std::set<int> {} : std::set<int> {owner};
@@ -1164,24 +1222,33 @@ int main() {
     config::output_override = "virtual-device";
     auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
     run.start();
-    if (outcome == "unpublished") display_device::active_devices[display_device::virtual_uuid] = "panel";
-    if (outcome == "changed-source") platf::before_matching_native_open = [] {
+    if (unpublished) {
+      display_device::active_devices.erase("panel-device");
+      display_device::active_devices[display_device::virtual_uuid] = "panel";
+    }
+    if (permanent) {
+      display_device::active_devices.erase("panel-device");
+      display_device::active_devices["permanent-device"] = "panel";
+    }
+    if (outcome == "changed-source" || outcome == "permanent-changed") platf::before_matching_native_open = [] {
       display_device::active_devices["clone-target"] = "panel";
     };
     run.switch_display_event->raise(1);
     platf::native_attempts.clear();
     validated_adapter = 0;
     run.recreate();
-    const bool opens = outcome == "same-gpu" || outcome == "compatible";
+    const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent";
     const auto expected_output = opens ? "panel" : "requested-output";
-    check(platf::native_attempts["panel"] == (outcome == "unpublished" ? 0 : 1) &&
-          validated_adapter == (owner != nvidia && outcome != "unpublished" ? owner : 0) &&
+    check(platf::native_attempts["panel"] == (unpublished ? 0 : 1) &&
+          validated_adapter == (owner != nvidia && !unpublished ? owner : 0) &&
           run.disp && platf::opened_output == expected_output && run.disp->adapter == (opens ? owner : nvidia),
           "ManualSwitchToIndependentIndirectDisplay opens only a stable compatible source on either GPU");
     run.recreate();
     check(run.disp && platf::opened_output == expected_output,
           "ManualSwitchToIndependentIndirectDisplay retains the verified selection on reinit");
     platf::before_matching_native_open = {};
+    display_device::active_devices.erase("permanent-device");
+    display_device::active_devices["panel-device"] = "panel";
     display_device::active_devices.erase("clone-target");
     display_device::active_devices.erase(display_device::virtual_uuid);
     display_device::source_adapters.clear();
@@ -1519,7 +1586,8 @@ int main() {
             "software capture opens the intentionally selected monitor");
     }
   }
-  for (const auto condition : {"empty-before", "empty-after", "empty-twice", "ambiguous", "reassigned"}) {
+  for (const auto condition : {"empty-before", "empty-after", "empty-twice", "name-before", "name-after",
+                               "name-twice", "ambiguous", "reassigned"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
     owners["requested-output"] = owners["panel"] = nvidia;
@@ -1529,6 +1597,9 @@ int main() {
     if (mode == "empty-before") display_device::fail_next_reverse_lookup = true;
     if (mode == "empty-after") platf::before_native_open = [] { display_device::fail_next_reverse_lookup = true; };
     if (mode == "empty-twice") display_device::empty_reverse_lookups = 2;
+    if (mode == "name-before") display_device::unrelated_name_failures = 1;
+    if (mode == "name-after") platf::before_native_open = [] { display_device::unrelated_name_failures = 1; };
+    if (mode == "name-twice") display_device::unrelated_name_failures = 2;
     if (mode == "ambiguous") display_device::active_devices["another-panel"] = "panel";
     if (mode == "reassigned") platf::before_native_open = [] {
       display_device::active_devices.erase("panel-device");
@@ -1536,9 +1607,11 @@ int main() {
     };
     run.switch_display_event->raise(1);
     run.tick();
-    const bool transient = mode == "empty-before" || mode == "empty-after";
+    const bool transient = mode == "empty-before" || mode == "empty-after" ||
+                           mode == "name-before" || mode == "name-after";
     check(run.disp && platf::opened_output == (transient ? "panel" : "requested-output"), condition);
     display_device::empty_reverse_lookups = 0;
+    display_device::unrelated_name_failures = 0;
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
   }
