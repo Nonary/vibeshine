@@ -2814,6 +2814,7 @@ namespace config {
       std::mutex mutex;
       std::condition_variable wake;
       bool shutdown_requested {false};
+      bool rescan_requested {false};
       std::jthread worker;
 
       ~deferred_virtual_output_reapply_worker_t() {
@@ -2856,8 +2857,9 @@ namespace config {
     ) {
       std::unique_lock<std::mutex> lock(worker.mutex);
       worker.wake.wait_for(lock, delay, [&] {
-        return worker.shutdown_requested || stop_token.stop_requested();
+        return worker.rescan_requested || worker.shutdown_requested || stop_token.stop_requested();
       });
+      worker.rescan_requested = false;
       return worker.shutdown_requested || stop_token.stop_requested();
     }
 
@@ -2978,6 +2980,7 @@ namespace config {
             return;
           }
         }
+        worker.rescan_requested = true;
       }
       worker.wake.notify_all();
     }

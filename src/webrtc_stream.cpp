@@ -770,6 +770,9 @@ namespace webrtc_stream {
               }
 
               if (!cancelled() && mail::man) {
+                if (recovery_output_override_lease) {
+                  mail::man->event<std::string>(mail::recover_capture_display)->raise(recovery_session->virtual_display_device_id);
+                }
                 mail::man->event<int>(mail::switch_display)->raise(-1);
               }
               if (cancelled()) {

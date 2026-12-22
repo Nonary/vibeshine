@@ -81,7 +81,13 @@ def fixture(root):
     observe_frame = block(video, 'void observe_recovery_capture_frame(').replace(
         'return device.m_device_id; }', 'return device.m_device_id; }, recovery_time')
     handoff = '\n'.join(block(video, marker) for marker in (
-        'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter('))
+        'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter(')).replace(
+            '> lease)', '> lease = std::nullopt)', 1)
+    rtsp_admission = block((root / 'src/rtsp.cpp').read_text(), 'bool launch_session_raise(')
+    webrtc_source = (root / 'src/webrtc_stream.cpp').read_text()
+    recovery_callback = block(webrtc_source, 'recovery_params.on_recovery_success = ')
+    recovery_publication = block(recovery_callback, 'if (result.device_id && !result.device_id->empty())')
+    recovery_restart = block(recovery_callback, 'if (!cancelled() && mail::man)')
     switch_helper = helpers.get('try_hardware_display_switch', '')
     shared_helpers = '\n'.join(helpers.values()) if 'apply_pending_display_switch' in helpers else ''
     switch_policy = capture[capture.index('const auto manual_switch_selection'):capture.index('// Get all the monitor names')]
@@ -94,6 +100,10 @@ def fixture(root):
     device_lookup = (block(display_device, 'std::optional<std::string> active_device_id_for_display_name(')
                      if 'active_device_id_for_display_name(' in display_device else '')
     config_source = (root / 'src/config.cpp').read_text()
+    reapply_worker = config_source[config_source.index('    struct deferred_virtual_output_reapply_worker_t'):
+                                   config_source.index('\n#endif\n\n    std::uint64_t set_runtime_output_name_override_impl(')]
+    reapply_worker = reapply_worker.replace('std::condition_variable wake;', 'reapply_wake_t wake;').replace(
+        'void schedule_deferred_virtual_output_reapply()', 'void schedule_reapply_worker()')
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
         'bool runtime_output_override_is_deferred(') if marker in config_source)
@@ -154,11 +164,14 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
 #include <atomic>
 #include <boost/algorithm/string/predicate.hpp>
 #include <cmath>
+#include <condition_variable>
 #include <iostream>
 #include <future>
 #include <map>
+#include <semaphore>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -228,7 +241,7 @@ namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
 struct LUID { int LowPart, HighPart; };
-bool locked = false;
+std::atomic_bool locked = false;
 bool is_lock_screen_active() { return locked; }
 bool adapter_luid_equal(const LUID &a, const LUID &b) {
   return a.HighPart == b.HighPart && a.LowPart == b.LowPart;
@@ -248,6 +261,7 @@ std::string opened_output;
 int unavailable_owner_lookups = 0;
 std::map<std::string, int> native_attempts;
 std::string transient_failure_output;
+std::string failed_output;
 std::function<void()> before_native_open;
 adapter_resolution_t resolve_output_adapter(const std::string &output) {
   if (unavailable_owner_lookups > 0) {
@@ -301,7 +315,8 @@ namespace dxgi { using display_base_t = display_t; }
     return {};
   }
   const auto owner = output_owners.find(display_name);
-  if (owner == output_owners.end() || (required_adapter_luid && required_adapter_luid->LowPart != owner->second)) return {};
+  if (display_name == failed_output || owner == output_owners.end() ||
+      (required_adapter_luid && required_adapter_luid->LowPart != owner->second)) return {};
   opened_output = display_name;
   auto display = std::make_shared<display_t>(config);
   display->adapter = owner->second;
@@ -362,6 +377,23 @@ namespace VDISPLAY {
 bool is_virtual_display_selection(const std::string &) { return false; }
 bool has_active_physical_display() { return true; }
 }
+namespace mail {
+constexpr char switch_display[] = "switch";
+constexpr char recover_capture_display[] = "recover";
+struct manager_t {
+  std::shared_ptr<safe::event_t<int>> restart;
+  std::shared_ptr<safe::event_t<std::string>> recovery;
+  template<class T> auto event(const char *) {
+    if constexpr (std::is_same_v<T, int>) return restart;
+    else return recovery;
+  }
+} manager;
+auto *man = &manager;
+}
+namespace display_helper_integration {
+bool has_pending_apply() { return false; }
+bool apply_pending_if_ready(const std::function<bool()> &) { return false; }
+}
 namespace config {
 using runtime_output_override_lease_t = std::uint64_t;
 std::shared_mutex g_output_override_mutex;
@@ -369,8 +401,25 @@ auto &g_runtime_output_name_override = output_override;
 std::optional<std::string> g_deferred_virtual_output_name_override;
 std::uint64_t g_runtime_output_override_lease = 0, g_deferred_virtual_output_override_lease = 0;
 std::uint64_t g_next_runtime_output_override_lease = 0;
-void schedule_deferred_virtual_output_reapply() {}
+std::counting_semaphore<> reapply_idle {0};
+struct reapply_wake_t {
+  std::condition_variable cv;
+  template<class Predicate>
+  void wait_for(std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::duration delay, Predicate ready) {
+    if (delay == 24h && !ready()) reapply_idle.release();
+    cv.wait_for(lock, delay, ready);
+  }
+  void notify_all() { cv.notify_all(); }
+};
+''' + reapply_worker + r'''
+bool use_reapply_worker = false;
+void schedule_deferred_virtual_output_reapply() {
+  if (use_reapply_worker) schedule_reapply_worker();
+}
 ''' + publish_override + r'''
+auto set_runtime_output_name_override_with_lease(std::string output) {
+  return set_runtime_output_name_override_impl(std::move(output));
+}
 bool reapply_on_unlock() {
   while (g_deferred_virtual_output_name_override) {
 ''' + reapply + r'''
@@ -410,6 +459,23 @@ struct {
 } probe_cache;
 auto &encoder_probe_cache_state() { return probe_cache; }
 ''' + handoff + r'''
+namespace video { using ::capture_adapter_handoff_pending; }
+namespace rtsp_stream {
+struct launch_session_t {};
+struct {
+  bool session_raise(std::shared_ptr<launch_session_t>) { return true; }
+} server;
+''' + rtsp_admission + r'''
+}
+std::function<void()> notify_webrtc_recreation(std::string device_id) {
+  struct { std::optional<std::string> device_id; } result {std::move(device_id)};
+  struct { std::string virtual_display_device_id; } session;
+  auto *recovery_session = &session;
+  const auto cancelled = [] { return false; };
+  std::optional<config::runtime_output_override_lease_t> recovery_output_override_lease;
+''' + recovery_publication + '\n' + recovery_restart + r'''
+  return {};
+}
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct formats_t { platf::mem_type_e dev_type = platf::mem_type_e::dxgi; };
 struct encoder_t {
@@ -799,6 +865,43 @@ int main() {
     owners.erase(gdi);
   }
 
+  {
+    config::use_reapply_worker = true;
+    const auto admit_rtsp = [] {
+      return rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>());
+    };
+    owners["panel"] = amd;
+    owners["requested-output"] = nvidia;
+    for (const auto *unlock_check : {"DeferredWebRtcFirstUnlock reaches idle after reapply",
+                                    "DeferredWebRtcSecondUnlock wakes the idle worker"}) {
+      run_t run(true);
+      run.encoder.native_adapter = amd;
+      run.display_names = {"panel", "requested-output"};
+      mail::manager.restart = run.switch_display_event;
+      platf::locked = true;
+      const auto lease = config::set_runtime_output_name_override_with_lease("virtual-device");
+      const bool deferred = config::runtime_output_override_is_deferred(lease);
+      auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
+      run.start();
+      check(run.disp && run.disp->adapter == amd && !admit_rtsp(),
+            "deferred WebRTC rejects RTSP while capture uses the lock-screen panel");
+      platf::locked = false;
+      const bool idle = config::reapply_idle.try_acquire_for(3s);
+      check(idle, unlock_check);
+      if (!idle) break;
+      check(config::output_override == "virtual-device" && !admit_rtsp(),
+            "publishing the deferred UUID still blocks admission until capture confirms");
+      run.display_names = {"requested-output", "panel"};
+      validated_adapter = 0;
+      run.tick();
+      check(run.disp && run.disp->adapter == nvidia && validated_adapter == nvidia && admit_rtsp(),
+            "deferred WebRTC admits RTSP after validating and opening the virtual output");
+      config::set_runtime_output_name_override_impl(std::nullopt);
+    }
+    config::use_reapply_worker = false;
+    config::set_runtime_output_name_override_impl(std::nullopt);
+  }
+
   for (const bool compatible : {false, true}) {
     for (const auto [inferred_pnp, exact_device] : {std::pair {false, false}, {false, true}, {true, false}, {true, true}}) {
       run_t run(true);
@@ -1140,6 +1243,53 @@ int main() {
           "ManualPanelPnpRecovery reopens the same panel after re-enumeration or an ordinary reinit");
     config::output_override.reset();
     platf::persistent_ids.clear();
+  }
+  for (const bool owner_changed : {false, true}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    platf::configured_adapters["amd-pnp"] = amd;
+    platf::persistent_ids = {{amd, "amd-pnp"}};
+    owners["requested-output"] = nvidia;
+    owners["panel"] = amd;
+    compatible_adapters = {amd};
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "ManualPanelLostOwnerWithPnp starts on the panel");
+    if (owner_changed) owners["panel"] = new_amd;
+    else platf::failed_output = "panel";
+    platf::native_attempts.clear();
+    run.recreate();
+    check(run.disp && platf::opened_output == "requested-output" && platf::native_attempts["panel"] == 2,
+          owner_changed ? "ManualPanelLostOwnerWithPnp recovers after the owner changes" :
+                          "ManualPanelLostOwnerWithPnp recovers after repeated native open failures");
+    platf::failed_output.clear();
+    config::output_override.reset();
+    platf::persistent_ids.clear();
+  }
+  for (const std::string device_id : {"virtual-device", "replacement-virtual-device"}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "WebRtcRecreationAfterPanelSwitch starts on the panel");
+    display_device::active_devices = {{device_id, "recovered-output"}, {"panel-device", "panel"},
+                                      {"other-monitor", "requested-output"}};
+    run.display_names = {"panel", "requested-output", "recovered-output"};
+    owners["recovered-output"] = nvidia;
+    mail::manager = {run.switch_display_event, run.recover_capture_display_event};
+    notify_webrtc_recreation(device_id);
+    run.tick();
+    check(config::output_override == device_id && run.disp && platf::opened_output == "recovered-output",
+          "WebRtcRecreationAfterPanelSwitch opens the recreated device by its published UUID");
+    display_device::active_devices = {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
+    config::output_override.reset();
   }
   {
     run_t run(true);

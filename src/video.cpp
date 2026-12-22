@@ -4099,14 +4099,15 @@ namespace video {
               }
 #ifdef _WIN32
               if (!disp && !producer_config.deferred_virtual_capture) {
-                if (switched_index && switched_adapter.pnp_id.empty() &&
+                if (switched_index &&
                     config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
                   const auto published = config::runtime_output_name_override();
                   if (published && !boost::iequals(*published, *switched_device_id) &&
                       resolve_capture_device(*published) &&
-                      !try_hardware_display_switch(display_names[display_p], switched_device_id)) {
-                    // The panel's new binding could not be validated. Reopen the
-                    // published device using the original capture demand.
+                      (!switched_adapter.pnp_id.empty() ||
+                       !try_hardware_display_switch(display_names[display_p], switched_device_id))) {
+                    // The panel could not reopen with its saved binding. Resume
+                    // the published device using the original capture demand.
                     required_reopen_device_id = published;
                     clear_manual_display_switch();
                     continue;
