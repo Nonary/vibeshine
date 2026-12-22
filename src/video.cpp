@@ -3357,6 +3357,7 @@ namespace video {
     std::string switched_output;
     platf::adapter_resolution_t switched_adapter;
     bool rebound_startup_adapter = false;
+    bool using_deferred_recovery_fallback = false;
 
     const auto clear_manual_display_switch = [&]() {
       switched_source.reset();
@@ -3371,6 +3372,12 @@ namespace video {
     const auto source_has_device = [](const std::optional<display_device::active_display_source_t> &source, const std::string &device_id) {
       return source && std::any_of(source->device_ids.begin(), source->device_ids.end(), [&](const auto &member) {
         return boost::iequals(member, device_id);
+      });
+    };
+
+    const auto is_independent_source = [](const display_device::active_display_source_t &source) {
+      return std::all_of(source.device_ids.begin(), source.device_ids.end(), [](const auto &member) {
+        return VDISPLAY::is_any_managed_virtual_display_output(member) == false;
       });
     };
 
@@ -3418,7 +3425,7 @@ namespace video {
       // The recovery lease becomes visible to capture only once its output is published.
       if (const auto recovery = config::published_runtime_output_recovery(); recovery && recovery->lease != handled_recovery_lease) {
         handled_recovery_lease = recovery->lease;
-        if (switched_source) {
+        if (switched_source || using_deferred_recovery_fallback) {
           required_reopen = recovery;
           pending_switch_output.reset();
         }
@@ -3429,14 +3436,14 @@ namespace video {
       }
     };
 
-    const auto validate_capture_encoder = [&](const std::shared_ptr<platf::display_t> &candidate, bool startup_handoff = false) {
+    const auto validate_capture_encoder = [&](const std::shared_ptr<platf::display_t> &candidate, bool retry_nvenc_init = false) {
       const auto shutdown = mail::process_shutdown_event();
       return std::all_of(capture_ctxs.begin(), capture_ctxs.end(), [&](const auto &ctx) {
         if (!ctx.images->running()) {
           return true;
         }
         std::function<bool()> capture_cancelled;
-        if (startup_handoff) {
+        if (retry_nvenc_init) {
           capture_cancelled = [&] { return !capture_ctx_queue->running() || !ctx.images->running(); };
         }
         return validate_capture_config(candidate, *capture_encoder, ctx.config, shutdown.get(),
@@ -3474,10 +3481,8 @@ namespace video {
             return false;
           }
           indirect_device_id = std::move(published);
-        } else if (adapter != previous ||
-                   std::any_of(source->device_ids.begin(), source->device_ids.end(), [](const auto &member) {
-                     return VDISPLAY::is_virtual_display_output(member);
-                   })) {
+        } else if (!is_independent_source(*source) ||
+                   (adapter != previous && (!config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()))) {
           return false;
         }
       }
@@ -3490,7 +3495,7 @@ namespace video {
         return false;
       }
 
-      if ((adapter != previous || rebound_startup_adapter) && !validate_capture_encoder(candidate)) {
+      if ((adapter != previous || rebound_startup_adapter) && !validate_capture_encoder(candidate, true)) {
         BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
         return false;
       }
@@ -3649,6 +3654,39 @@ namespace video {
         switched_adapter = owner;
       }
       disp = std::move(candidate);
+    };
+
+    const auto open_deferred_recovery_fallback = [&](const std::string &output) -> std::shared_ptr<platf::display_t> {
+      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter ||
+          producer_config.capture_source != capture_source_e::active_output || producer_config.videoFormat == 3 ||
+          capture_encoder->platform_formats->dev_type != platf::mem_type_e::dxgi ||
+          !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
+        return {};
+      }
+      const auto deferred_lease = config::deferred_runtime_output_recovery_lease();
+      if (!deferred_lease || !platf::is_lock_screen_active()) {
+        return {};
+      }
+      const auto owner = platf::resolve_output_adapter(output);
+      if (!owner) {
+        return {};
+      }
+      const auto adapter = adapter_id_from_luid(*owner.luid);
+      const auto source = display_device::active_display_source_for_display_name(output);
+      if (adapter == producer_config.required_capture_adapter || !source || !is_independent_source(*source)) {
+        return {};
+      }
+      auto fallback_config = producer_config;
+      fallback_config.required_capture_adapter = adapter;
+      fallback_config.required_capture_adapter_pnp_id.clear();
+      std::shared_ptr<platf::display_t> candidate;
+      reset_display(candidate, capture_encoder->platform_formats->dev_type, output, fallback_config, adapter);
+      if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate, true) ||
+          display_device::active_display_source_for_display_name(output) != source ||
+          !platf::is_lock_screen_active() || config::deferred_runtime_output_recovery_lease() != deferred_lease) {
+        return {};
+      }
+      return candidate;
     };
 #endif
 
@@ -4139,6 +4177,7 @@ namespace video {
               if (!producer_config.capture_adapter_hint_lease) {
                 clear_manual_display_switch();
                 required_reopen.reset();
+                using_deferred_recovery_fallback = false;
               }
               take_display_recovery_request();
 #endif
@@ -4211,6 +4250,13 @@ namespace video {
               }
 
 #ifdef _WIN32
+              bool opened_deferred_recovery_fallback = false;
+              if (!disp && !required_reopen && !switched_index) {
+                disp = open_deferred_recovery_fallback(display_names[display_p]);
+                if (disp) {
+                  using_deferred_recovery_fallback = opened_deferred_recovery_fallback = true;
+                }
+              }
               if (!disp && switched_index) {
                 producer_config.required_capture_adapter = adapter_id_from_luid(*switched_adapter.luid);
                 producer_config.required_capture_adapter_pnp_id = switched_adapter.pnp_id;
@@ -4267,8 +4313,10 @@ namespace video {
                 if (required_reopen) {
                   required_reopen.reset();
                   clear_manual_display_switch();
+                  using_deferred_recovery_fallback = false;
                 }
-                if (!validate_opened_adapter()) {
+                // The lock-screen panel borrows a capture adapter until the virtual output is published.
+                if (!opened_deferred_recovery_fallback && !validate_opened_adapter()) {
                   return;
                 }
 #endif

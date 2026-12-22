@@ -599,6 +599,7 @@ namespace config {
     std::string device_id;
   };
   void request_runtime_output_recovery(runtime_output_override_lease_t lease);
+  std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease();
   std::optional<runtime_output_recovery_t> published_runtime_output_recovery();
 
   // The lock-screen virtual-output retry worker is owned work.  Main stops

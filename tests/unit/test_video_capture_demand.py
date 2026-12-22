@@ -74,11 +74,11 @@ def fixture(root):
     retry = block(capture[retry_loop:], loop).replace(loop, 'for (int attempt = 0; attempt < reinit_attempts; ++attempt)', 1)
     helpers = {name: block(capture, f'const auto {name} = ') + ';'
                for name in ('clear_manual_display_switch', 'matches_device_id', 'source_has_device',
-                            'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
+                            'is_independent_source', 'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
                             'recovery_is_published', 'take_display_recovery_request',
                             'validate_capture_encoder', 'try_hardware_display_switch', 'startup_capture_source',
                             'revalidate_startup_adapter', 'startup_open_is_current', 'validate_opened_adapter',
-                            'recover_virtual_adapter', 'apply_pending_display_switch')
+                            'recover_virtual_adapter', 'open_deferred_recovery_fallback', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
     validation = '\n'.join(block(video, marker) for marker in (
         'pyrowave::host::session_params_t pyrowave_session_params(',
@@ -90,6 +90,7 @@ def fixture(root):
     nvenc_validation += block(video, 'enum validate_flag_e ') + ';\n'
     nvenc_validation += block(video[video.index('enum validate_flag_e '):], 'int validate_config(').replace(
         'int validate_config(', 'int validate_nvenc_config(', 1).replace(
+        'std::chrono::steady_clock::now()', 'std::chrono::steady_clock::time_point {}').replace(
         'std::this_thread::sleep_for(std::chrono::milliseconds {50});', '(void)0;')
     nvenc_cancel_arg = ', capture_cancelled' if ' &capture_cancelled' in nvenc_validation else ''
     pyrowave_params = block((root / 'src/pyrowave_host.h').read_text(), 'struct session_params_t ') + ';'
@@ -132,7 +133,7 @@ def fixture(root):
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
         'bool runtime_output_override_is_deferred(', 'bool runtime_output_matches_deferred_source(',
-        'void request_runtime_output_recovery(',
+        'void request_runtime_output_recovery(', 'std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease(',
         'std::optional<runtime_output_recovery_t> published_runtime_output_recovery(') if marker in config_source)
     driver_test = ''
     for driver in ('sunshine', 'sudovda'):
@@ -148,6 +149,9 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
     driver_test += 'bool is_virtual_display_output(const std::string &, std::optional<std::string> * = nullptr);\n'
     driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
                          'bool is_virtual_display_output(const std::string &output_identifier') + '\n'
+    driver_test += 'struct tracked_target_t { std::string device_id; };\n'
+    driver_test += 'std::vector<tracked_target_t> tracked_display_cleanup_targets() { return {}; }\n'
+    driver_test += block(facade, 'std::optional<bool> is_any_managed_virtual_display_output(') + '\n'
     driver_test += '}\n'
     reapply = config_source[config_source.index('          bool applied = false;'):
                             config_source.index('          if (!applied) {')]
@@ -734,6 +738,7 @@ struct run_t {
   const encoder_t *capture_encoder = &encoder;
   std::optional<display_device::active_display_source_t> switched_source;
   bool rebound_startup_adapter = false;
+  bool using_deferred_recovery_fallback = false;
   std::vector<std::string> display_names {"requested-output"};
   int display_p = 0;
   bool event_driven_capture;
@@ -814,7 +819,8 @@ struct run_t {
 };
 int main() {
 ''' + parity + r'''
-  constexpr int amd = 1, nvidia = 2, new_amd = 3;
+  constexpr int amd = 1, nvidia = 2, new_amd = 3, second_nvidia = 4;
+  platf::adapter_descriptions[second_nvidia] = "NVIDIA";
   auto &owners = platf::output_owners;
   {
     run_t run(true);
@@ -1147,24 +1153,69 @@ int main() {
     config::set_runtime_output_name_override_impl(std::nullopt);
   }
 
-  {
+  for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "changed-source", "unpublished"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
-    owners["requested-output"] = owners["panel"] = nvidia;
+    const int owner = outcome == "same-gpu" ? nvidia : second_nvidia;
+    owners["requested-output"] = nvidia;
+    owners["panel"] = owner;
+    compatible_adapters = outcome == "incompatible" ? std::set<int> {} : std::set<int> {owner};
     display_device::source_adapters["panel"] = 7;
     config::output_override = "virtual-device";
     auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
     run.start();
+    if (outcome == "unpublished") display_device::active_devices[display_device::virtual_uuid] = "panel";
+    if (outcome == "changed-source") platf::before_matching_native_open = [] {
+      display_device::active_devices["clone-target"] = "panel";
+    };
     run.switch_display_event->raise(1);
     platf::native_attempts.clear();
+    validated_adapter = 0;
     run.recreate();
-    check(platf::native_attempts["panel"] == 1 && run.disp && platf::opened_output == "panel" &&
-          run.disp->adapter == nvidia, "ManualSwitchToIndependentIndirectDisplay opens the selected same-GPU source");
+    const bool opens = outcome == "same-gpu" || outcome == "compatible";
+    const auto expected_output = opens ? "panel" : "requested-output";
+    check(platf::native_attempts["panel"] == (outcome == "unpublished" ? 0 : 1) &&
+          validated_adapter == (owner != nvidia && outcome != "unpublished" ? owner : 0) &&
+          run.disp && platf::opened_output == expected_output && run.disp->adapter == (opens ? owner : nvidia),
+          "ManualSwitchToIndependentIndirectDisplay opens only a stable compatible source on either GPU");
     run.recreate();
-    check(run.disp && platf::opened_output == "panel",
+    check(run.disp && platf::opened_output == expected_output,
           "ManualSwitchToIndependentIndirectDisplay retains the verified selection on reinit");
+    platf::before_matching_native_open = {};
+    display_device::active_devices.erase("clone-target");
+    display_device::active_devices.erase(display_device::virtual_uuid);
     display_device::source_adapters.clear();
     config::output_override.reset();
+  }
+
+  for (const std::string_view outcome : {"healthy", "transient", "persistent", "cancelled", "unsafe-cleanup", "no-idr"}) {
+    run_t run(true);
+    run.capture_encoder = &nvenc;
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = nvidia;
+    owners["panel"] = second_nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true, {}, 0);
+    run.start();
+    nvenc_initializations = nvenc_cleanups = 0;
+    nvenc_failures = outcome == "persistent" ? 3 :
+                     outcome == "healthy" || outcome == "no-idr" ? 0 : 1;
+    nvenc_cleanup_succeeds = outcome != "unsafe-cleanup";
+    nvenc_produces_idr = outcome != "no-idr";
+    if (outcome == "cancelled") during_failed_init = [&] { client->stop(); };
+    const int expected_attempts = outcome == "transient" || outcome == "persistent" ? 2 : 1;
+    const int expected_cleanups = std::min(nvenc_failures, expected_attempts);
+    const bool opens = outcome == "healthy" || outcome == "transient";
+    validated_adapter = 0;
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(validated_adapter == second_nvidia && nvenc_initializations == expected_attempts && nvenc_cleanups == expected_cleanups &&
+          (opens ? run.disp && run.disp->adapter == second_nvidia && platf::opened_output == "panel" :
+                   (!run.disp || (run.disp->adapter == nvidia && platf::opened_output == "requested-output"))),
+          outcome == "transient" ? "ManualSwitchH264NvencInitRetry opens the panel after a clean failure" :
+          outcome == "persistent" ? "ManualSwitchH264NvencInitRetry stops after two failed initializations" :
+                                    "ManualSwitchH264NvencInitRetry honors success, cancellation and failure classification");
+    during_failed_init = {};
+    nvenc_cleanup_succeeds = nvenc_produces_idr = true;
   }
 
   for (const bool sunshine : {true, false}) {
@@ -1739,6 +1790,61 @@ int main() {
     display_device::active_devices = {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
     config::output_override.reset();
   }
+  for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "explicit-name", "explicit-pnp",
+                                        "changed-source", "superseded", "unmarked"}) {
+    run_t run(true);
+    config::set_runtime_output_name_override_with_lease("virtual-device");
+    owners["requested-output"] = owners["recovered-output"] = nvidia;
+    const int panel_owner = outcome == "same-gpu" ? nvidia : outcome == "explicit-name" ? amd : second_nvidia;
+    owners["panel"] = panel_owner;
+    if (outcome == "explicit-name") config::video.adapter_name = "NVIDIA";
+    if (outcome == "explicit-pnp") {
+      config::video.adapter_pnp_id = "virtual-pnp";
+      platf::configured_adapters["virtual-pnp"] = nvidia;
+    }
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    check(run.disp && platf::opened_output == "requested-output", "DeferredRecreationAcrossCompatibleAdapters starts on the virtual output");
+    platf::locked = true;
+    const auto &device_id = display_device::virtual_uuid;
+    display_device::active_devices = {{device_id, "recovered-output"}, {"panel-device", "panel"}};
+    run.display_names = {"panel", "recovered-output"};
+    mail::manager = {run.switch_display_event, run.recover_capture_display_event};
+    if (outcome == "unmarked") config::set_runtime_output_name_override_with_lease(device_id);
+    else notify_webrtc_recreation(device_id);
+    if (outcome == "changed-source") platf::before_matching_native_open = [] {
+      display_device::active_devices["clone-target"] = "panel";
+    };
+    if (outcome == "superseded") platf::before_matching_native_open = [&] {
+      config::set_runtime_output_name_override_with_lease(device_id);
+    };
+    compatible_adapters = outcome == "incompatible" ? std::set<int> {} : std::set<int> {panel_owner};
+    validated_adapter = 0;
+    run.recreate(1);
+    const bool opens = outcome == "same-gpu" || outcome == "compatible";
+    const bool validates = outcome == "compatible" || outcome == "incompatible" || outcome == "changed-source" || outcome == "superseded";
+    check(!config::output_override && validated_adapter == (validates ? panel_owner : 0) &&
+          (opens ? run.disp && run.disp->adapter == panel_owner && platf::opened_output == "panel" : !run.disp),
+          "DeferredRecreationAcrossCompatibleAdapters opens only a verified compatible panel while locked");
+    check(run.capture_ctxs.front().config.required_capture_adapter == platf::adapter_id_t {0, nvidia} &&
+          probe_cache.pending_virtual_display_adapter_hint && probe_cache.pending_virtual_display_adapter_hint->LowPart == nvidia,
+          "DeferredRecreationAcrossCompatibleAdapters retains the virtual capture and probe bindings");
+    platf::before_matching_native_open = {};
+    display_device::active_devices.erase("clone-target");
+    platf::locked = false;
+    check(config::reapply_on_unlock(), "DeferredRecreationAcrossCompatibleAdapters publishes the replacement UUID");
+    // Leave the panel first after a temporary rebind to exercise UUID-based recovery.
+    if (outcome != "compatible") run.display_names = {"recovered-output", "panel"};
+    run.recreate();
+    check(config::output_override == device_id && run.disp && run.disp->adapter == nvidia && platf::opened_output == "recovered-output",
+          "DeferredRecreationAcrossCompatibleAdapters resumes the recovered UUID on the original adapter");
+    config::video.adapter_name.clear();
+    config::video.adapter_pnp_id.clear();
+    platf::configured_adapters.erase("virtual-pnp");
+    display_device::active_devices = {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
+    config::set_runtime_output_name_override_impl(std::nullopt);
+  }
+
   for (const std::string_view superseded : {"never", "while-locked", "during-open"}) {
     run_t run(true);
     config::set_runtime_output_name_override_with_lease("virtual-device");

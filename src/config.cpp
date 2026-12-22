@@ -3256,6 +3256,15 @@ namespace config {
     }
   }
 
+  std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_deferred_virtual_output_name_override && g_runtime_output_recovery_lease &&
+        g_deferred_virtual_output_override_lease == g_runtime_output_recovery_lease) {
+      return g_runtime_output_recovery_lease;
+    }
+    return std::nullopt;
+  }
+
   std::optional<runtime_output_recovery_t> published_runtime_output_recovery() {
     std::shared_lock lock(g_output_override_mutex);
     if (g_runtime_output_recovery_lease && g_runtime_output_override_lease == g_runtime_output_recovery_lease &&
