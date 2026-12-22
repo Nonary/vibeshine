@@ -3028,6 +3028,11 @@ namespace config {
       if (is_virtual_output_override(output_name) &&
           platf::is_lock_screen_active() &&
           VDISPLAY::has_active_physical_display()) {
+        // Remember the device before unlock can recycle its GDI name.
+        if (auto device_id = display_device::active_device_id_for_display_name(*output_name);
+            device_id && VDISPLAY::is_virtual_display_output(*device_id)) {
+          output_name = std::move(device_id);
+        }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";
         }

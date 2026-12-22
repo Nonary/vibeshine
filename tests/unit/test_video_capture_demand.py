@@ -49,6 +49,12 @@ def fixture(root):
     display_device = (root / 'src/display_device.cpp').read_text()
     device_lookup = (block(display_device, 'std::optional<std::string> active_device_id_for_display_name(')
                      if 'active_device_id_for_display_name(' in display_device else '')
+    config_source = (root / 'src/config.cpp').read_text()
+    publish_override = '\n'.join(block(config_source, marker) for marker in (
+        'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
+        'bool runtime_output_override_is_deferred('))
+    reapply = config_source[config_source.index('          bool applied = false;'):
+                            config_source.index('          if (!applied) {')]
     rate_init = windows[windows.index('client_frame_rate = config.framerate;'):windows.index('\n    HRESULT status;', windows.index('client_frame_rate = config.framerate;'))]
     rate_adjust = block(windows, 'auto adjust_client_frame_rate = ')
     pacing_method = ''
@@ -90,6 +96,7 @@ def fixture(root):
 #include <future>
 #include <map>
 #include <set>
+#include <shared_mutex>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -135,6 +142,8 @@ namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
 struct LUID { int LowPart, HighPart; };
+bool locked = false;
+bool is_lock_screen_active() { return locked; }
 bool adapter_luid_equal(const LUID &a, const LUID &b) {
   return a.HighPart == b.HighPart && a.LowPart == b.LowPart;
 }
@@ -157,10 +166,10 @@ std::function<void()> before_native_open;
 adapter_resolution_t resolve_output_adapter(const std::string &output) {
   if (unavailable_owner_lookups > 0) {
     --unavailable_owner_lookups;
-    return {};
+    return {std::nullopt, {}, adapter_resolution_status_e::unknown};
   }
   const auto found = output_owners.find(output);
-  if (found == output_owners.end()) return {};
+  if (found == output_owners.end()) return {std::nullopt, {}, adapter_resolution_status_e::not_found};
   return {LUID {found->second, 0}, persistent_ids[found->second]};
 }
 adapter_resolution_t resolve_adapter(const std::string &name, const std::string &pnp) {
@@ -230,6 +239,30 @@ struct WinDisplayDevice {
   }
 };
 ''' + device_lookup + r'''
+}
+namespace VDISPLAY {
+bool is_virtual_display_selection(const std::string &) { return false; }
+bool has_active_physical_display() { return true; }
+bool is_virtual_display_output(const std::string &output) {
+  return output == "virtual-device" || display_device::active_display_name_for_device_id("virtual-device") == output;
+}
+}
+namespace config {
+using runtime_output_override_lease_t = std::uint64_t;
+std::shared_mutex g_output_override_mutex;
+auto &g_runtime_output_name_override = output_override;
+std::optional<std::string> g_deferred_virtual_output_name_override;
+std::uint64_t g_runtime_output_override_lease = 0, g_deferred_virtual_output_override_lease = 0;
+std::uint64_t g_next_runtime_output_override_lease = 0;
+void schedule_deferred_virtual_output_reapply() {}
+''' + publish_override + r'''
+bool reapply_on_unlock() {
+  while (g_deferred_virtual_output_name_override) {
+''' + reapply + r'''
+    return applied;
+  }
+  return false;
+}
 }
 platf::adapter_id_t adapter_id_from_luid(const platf::LUID &luid) {
   return {luid.HighPart, luid.LowPart};
@@ -537,31 +570,55 @@ int main() {
     config::output_override.reset();
   }
 
-  {
+  for (const auto [use_gdi_name, recycled] : {std::pair {false, false}, {true, false}, {true, true}}) {
     run_t run(true);
+    const std::string gdi = R"(\\.\DISPLAY12)";
+    display_device::active_devices["virtual-device"] = gdi;
     run.encoder.native_adapter = amd;
-    run.display_names = {"panel", "requested-output"};
+    run.display_names = {"panel", gdi};
     owners["panel"] = amd;
-    owners["requested-output"] = nvidia;
-    auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, true);
+    owners[gdi] = nvidia;
+    platf::locked = true;
+    const auto lease = config::set_runtime_output_name_override_impl(use_gdi_name ? gdi : "virtual-device");
+    const bool deferred = config::runtime_output_override_is_deferred(lease);
+    check(deferred && !config::output_override, "DeferredVirtualPanel keeps the override deferred while locked");
+    auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
     run.start();
     check(run.disp && run.disp->adapter == amd, "DeferredVirtualPanel opens the effective physical panel");
-    config::output_override = "virtual-device";
-    run.display_names = {"requested-output", "panel"};
+    if (recycled) {
+      display_device::active_devices.erase("virtual-device");
+      display_device::active_devices["replacement-device"] = gdi;
+    }
+    platf::locked = false;
+    check(config::reapply_on_unlock() && config::output_override == "virtual-device",
+          "DeferredVirtualPanel republishes the original UUID on unlock");
+    run.display_names = {gdi, "panel"};
     reprobed_adapter = validated_adapter = 0;
     run.recreate();
-    check(run.disp && run.disp->adapter == nvidia && reprobed_adapter == nvidia && validated_adapter == nvidia,
-          "DeferredVirtualPanel validates and opens the virtual owner on unlock");
+    if (recycled) {
+      check(!run.disp && !reprobed_adapter, "DeferredVirtualPanel rejects a recycled GDI name");
+    } else {
+      check(run.disp && run.disp->adapter == nvidia && reprobed_adapter == nvidia && validated_adapter == nvidia,
+            "DeferredVirtualPanel validates and opens the virtual owner on unlock");
+    }
     config::output_override.reset();
+    display_device::active_devices.erase("replacement-device");
+    display_device::active_devices["virtual-device"] = "requested-output";
+    owners.erase(gdi);
   }
 
   for (const bool compatible : {false, true}) {
-    for (const bool exact_device : {false, true}) {
+    for (const auto [inferred_pnp, exact_device] : {std::pair {false, false}, {false, true}, {true, false}, {true, true}}) {
       run_t run(true);
       config::output_override = exact_device ? "virtual-device" : "another-device";
       platf::persistent_ids.clear();
+      if (inferred_pnp) {
+        platf::persistent_ids = {{amd, "amd-pnp"}, {new_amd, "new-owner-pnp"}};
+        platf::configured_adapters["amd-pnp"] = amd;
+        platf::configured_adapters["new-owner-pnp"] = new_amd;
+      }
       owners["requested-output"] = amd;
-      auto client = run.add(60, 0, amd, capture_source_e::active_output, true);
+      auto client = run.add(60, 0, amd, capture_source_e::active_output, true, platf::persistent_ids[amd]);
       run.start();
       check(run.disp && run.disp->adapter == amd, "AutomaticCaptureRepublishedLuid opens the startup LUID");
       owners["requested-output"] = new_amd;
@@ -582,18 +639,25 @@ int main() {
     }
   }
 
-  {
+  for (const int failed_lookups : {0, 1, 2}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
     owners["requested-output"] = owners["panel"] = nvidia;
     auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
     run.start();
-    platf::transient_failure_output = "panel";
+    platf::unavailable_owner_lookups = failed_lookups;
+    platf::transient_failure_output = failed_lookups ? "" : "panel";
     platf::native_attempts.clear();
     run.switch_display_event->raise(1);
     run.recreate();
-    check(run.disp && platf::opened_output == "panel" && platf::native_attempts["panel"] == 2,
-          "ManualHardwareSwitchTransientOpen retries the requested panel before falling back");
+    if (failed_lookups == 2) {
+      check(run.disp && platf::opened_output == "requested-output" && !platf::native_attempts["panel"],
+            "ManualHardwareSwitchTransientOwner falls back after the bounded retry");
+    } else {
+      check(run.disp && platf::opened_output == "panel" && platf::native_attempts["panel"] == (failed_lookups ? 1 : 2),
+            "ManualHardwareSwitchTransientOwner opens the requested panel after a transient lookup or native open failure");
+    }
+    platf::unavailable_owner_lookups = 0;
   }
 
   for (const bool exact : {false, true}) {
@@ -628,6 +692,33 @@ int main() {
     check(run.disp && platf::opened_output == expected, "startup switch opens only a compatible requested monitor");
     run.recreate();
     check(run.disp && platf::opened_output == expected, "an accepted startup switch survives an ordinary reinit");
+  }
+  for (const int return_owner : {amd, nvidia}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    platf::configured_adapters["amd-pnp"] = amd;
+    owners["requested-output"] = amd;
+    owners["panel"] = nvidia;
+    compatible_adapters = {amd, nvidia};
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, true, "amd-pnp");
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel", "ManualSwitchPnpRecovery opens the panel");
+    owners["requested-output"] = return_owner;
+    platf::persistent_ids.erase(return_owner);
+    run.switch_display_event->raise(0);
+    run.recreate();
+    check(run.disp && platf::opened_output == "requested-output", "ManualSwitchPnpRecovery returns to the original device");
+    platf::configured_adapters["amd-pnp"] = new_amd;
+    const auto expected_owner = return_owner == amd ? new_amd : nvidia;
+    owners["requested-output"] = expected_owner;
+    run.recreate();
+    check(run.disp && run.disp->adapter == expected_owner && platf::opened_output == "requested-output",
+          return_owner == amd ? "ManualSwitchPnpRecovery reopens the original device after its LUID changes" :
+                                "ManualSwitchPnpRecovery keeps the distinct adapter when returning to the original output");
+    config::output_override.reset();
   }
   {
     run_t run(true);

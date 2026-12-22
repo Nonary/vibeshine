@@ -3281,7 +3281,11 @@ namespace video {
       if (!device_id) {
         return false;
       }
-      const auto owner = platf::resolve_output_adapter(output);
+      auto owner = platf::resolve_output_adapter(output);
+      if (owner.status == platf::adapter_resolution_status_e::unknown) {
+        // A transient DXGI lookup failure must not consume the switch request.
+        owner = platf::resolve_output_adapter(output);
+      }
       if (!owner) {
         return false;
       }
@@ -3304,8 +3308,13 @@ namespace video {
       if (display_device::active_device_id_for_display_name(output) != device_id) {
         return false;
       }
+      if (owner.pnp_id.empty() && adapter == producer_config.required_capture_adapter &&
+          config::runtime_output_name_override() == device_id) {
+        // The session's original output is still on its verified adapter.
+        owner.pnp_id = producer_config.required_capture_adapter_pnp_id;
+      }
       switched_device_id = device_id;
-      switched_adapter = owner;
+      switched_adapter = std::move(owner);
       disp = std::move(candidate);
       return true;
     };
@@ -3374,8 +3383,7 @@ namespace video {
     };
 
     const auto recover_virtual_adapter = [&](const std::string &output) {
-      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter ||
-          !producer_config.required_capture_adapter_pnp_id.empty() || switched_device_id ||
+      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter || switched_device_id ||
           producer_config.capture_source != capture_source_e::active_output || producer_config.videoFormat == 3 ||
           capture_encoder->platform_formats->dev_type != platf::mem_type_e::dxgi ||
           !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
@@ -3396,6 +3404,8 @@ namespace video {
 
       auto retry_config = producer_config;
       retry_config.required_capture_adapter = adapter;
+      // The inferred PnP identity still refers to the previous owner.
+      retry_config.required_capture_adapter_pnp_id.clear();
       std::shared_ptr<platf::display_t> candidate;
       reset_display(candidate, capture_encoder->platform_formats->dev_type, output, retry_config, adapter);
       if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate) ||
