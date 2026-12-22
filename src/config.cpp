@@ -42,7 +42,6 @@
 #include "config_key.h"
 #include "config_playnite.h"
 #include "config_lutris.h"
-#include "display_device.h"
 #include "display_helper_integration.h"
 #include "config_steam.h"
 #include "entry_handler.h"
@@ -2816,16 +2815,6 @@ namespace config {
     }
 
 #ifdef _WIN32
-    bool is_virtual_output_override(const std::optional<std::string> &output_name) {
-      if (!output_name || output_name->empty()) {
-        return false;
-      }
-      if (VDISPLAY::is_virtual_display_selection(*output_name)) {
-        return true;
-      }
-      return VDISPLAY::is_virtual_display_output(*output_name);
-    }
-
     struct deferred_virtual_output_reapply_worker_t {
       // `worker` is declared last so its destructor requests stop and joins
       // while the mutex/condition variable it uses are still alive.
@@ -3025,12 +3014,13 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      if (is_virtual_output_override(output_name) &&
-          platf::is_lock_screen_active() &&
+      std::optional<std::string> device_id;
+      if (!output_name->empty() && platf::is_lock_screen_active() &&
+          (VDISPLAY::is_virtual_display_selection(*output_name) ||
+           VDISPLAY::is_virtual_display_output(*output_name, &device_id)) &&
           VDISPLAY::has_active_physical_display()) {
-        // Remember the device before unlock can recycle its GDI name.
-        if (auto device_id = display_device::active_device_id_for_display_name(*output_name);
-            device_id && VDISPLAY::is_virtual_display_output(*device_id)) {
+        // Keep the identity from the same inventory that identified the virtual output.
+        if (device_id) {
           output_name = std::move(device_id);
         }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {

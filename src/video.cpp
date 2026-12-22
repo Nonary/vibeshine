@@ -1661,6 +1661,9 @@ namespace video {
     img_event_t images;
     config_t config;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
+#ifdef _WIN32
+    std::shared_ptr<std::atomic_bool> amf_uses_legacy = std::make_shared<std::atomic_bool>(false);
+#endif
   };
 
   void raise_touch_port_if_geometry_changed(
@@ -3198,15 +3201,71 @@ namespace video {
     return true;
   }
 
-#ifdef _WIN32
   int validate_config(
     std::shared_ptr<platf::display_t> disp,
     const encoder_t &encoder,
     const config_t &config,
     safe::signal_t *shutdown,
     const encoder_t::codec_flags_t &probe_flags,
-    bool &amf_retry
+    bool &amf_retry,
+    bool *amf_init_failed = nullptr
   );
+
+#ifdef _WIN32
+  const encoder_t &capture_consumer_encoder(const encoder_t &encoder, bool amf_uses_legacy) {
+    if (&encoder == &amdvce_experimental && amf_uses_legacy) {
+      return amdvce_ffmpeg;
+    }
+    if (&encoder == &amdvce_ffmpeg && !amf_uses_legacy && config::video.encoder.empty() &&
+        native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
+      return amdvce_experimental;
+    }
+    return encoder;
+  }
+
+  bool legacy_amf_format_compatible(const config_t &config) {
+    const auto &amd = config::video.amd;
+    const bool native_options = amd.amd_av1_tiles != 0 || amd.amd_ltr_frames != 0 ||
+                                amd.amd_input_queue_size != 0 || amd.amd_smart_access_video ||
+                                amd.amd_lowlatency_mode || amd.amd_high_motion_quality_boost ||
+                                amd.amd_av1_screen_content || amd.amd_av1_latency_mode;
+    return amf::lifecycle::legacy_stream_format_compatible(
+      config.videoFormat, config.chromaSamplingType, config.dynamicRange != 0,
+      config.enableIntraRefresh == 1, native_options, config.numRefFrames,
+      amdvce_ffmpeg.codec_from_config(config)[encoder_t::REF_FRAMES_RESTRICT]);
+  }
+
+  bool validate_capture_config(
+    const std::shared_ptr<platf::display_t> &candidate,
+    const encoder_t &capture_encoder,
+    const config_t &config,
+    safe::signal_t *shutdown,
+    bool amf_uses_legacy
+  ) {
+    if (config.videoFormat == 3) {
+      return false;
+    }
+    const auto &encoder = capture_consumer_encoder(capture_encoder, amf_uses_legacy);
+    const auto validate = [&](const encoder_t &implementation, bool *amf_init_failed = nullptr) {
+      const auto &codec = implementation.codec_from_config(config);
+      bool amf_retry = false;
+      return candidate->is_codec_supported(codec.name, config) &&
+             validate_config(candidate, implementation, config, shutdown, codec.capability_flags(), amf_retry, amf_init_failed) >= 0;
+    };
+    const bool allow_amf_fallback = &encoder == &amdvce_experimental && config::video.encoder.empty() &&
+                                    legacy_amf_format_compatible(config);
+    bool amf_init_failed = false;
+    const bool valid = validate(encoder, allow_amf_fallback ? &amf_init_failed : nullptr);
+    if (&encoder != &amdvce_experimental && &encoder != &amdvce_ffmpeg) {
+      return valid;
+    }
+    if (native_amf_lifecycle_gate.is_quarantined()) {
+      return false;
+    }
+    // Validate the same negotiated format with a fresh bounded legacy attempt.
+    // The consumer owns the rollback decision when it starts encoding again.
+    return valid || (amf_init_failed && validate(amdvce_ffmpeg) && !native_amf_lifecycle_gate.is_quarantined());
+  }
 #endif
 
   void captureThread(
@@ -3264,14 +3323,8 @@ namespace video {
         if (!ctx.images->running()) {
           return true;
         }
-        const auto &config = ctx.config;
-        if (config.videoFormat == 3) {
-          return false;
-        }
-        const auto &codec = capture_encoder->codec_from_config(config);
-        bool amf_retry = false;
-        return candidate->is_codec_supported(codec.name, config) &&
-               validate_config(candidate, *capture_encoder, config, shutdown.get(), codec.capability_flags(), amf_retry) >= 0;
+        return validate_capture_config(candidate, *capture_encoder, ctx.config, shutdown.get(),
+                                       ctx.amf_uses_legacy->load(std::memory_order_acquire));
       });
     };
 
@@ -3328,7 +3381,8 @@ namespace video {
       // Only reconsider the verified startup GPU for the session's published
       // virtual device. An arbitrary fallback display cannot change it.
       const auto device_id = config::runtime_output_name_override();
-      if (!device_id || display_device::active_device_id_for_display_name(output) != device_id) {
+      const auto active_device_id = display_device::active_device_id_for_display_name(output);
+      if (!device_id || !active_device_id || !boost::iequals(*device_id, *active_device_id)) {
         return false;
       }
       const auto owner = platf::resolve_output_adapter(output);
@@ -3383,14 +3437,16 @@ namespace video {
     };
 
     const auto recover_virtual_adapter = [&](const std::string &output) {
-      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter || switched_device_id ||
+      if (!producer_config.capture_adapter_hint_lease || !producer_config.required_capture_adapter ||
           producer_config.capture_source != capture_source_e::active_output || producer_config.videoFormat == 3 ||
           capture_encoder->platform_formats->dev_type != platf::mem_type_e::dxgi ||
           !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
         return;
       }
-      const auto device_id = config::runtime_output_name_override();
-      if (!device_id || display_device::active_device_id_for_display_name(output) != device_id) {
+      const auto published_device_id = config::runtime_output_name_override();
+      const auto device_id = display_device::active_device_id_for_display_name(output);
+      if (!published_device_id || !device_id || !boost::iequals(*published_device_id, *device_id) ||
+          (switched_device_id && switched_device_id != device_id)) {
         return;
       }
       const auto owner = platf::resolve_output_adapter(output);
@@ -3409,13 +3465,16 @@ namespace video {
       std::shared_ptr<platf::display_t> candidate;
       reset_display(candidate, capture_encoder->platform_formats->dev_type, output, retry_config, adapter);
       if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate) ||
-          config::runtime_output_name_override() != device_id || display_device::active_device_id_for_display_name(output) != device_id) {
+          config::runtime_output_name_override() != published_device_id || display_device::active_device_id_for_display_name(output) != device_id) {
         return;
       }
 
       auto &config = capture_ctxs.front().config;
       config.required_capture_adapter = producer_config.required_capture_adapter = adapter;
       config.required_capture_adapter_pnp_id = producer_config.required_capture_adapter_pnp_id = owner.pnp_id;
+      if (switched_device_id) {
+        switched_adapter = owner;
+      }
       disp = std::move(candidate);
     };
 #endif
@@ -6884,7 +6943,11 @@ namespace video {
       shutdown_event->raise(true);
     });
 
-    if (!source_ctx.capture_ctx_queue->try_raise(capture_ctx_t {images, config, touch_port_event})) {
+    capture_ctx_t consumer {images, config, touch_port_event};
+#ifdef _WIN32
+    const auto amf_uses_legacy = consumer.amf_uses_legacy;
+#endif
+    if (!source_ctx.capture_ctx_queue->try_raise(std::move(consumer))) {
       BOOST_LOG(error) << "Shared capture session queue is full or stopped; rejecting the session."sv;
       return;
     }
@@ -6948,16 +7011,13 @@ namespace video {
         continue;
       }
 
-      auto *enc_ptr = chosen_encoder;
+      const auto *enc_ptr = chosen_encoder;
       if (!enc_ptr) {
         BOOST_LOG(error) << "No encoder available for async capture"sv;
         return;
       }
 #ifdef _WIN32
-      if (config::video.encoder.empty() && enc_ptr == &amdvce_ffmpeg &&
-          native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
-        enc_ptr = &amdvce_experimental;
-      }
+      enc_ptr = &capture_consumer_encoder(*enc_ptr, amd_initialization_fallback.legacy);
 #endif
       auto &encoder = *enc_ptr;
       const auto initialization_deadline = std::chrono::steady_clock::now() + 5s;
@@ -6976,15 +7036,7 @@ namespace video {
         using failure_e = amf::lifecycle::initialization_failure_e;
         using result_t = amf::lifecycle::initialization_result_t<legacy_amf_session_bundle_t>;
         const bool automatic = config::video.encoder.empty();
-        const auto &amd = config::video.amd;
-        const bool native_options = amd.amd_av1_tiles != 0 || amd.amd_ltr_frames != 0 ||
-                                    amd.amd_input_queue_size != 0 || amd.amd_smart_access_video ||
-                                    amd.amd_lowlatency_mode || amd.amd_high_motion_quality_boost ||
-                                    amd.amd_av1_screen_content || amd.amd_av1_latency_mode;
-        const bool compatible = amf::lifecycle::legacy_stream_format_compatible(
-          config.videoFormat, config.chromaSamplingType, config.dynamicRange != 0,
-          config.enableIntraRefresh == 1, native_options, config.numRefFrames,
-          amdvce_ffmpeg.codec_from_config(config)[encoder_t::REF_FRAMES_RESTRICT]);
+        const bool compatible = legacy_amf_format_compatible(config);
         std::optional<sunshine_colorspace_t> native_colorspace;
         std::optional<SS_HDR_METADATA> native_hdr_metadata;
         const auto native = [&]() -> result_t {
@@ -7026,7 +7078,10 @@ namespace video {
           automatic, compatible, native, legacy, [&](failure_e) {
             BOOST_LOG(warning) << "AMF: automatic native initialization failed; trying amdvce_ffmpeg once for this stream with the same codec/depth/chroma/HDR. The next stream will retry native AMF"sv;
           });
-        if (amd_initialization_fallback.legacy) enc_ptr = &amdvce_ffmpeg;
+        if (amd_initialization_fallback.legacy) {
+          enc_ptr = &amdvce_ffmpeg;
+          amf_uses_legacy->store(true, std::memory_order_release);
+        }
         if (initialized.value) {
           prepared_session = std::move(initialized.value->session);
           session_hdr_metadata_valid = initialized.value->hdr_metadata_valid;
@@ -7232,7 +7287,8 @@ namespace video {
     const config_t &config,
     safe::signal_t *shutdown,
     const encoder_t::codec_flags_t &probe_flags,
-    [[maybe_unused]] bool &amf_retry
+    [[maybe_unused]] bool &amf_retry,
+    [[maybe_unused]] bool *amf_init_failed
   ) {
     const int max_attempts = config.videoFormat >= 1 ? 3 : 1;  // HEVC/AV1 can fail transiently during probing
     // The tight submission/wall-clock bounds exist for AMF drivers that stall in
@@ -7260,6 +7316,11 @@ namespace video {
       }
     }();
 
+#ifdef _WIN32
+    if (amf_init_failed) {
+      *amf_init_failed = false;
+    }
+#endif
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
       if (shutdown && shutdown->peek()) {
         return -1;
@@ -7288,9 +7349,15 @@ namespace video {
               disp.get(), encoder, config, disp->width, disp->height,
               std::move(encode_device), probe_deadline, []() { return false; }, nullptr, nullptr, &failure, probe_flags);
 #ifdef _WIN32
-            if (&encoder == &amdvce_experimental && config.videoFormat == 0) {
-              amf_retry = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
-                                       failure == amf::lifecycle::initialization_failure_e::encoder_init);
+            if (&encoder == &amdvce_experimental) {
+              const bool initialization_failed = !session && (failure == amf::lifecycle::initialization_failure_e::encoder_create ||
+                                                               failure == amf::lifecycle::initialization_failure_e::encoder_init);
+              if (config.videoFormat == 0) {
+                amf_retry = initialization_failed;
+              }
+              if (amf_init_failed) {
+                *amf_init_failed = initialization_failed;
+              }
             }
 #endif
           }
@@ -7396,6 +7463,11 @@ namespace video {
       if (shutdown && shutdown->peek()) {
         return -1;
       }
+#ifdef _WIN32
+      if (amf_init_failed && *amf_init_failed) {
+        return -1;
+      }
+#endif
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
       if (&encoder == &nvenc && native_nvenc_runtime_quarantined.load(std::memory_order_acquire)) {
         BOOST_LOG(error) << "NvEnc: native probe teardown was unsafe; rejecting the probe result and quarantining native NVENC until process restart"sv;

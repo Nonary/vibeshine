@@ -253,7 +253,8 @@ namespace VDISPLAY {
     bool allow_any_fallback = true
   );
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
-  bool is_virtual_display_output(const std::string &output_identifier);
+  // Return the canonical device ID when requested and the match is unambiguous.
+  bool is_virtual_display_output(const std::string &output_identifier, std::optional<std::string> *device_id = nullptr);
   bool is_sunshine_virtual_display_output(const std::string &output_identifier);
   bool driver_supports_frame_push_capture();
   std::optional<bool> is_any_managed_virtual_display_output(const std::string &output_identifier);

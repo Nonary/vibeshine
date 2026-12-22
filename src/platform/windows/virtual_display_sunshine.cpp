@@ -8701,20 +8701,28 @@ namespace VDISPLAY_SUNSHINE {
     return std::nullopt;
   }
 
-  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier) {
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::optional<std::string> *device_id = nullptr) {
     if (output_identifier.empty()) return std::nullopt;
     const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
     if (!devices) {
       return std::nullopt;
     }
 
-    bool matched = false;
-    for (const auto &device : *devices) {
+    const auto matches_output = [&](const auto &device) {
       const bool same_device_id = !device.m_device_id.empty() && equals_ci(device.m_device_id, output_identifier);
       const bool same_display_name = !device.m_display_name.empty() && equals_ci(device.m_display_name, output_identifier);
-      if (!same_device_id && !same_display_name) continue;
+      return same_device_id || same_display_name;
+    };
+    bool matched = false;
+    for (const auto &device : *devices) {
+      if (!matches_output(device)) continue;
       matched = true;
-      if (is_virtual_display_device(device)) return true;
+      if (is_virtual_display_device(device)) {
+        if (device_id && !device.m_device_id.empty() && std::count_if(devices->begin(), devices->end(), matches_output) == 1) {
+          *device_id = device.m_device_id;
+        }
+        return true;
+      }
       // Missing identity fields cannot establish that this is a physical output.
       if (device.m_monitor_device_path.empty() || device.m_friendly_name.empty() || !device.m_edid) {
         return std::nullopt;

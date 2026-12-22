@@ -38,6 +38,11 @@ def fixture(root):
                             'revalidate_startup_adapter', 'validate_opened_adapter',
                             'recover_virtual_adapter', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
+    validation = '\n'.join(block(video, marker) for marker in (
+        'const encoder_t &capture_consumer_encoder(', 'bool legacy_amf_format_compatible(',
+        'bool validate_capture_config(') if marker in video)
+    handoff = '\n'.join(block(video, marker) for marker in (
+        'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter('))
     switch_helper = helpers.get('try_hardware_display_switch', '')
     shared_helpers = '\n'.join(helpers.values()) if 'apply_pending_display_switch' in helpers else ''
     switch_policy = capture[capture.index('const auto manual_switch_selection'):capture.index('// Get all the monitor names')]
@@ -52,7 +57,21 @@ def fixture(root):
     config_source = (root / 'src/config.cpp').read_text()
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
-        'bool runtime_output_override_is_deferred('))
+        'bool runtime_output_override_is_deferred(') if marker in config_source)
+    driver_test = ''
+    for driver in ('sunshine', 'sudovda'):
+        backend = (root / f'src/platform/windows/virtual_display_{driver}.cpp').read_text()
+        driver_test += f'namespace VDISPLAY_{driver.upper()} {{\n' + block(
+            backend, 'bool equals_ci(const std::string &lhs, const std::string &rhs)') + r'''
+bool is_virtual_display_device(const display_device::device_t &device) { return device.managed; }
+''' + block(backend, 'std::optional<bool> classify_virtual_display_output(') + '\n' + block(
+            backend, 'bool is_virtual_display_output(const std::string &output_identifier) {') + '\n}\n'
+    facade = (root / 'src/platform/windows/virtual_display.cpp').read_text()
+    driver_test += 'namespace VDISPLAY {\nbool sunshine_driver = true;\n'
+    driver_test += 'bool use_sunshine_driver() { return sunshine_driver; }\n'
+    driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
+                         'bool is_virtual_display_output(const std::string &output_identifier') + '\n'
+    driver_test += '}\n'
     reapply = config_source[config_source.index('          bool applied = false;'):
                             config_source.index('          if (!applied) {')]
     rate_init = windows[windows.index('client_frame_rate = config.framerate;'):windows.index('\n    HRESULT status;', windows.index('client_frame_rate = config.framerate;'))]
@@ -89,7 +108,9 @@ def fixture(root):
     return r'''
 #include "src/video_capture_source.h"
 #include "src/video_policy.h"
+#include "src/amf/amf_initialization_policy.h"
 #include <algorithm>
+#include <atomic>
 #include <boost/algorithm/string/predicate.hpp>
 #include <cmath>
 #include <iostream>
@@ -118,7 +139,12 @@ struct adapter_id_t { int high_part, low_part; bool operator==(const adapter_id_
 enum class mem_type_e { dxgi, system };
 }
 namespace config {
-struct { std::string adapter_name, adapter_pnp_id; } video;
+struct amd_config_t {
+  int amd_av1_tiles = 0, amd_ltr_frames = 0, amd_input_queue_size = 0;
+  bool amd_smart_access_video = false, amd_lowlatency_mode = false, amd_high_motion_quality_boost = false;
+  bool amd_av1_screen_content = false, amd_av1_latency_mode = false;
+};
+struct { std::string adapter_name, adapter_pnp_id, encoder; amd_config_t amd; } video;
 std::optional<std::string> output_override;
 auto runtime_output_name_override() { return output_override; }
 }
@@ -135,6 +161,7 @@ struct config_t {
   std::optional<unsigned> capture_adapter_hint_lease;
   bool deferred_virtual_capture = false;
   int videoFormat = 0;
+  int chromaSamplingType = 0, dynamicRange = 0, enableIntraRefresh = 0, numRefFrames = 0;
 };
 namespace video { using config_t = ::config_t; }
 using video::capture_source_e;
@@ -182,7 +209,7 @@ int desktop_refresh_rounded = 0;
 struct display_t {
   int adapter = 0;
   int recovery_capture_instance = 0;
-  auto capture_adapter_id() const { return adapter_id_t {0, adapter}; }
+  auto capture_adapter_id() const { return std::optional {adapter_id_t {0, adapter}}; }
   bool is_codec_supported(const std::string &, const config_t &) const { return true; }
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
@@ -229,23 +256,43 @@ enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
 enum class DeviceEnumerationDetail { Minimal };
 struct WinApiLayer {};
+struct device_t {
+  std::string m_device_id, m_display_name, m_monitor_device_path, m_friendly_name;
+  std::optional<int> m_edid;
+  bool managed;
+};
+const std::string virtual_uuid = "{abcdef01-1234-5678-abcd-123456789abc}";
+auto enumerate_devices() {
+  std::vector<device_t> devices;
+  for (const auto &[id, name] : active_devices) {
+    devices.push_back({id, name, "monitor", "display", 1, id == virtual_uuid || id == "virtual-device"});
+  }
+  return devices;
+}
+bool fail_next_reverse_lookup = false;
 struct WinDisplayDevice {
-  struct device_t { std::string m_device_id, m_display_name; };
   explicit WinDisplayDevice(std::shared_ptr<WinApiLayer>) {}
   std::vector<device_t> enumAvailableDevices(DeviceEnumerationDetail) {
-    std::vector<device_t> devices;
-    for (const auto &[id, name] : active_devices) devices.push_back({id, name});
-    return devices;
+    if (std::exchange(fail_next_reverse_lookup, false)) return {};
+    return enumerate_devices();
   }
 };
 ''' + device_lookup + r'''
 }
+namespace platf::display_helper {
+struct Coordinator {
+  static Coordinator &instance() { static Coordinator coordinator; return coordinator; }
+  int enumerations = 0, fail_on_enumeration = 0;
+  std::optional<std::vector<display_device::device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
+    if (++enumerations == fail_on_enumeration) return std::nullopt;
+    return display_device::enumerate_devices();
+  }
+};
+}
+''' + driver_test + r'''
 namespace VDISPLAY {
 bool is_virtual_display_selection(const std::string &) { return false; }
 bool has_active_physical_display() { return true; }
-bool is_virtual_display_output(const std::string &output) {
-  return output == "virtual-device" || display_device::active_display_name_for_device_id("virtual-device") == output;
-}
 }
 namespace config {
 using runtime_output_override_lease_t = std::uint64_t;
@@ -285,26 +332,60 @@ int ms_since_last_apply() { return 5000; }
 std::optional<std::chrono::milliseconds> remaining_stream_start_budget() { return {}; }
 }
 ''' + reset_display + r'''
-bool capture_adapter_handoff_pending(std::optional<unsigned>) { return true; }
+using LUID = platf::LUID;
+using encoder_probe_adapter_hint_lease_t = unsigned;
+struct {
+  std::mutex mutex;
+  std::optional<LUID> pending_virtual_display_adapter_hint;
+  unsigned pending_virtual_display_adapter_hint_lease = 1;
+  bool capture_adapter_handoff_pending = true;
+} probe_cache;
+auto &encoder_probe_cache_state() { return probe_cache; }
+''' + handoff + r'''
 using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct formats_t { platf::mem_type_e dev_type = platf::mem_type_e::dxgi; };
 struct encoder_t {
+  enum { REF_FRAMES_RESTRICT };
   formats_t *platform_formats;
   int native_adapter = 0;
   struct codec_t {
     std::string name;
     int capability_flags() const { return 0; }
+    bool operator[](int) const { return false; }
   };
   codec_t codec_from_config(const config_t &) const { return {"av1"}; }
 };
+formats_t amf_formats;
+encoder_t amdvce_experimental {&amf_formats}, amdvce_ffmpeg {&amf_formats};
+std::atomic_bool native_amf_probe_retry_allowed {false};
+struct { bool is_quarantined() const { return unsafe; } bool unsafe = false; } native_amf_lifecycle_gate;
+enum class amf_result { success, encoder_init, device_setup, unsupported, unsafe };
+amf_result native_amf_result = amf_result::success;
+int native_amf_attempts = 0, legacy_amf_attempts = 0, validated_amf_codec = -1;
+bool legacy_amf_succeeds = true;
 std::set<int> compatible_adapters;
 int validated_adapter = 0;
 int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config,
-                    safe::signal_t *, int, bool &) {
+                    safe::signal_t *, int, bool &amf_retry, bool *amf_init_failed = nullptr) {
   validated_adapter = disp->adapter;
+  if (&encoder == &amdvce_experimental) {
+    ++native_amf_attempts;
+    validated_amf_codec = config.videoFormat;
+    amf_retry = config.videoFormat == 0 && native_amf_result == amf_result::encoder_init;
+    if (amf_init_failed) *amf_init_failed = native_amf_result == amf_result::encoder_init ||
+                                          native_amf_result == amf_result::unsafe;
+    native_amf_lifecycle_gate.unsafe = native_amf_result == amf_result::unsafe;
+    return native_amf_result == amf_result::success ? 0 : -1;
+  }
+  if (&encoder == &amdvce_ffmpeg) {
+    ++legacy_amf_attempts;
+    validated_amf_codec = config.videoFormat;
+    return legacy_amf_succeeds && !native_amf_lifecycle_gate.unsafe ? 0 : -1;
+  }
   return (config.videoFormat == 2 && compatible_adapters.contains(disp->adapter)) ||
          (config.videoFormat == 0 && encoder.native_adapter == disp->adapter) ? 0 : -1;
 }
+''' + validation + r'''
 std::string adapter_cache_identity(const platf::adapter_id_t &adapter) { return std::to_string(adapter.low_part); }
 struct probe_target_t {
   std::string display_name;
@@ -329,9 +410,12 @@ bool refresh_displays(platf::mem_type_e, std::vector<std::string> &, int &index,
 }
 bool ensure_virtual_display_ready(const std::vector<std::string> &names, int &, bool) { return !names.empty(); }
 std::shared_ptr<platf::display_t> make_black_display(const config_t &) { return {}; }
-void confirm_capture_adapter(const config_t &, const platf::display_t &) {}
 void observe_recovery_capture_frame(const std::string &, int) {}
-struct capture_ctx_t { std::shared_ptr<image_event_t> images; config_t config; };
+struct capture_ctx_t {
+  std::shared_ptr<image_event_t> images;
+  config_t config;
+  std::shared_ptr<std::atomic_bool> amf_uses_legacy = std::make_shared<std::atomic_bool>(false);
+};
 using video::capture_config_for_consumers;
 using video::same_capture_pacing;
 using video::same_capture_demand;
@@ -376,6 +460,7 @@ struct run_t {
   }
   explicit run_t(bool event_driven, DXGI_RATIONAL refresh = {0, 1}, int rounded = 0): event_driven_capture(event_driven) {
     check(platf::active == 0, "previous producer released");
+    probe_cache.capture_adapter_handoff_pending = true;
     platf::peak_active = 0; platf::generations = 0;
     platf::desktop_refresh = refresh; platf::desktop_refresh_rounded = rounded;
   }
@@ -570,40 +655,56 @@ int main() {
     config::output_override.reset();
   }
 
-  for (const auto [use_gdi_name, recycled] : {std::pair {false, false}, {true, false}, {true, true}}) {
+  for (const auto [sunshine, spelling, outage, recycled] : {
+         std::tuple {true, 0, 0, false}, {false, 1, 0, false}, {true, 1, 0, false},
+         {true, 2, 0, false}, {true, 2, 0, true}, {true, 2, 1, false}, {true, 2, 2, false},
+         {false, 2, 1, false}, {false, 2, 2, false}, {true, 2, 2, true}}) {
     run_t run(true);
     const std::string gdi = R"(\\.\DISPLAY12)";
-    display_device::active_devices["virtual-device"] = gdi;
+    const auto &uuid = display_device::virtual_uuid;
+    display_device::active_devices[uuid] = gdi;
+    VDISPLAY::sunshine_driver = sunshine;
     run.encoder.native_adapter = amd;
     run.display_names = {"panel", gdi};
     owners["panel"] = amd;
     owners[gdi] = nvidia;
     platf::locked = true;
-    const auto lease = config::set_runtime_output_name_override_impl(use_gdi_name ? gdi : "virtual-device");
+    auto &coordinator = platf::display_helper::Coordinator::instance();
+    coordinator.enumerations = 0;
+    coordinator.fail_on_enumeration = outage == 2 ? 2 : 0;
+    display_device::fail_next_reverse_lookup = outage == 1;
+    const auto lease = config::set_runtime_output_name_override_impl(
+      spelling == 2 ? gdi : spelling == 1 ? "{ABCDEF01-1234-5678-ABCD-123456789ABC}" : uuid);
+    display_device::fail_next_reverse_lookup = false;
+    coordinator.fail_on_enumeration = 0;
     const bool deferred = config::runtime_output_override_is_deferred(lease);
     check(deferred && !config::output_override, "DeferredVirtualPanel keeps the override deferred while locked");
     auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, deferred);
     run.start();
     check(run.disp && run.disp->adapter == amd, "DeferredVirtualPanel opens the effective physical panel");
+    check(capture_adapter_handoff_pending(1), "DeferredVirtualPanel keeps admission pending on the physical panel");
     if (recycled) {
-      display_device::active_devices.erase("virtual-device");
+      display_device::active_devices.erase(uuid);
       display_device::active_devices["replacement-device"] = gdi;
     }
     platf::locked = false;
-    check(config::reapply_on_unlock() && config::output_override == "virtual-device",
-          "DeferredVirtualPanel republishes the original UUID on unlock");
+    check(config::reapply_on_unlock(), "DeferredVirtualPanel republishes on unlock");
     run.display_names = {gdi, "panel"};
     reprobed_adapter = validated_adapter = 0;
     run.recreate();
     if (recycled) {
-      check(!run.disp && !reprobed_adapter, "DeferredVirtualPanel rejects a recycled GDI name");
+      check(config::output_override == uuid && !run.disp && !reprobed_adapter && capture_adapter_handoff_pending(1),
+            "DeferredVirtualPanel rejects a recycled GDI name and keeps admission pending");
     } else {
       check(run.disp && run.disp->adapter == nvidia && reprobed_adapter == nvidia && validated_adapter == nvidia,
-            "DeferredVirtualPanel validates and opens the virtual owner on unlock");
+            spelling == 1 ? "DeferredVirtualPanel opens the same UUID with uppercase hex" :
+            outage ? "DeferredGdiEnumerationOutage opens the original UUID on unlock" :
+                     "DeferredVirtualPanel validates and opens the virtual owner on unlock");
+      check(!capture_adapter_handoff_pending(1), "DeferredVirtualPanel clears pending admission after capture handoff");
     }
     config::output_override.reset();
     display_device::active_devices.erase("replacement-device");
-    display_device::active_devices["virtual-device"] = "requested-output";
+    display_device::active_devices.erase(uuid);
     owners.erase(gdi);
   }
 
@@ -637,6 +738,84 @@ int main() {
       }
       config::output_override.reset();
     }
+  }
+
+  for (const auto [republished_owner, exact_device, compatible, explicit_adapter] : {
+         std::tuple {amd, true, true, false}, {new_amd, true, true, false}, {new_amd, false, true, false},
+         {new_amd, true, false, false}, {new_amd, true, true, true}}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    platf::persistent_ids.clear();
+    owners["requested-output"] = amd;
+    owners["panel"] = nvidia;
+    compatible_adapters = {amd, nvidia};
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel", "ManualReturnRepublishedLuid opens the panel");
+    run.switch_display_event->raise(0);
+    run.recreate();
+    check(run.disp && platf::opened_output == "requested-output", "ManualReturnRepublishedLuid returns to the original UUID");
+    if (!exact_device) config::output_override = "another-device";
+    if (compatible) compatible_adapters.insert(new_amd);
+    if (explicit_adapter) config::video.adapter_name = "missing explicit adapter";
+    owners["requested-output"] = republished_owner;
+    validated_adapter = 0;
+    run.recreate();
+    const bool recovered = exact_device && compatible && !explicit_adapter;
+    check(recovered ? run.disp && run.disp->adapter == republished_owner : !run.disp,
+          "ManualReturnRepublishedLuid reopens only a compatible exact UUID on automatic selection");
+    if (recovered) {
+      validated_adapter = 0;
+      run.recreate();
+      check(run.disp && run.disp->adapter == republished_owner && !validated_adapter,
+            "ManualReturnRepublishedLuid retains the verified LUID after recovery");
+    }
+    config::video = {};
+    config::output_override.reset();
+  }
+
+  for (const auto [result, using_legacy, explicit_encoder, compatible, legacy_succeeds, codec] : {
+         std::tuple {amf_result::success, false, false, true, true, 0},
+         {amf_result::encoder_init, true, false, true, true, 0},
+         {amf_result::encoder_init, false, false, true, true, 0},
+         {amf_result::encoder_init, false, false, true, true, 1},
+         {amf_result::encoder_init, false, true, true, true, 0},
+         {amf_result::encoder_init, false, false, false, true, 0},
+         {amf_result::encoder_init, false, false, true, false, 0},
+         {amf_result::device_setup, false, false, true, true, 0},
+         {amf_result::unsupported, false, false, true, true, 0},
+         {amf_result::unsafe, false, false, true, true, 0}}) {
+    run_t run(true);
+    run.capture_encoder = &amdvce_experimental;
+    config::output_override = "virtual-device";
+    config::video.encoder = explicit_encoder ? "amdvce_experimental" : "";
+    owners["requested-output"] = amd;
+    platf::persistent_ids.clear();
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, true, {}, codec);
+    auto &consumer = run.capture_ctxs.front();
+    consumer.amf_uses_legacy->store(using_legacy);
+    consumer.config.chromaSamplingType = compatible ? 0 : 1;
+    run.start();
+    check(run.disp && run.disp->adapter == amd, "AutomaticAmfRepublishedLuid opens the original capture GPU");
+    owners["requested-output"] = new_amd;
+    native_amf_result = result;
+    legacy_amf_succeeds = legacy_succeeds;
+    native_amf_attempts = legacy_amf_attempts = 0;
+    run.recreate();
+    const bool allows_legacy = using_legacy || (result == amf_result::encoder_init && !explicit_encoder && compatible);
+    const bool recovered = result == amf_result::success || (allows_legacy && legacy_succeeds);
+    check(recovered ? run.disp && run.disp->adapter == new_amd : !run.disp,
+          "AutomaticAmfRepublishedLuid opens only with an eligible working implementation");
+    check((native_amf_attempts > 0) == !using_legacy && (legacy_amf_attempts > 0) == allows_legacy,
+          "AutomaticAmfRepublishedLuid validates the effective implementation and keeps fallback strict");
+    check(validated_amf_codec == codec && consumer.amf_uses_legacy->load() == using_legacy,
+          "AutomaticAmfRepublishedLuid preserves negotiated codec and stream-owned rollback");
+    native_amf_lifecycle_gate.unsafe = false;
+    config::video = {};
+    config::output_override.reset();
   }
 
   for (const int failed_lookups : {0, 1, 2}) {
