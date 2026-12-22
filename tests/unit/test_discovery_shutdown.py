@@ -319,10 +319,9 @@ def main():
     advertised = advertised[advertised.index("  advertised_encoder_capabilities_t advertised_encoder_capabilities("):]
     if "cached_encoder_capabilities(" in video:
         advertised += "\n" + definition(video, "  advertised_encoder_capabilities_t cached_encoder_capabilities(")
-    signature = ("  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);"
-                 if "probe_encoders_impl(" in video else "")
-    probe = definition(video, "  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {"
-                       if signature else "  int probe_encoders() {")
+    probe_marker = "  static std::optional<int> probe_encoders_impl("
+    signature = next((line for line in video.splitlines() if line.startswith(probe_marker) and line.endswith(";")), "")
+    probe = definition(video.split(signature, 1)[1], probe_marker) if signature else definition(video, "  int probe_encoders() {")
     if signature:
         probe += "\n" + definition(video, "  int probe_encoders() {")
     status = video[video.index("    struct encoder_probe_status_t"):video.index("  bool has_attempted_encoder_probe()")]

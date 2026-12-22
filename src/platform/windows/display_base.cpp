@@ -1634,14 +1634,26 @@ namespace platf {
           (!config::video.adapter_pnp_id.empty() || hwdevice_type != mem_type_e::system || config.videoFormat == 3)) {
         // A persistent identity can survive a driver restart. The encoder
         // session initializes again on this device before it can send frames.
-        required_adapter_luid = resolve_adapter({}, config.required_capture_adapter_pnp_id).luid;
+        const auto adapter = resolve_adapter({}, config.required_capture_adapter_pnp_id);
+        if (adapter) {
+          required_adapter_luid = adapter.luid;
+        } else {
+          if (!config::video.adapter_pnp_id.empty() || adapter.status != adapter_resolution_status_e::unknown) {
+            return nullptr;
+          }
+          // SetupAPI can temporarily lose an inferred identity. Keep the exact
+          // validated LUID only while DXGI still finds the output on that GPU.
+          const auto owner = resolve_output_adapter(display_name);
+          if (!owner || !adapter_luid_equal(*owner.luid, *required_adapter_luid) ||
+              (!owner.pnp_id.empty() && !boost::iequals(owner.pnp_id, config.required_capture_adapter_pnp_id))) {
+            return nullptr;
+          }
+        }
+      } else if (config.required_capture_adapter && !config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
+        required_adapter_luid = resolve_adapter(config::video.adapter_name, {}).luid;
       } else if (hwdevice_type == mem_type_e::system && config.videoFormat != 3 && config.required_capture_adapter) {
         // CPU encoding can use the current owner of the selected output.
-        // A legacy adapter selection still constrains which GPU can open it.
-        const auto adapter = config::video.adapter_name.empty() ?
-                               resolve_output_adapter(display_name) :
-                               resolve_adapter(config::video.adapter_name, {});
-        required_adapter_luid = adapter.luid;
+        required_adapter_luid = resolve_output_adapter(display_name).luid;
       }
       if (!required_adapter_luid) {
         return nullptr;

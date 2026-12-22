@@ -43,6 +43,11 @@ namespace display_device {
    */
   [[nodiscard]] std::optional<std::string> active_display_name_for_device_id(const std::string &device_id);
 
+#ifdef _WIN32
+  // A GDI name can be reused. Return the device ID only for an unambiguous active match.
+  [[nodiscard]] std::optional<std::string> active_device_id_for_display_name(const std::string &display_name);
+#endif
+
   enum class output_state_e {
     unknown,
     missing,

@@ -606,6 +606,30 @@ namespace display_device {
     return std::nullopt;
   }
 
+#ifdef _WIN32
+  std::optional<std::string> active_device_id_for_display_name(const std::string &display_name) {
+    if (display_name.empty()) {
+      return std::nullopt;
+    }
+    try {
+      DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
+      WinDisplayDevice dd(std::make_shared<WinApiLayer>());
+      std::optional<std::string> device_id;
+      for (const auto &device : dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal)) {
+        if (boost::iequals(device.m_display_name, display_name)) {
+          if (device_id || device.m_device_id.empty()) {
+            return std::nullopt;
+          }
+          device_id = device.m_device_id;
+        }
+      }
+      return device_id;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+#endif
+
   std::string map_output_name(const std::string &output_name) {
 #ifdef _WIN32
     try {
