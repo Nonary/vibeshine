@@ -3211,6 +3211,25 @@ namespace video {
     bool *amf_init_failed = nullptr
   );
 
+  pyrowave::host::session_params_t pyrowave_session_params(const config_t &config, const sunshine_colorspace_t &colorspace) {
+    pyrowave::host::session_params_t params;
+    params.width = config.width;
+    params.height = config.height;
+    params.yuv444 = config.chromaSamplingType == 1;
+    params.colorspace = colorspace;
+    params.rtx_hdr = config.rtx_hdr_active;
+    params.high_queue_priority = config::get_pyrowave_high_priority();
+    params.framerate = config.framerate;
+    params.bitrate_kbps = config.bitrate;
+    params.framing = config.pyrowave_framing;
+    params.packetsize = config.packetsize;
+    params.frame_header_bytes = config.pyrowave_frame_header_bytes;
+    params.critical_fec_percentage = config::stream.pyrowave_critical_fec_percentage;
+    params.min_parity_shards = config.pyrowave_min_parity_shards;
+    params.critical_fec = params.critical_fec_percentage > 0;
+    return params;
+  }
+
 #ifdef _WIN32
   const encoder_t &capture_consumer_encoder(const encoder_t &encoder, bool amf_uses_legacy) {
     if (&encoder == &amdvce_experimental && amf_uses_legacy) {
@@ -3242,7 +3261,19 @@ namespace video {
     safe::signal_t *shutdown,
     bool amf_uses_legacy
   ) {
-    if (config.videoFormat == 3) {
+    if (consumer_is_pyrowave(config)) {
+  #ifdef SUNSHINE_ENABLE_PYROWAVE
+      if (shutdown && shutdown->peek()) {
+        return false;
+      }
+      const auto colorspace = colorspace_from_client_config(config, candidate->is_hdr() || config.rtx_hdr_active);
+      auto probe = pyrowave::host::make_capture_probe_encoder(pyrowave_session_params(config, colorspace), candidate);
+      if (probe) {
+        std::lock_guard lock {encode_session_teardown_mutex};
+        probe.reset();
+        return !(shutdown && shutdown->peek());
+      }
+  #endif
       return false;
     }
     const auto &encoder = capture_consumer_encoder(capture_encoder, amf_uses_legacy);
@@ -3361,10 +3392,13 @@ namespace video {
       if (display_device::active_device_id_for_display_name(output) != device_id) {
         return false;
       }
-      if (owner.pnp_id.empty() && adapter == producer_config.required_capture_adapter &&
-          config::runtime_output_name_override() == device_id) {
-        // The session's original output is still on its verified adapter.
-        owner.pnp_id = producer_config.required_capture_adapter_pnp_id;
+      if (owner.pnp_id.empty()) {
+        // A monitor change can keep the same verified GPU even when its PnP lookup fails.
+        if (switched_adapter && adapter == previous && !switched_adapter.pnp_id.empty()) {
+          owner.pnp_id = switched_adapter.pnp_id;
+        } else if (adapter == producer_config.required_capture_adapter) {
+          owner.pnp_id = producer_config.required_capture_adapter_pnp_id;
+        }
       }
       switched_device_id = device_id;
       switched_adapter = std::move(owner);
@@ -6779,22 +6813,7 @@ namespace video {
     hdr_info_t pending_hdr_info,
     std::optional<hdr_info_raw_t> &last_hdr_info
   ) {
-    pyrowave::host::session_params_t params;
-    params.width = config.width;
-    params.height = config.height;
-    params.yuv444 = config.chromaSamplingType == 1;
-    params.colorspace = colorspace;
-    params.rtx_hdr = config.rtx_hdr_active;
-    params.high_queue_priority = config::get_pyrowave_high_priority();
-    params.framerate = config.framerate;
-    params.bitrate_kbps = config.bitrate;
-    params.framing = config.pyrowave_framing;
-    params.packetsize = config.packetsize;
-    params.frame_header_bytes = config.pyrowave_frame_header_bytes;
-    params.critical_fec_percentage = config::stream.pyrowave_critical_fec_percentage;
-    params.min_parity_shards = config.pyrowave_min_parity_shards;
-    params.critical_fec = params.critical_fec_percentage > 0;
-
+    const auto params = pyrowave_session_params(config, colorspace);
     auto encoder = pyrowave::host::make_encoder(params, disp);
     if (!encoder) {
       BOOST_LOG(error) << "PyroWave: could not create the encoder for "sv << config.width << 'x' << config.height;

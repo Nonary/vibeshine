@@ -21,6 +21,35 @@ def block(text, marker):
     return text[start:end + 1]
 
 
+def config_declaration_fixture(root):
+    source = (root / 'src/config.cpp').read_text()
+    header = '#include "platform/windows/virtual_display.h"'
+    declarations = block(source, 'namespace VDISPLAY {') if 'namespace VDISPLAY {' in source else ''
+    return r'''
+#include <cstdint>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#define _WIN32 1
+#define BOOST_LOG(level) std::cerr
+''' + (header if any(line.strip() == header for line in source.splitlines()) else '') + '\n' + declarations + r'''
+namespace platf { bool is_lock_screen_active(); }
+namespace config {
+std::shared_mutex g_output_override_mutex;
+std::optional<std::string> g_runtime_output_name_override, g_deferred_virtual_output_name_override;
+std::uint64_t g_runtime_output_override_lease, g_deferred_virtual_output_override_lease;
+std::uint64_t g_next_runtime_output_override_lease;
+void schedule_deferred_virtual_output_reapply();
+''' + '\n'.join(block(source, marker) for marker in (
+        'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl('
+    ) if marker in source) + r'''
+}
+bool classify_without_device_id(const std::string &output) { return VDISPLAY::is_virtual_display_output(output); }
+'''
+
+
 def fixture(root):
     video = (root / 'src/video.cpp').read_text()
     capture = block(video, '  void captureThread(')
@@ -39,8 +68,15 @@ def fixture(root):
                             'recover_virtual_adapter', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
     validation = '\n'.join(block(video, marker) for marker in (
+        'pyrowave::host::session_params_t pyrowave_session_params(',
         'const encoder_t &capture_consumer_encoder(', 'bool legacy_amf_format_compatible(',
         'bool validate_capture_config(') if marker in video)
+    pyrowave_params = block((root / 'src/pyrowave_host.h').read_text(), 'struct session_params_t ') + ';'
+    backend = (root / 'src/platform/windows/pyrowave_encode.cpp').read_text()
+    pyrowave_probe = (block(backend, 'std::unique_ptr<encoder_t> make_capture_probe_encoder(')
+                      if 'make_capture_probe_encoder(' in backend else '')
+    colorspace = block((root / 'src/video_colorspace.cpp').read_text(),
+                       'sunshine_colorspace_t colorspace_from_client_config(')
     handoff = '\n'.join(block(video, marker) for marker in (
         'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter('))
     switch_helper = helpers.get('try_hardware_display_switch', '')
@@ -108,6 +144,7 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
     return r'''
 #include "src/video_capture_source.h"
 #include "src/video_policy.h"
+#include "src/pyrowave_policy.h"
 #include "src/amf/amf_initialization_policy.h"
 #include <algorithm>
 #include <atomic>
@@ -124,6 +161,8 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
 using namespace std::chrono_literals;
 namespace policy = video::policy;
 #define _WIN32 1
+#define SUNSHINE_ENABLE_PYROWAVE 1
+using namespace std::literals;
 using UINT = unsigned;
 struct DXGI_RATIONAL { UINT Numerator, Denominator; };
 struct AVRational { int num, den; };
@@ -145,6 +184,8 @@ struct amd_config_t {
   bool amd_av1_screen_content = false, amd_av1_latency_mode = false;
 };
 struct { std::string adapter_name, adapter_pnp_id, encoder; amd_config_t amd; } video;
+struct { int pyrowave_critical_fec_percentage = 10; } stream;
+bool get_pyrowave_high_priority() { return true; }
 std::optional<std::string> output_override;
 auto runtime_output_name_override() { return output_override; }
 }
@@ -162,8 +203,22 @@ struct config_t {
   bool deferred_virtual_capture = false;
   int videoFormat = 0;
   int chromaSamplingType = 0, dynamicRange = 0, enableIntraRefresh = 0, numRefFrames = 0;
+  bool shared_capture_pyrowave = false;
+  int height = 1080, bitrate = 12000, packetsize = 1200, encoderCscMode = 0;
+  bool rtx_hdr_active = false, prefer_sdr_10bit = false, force_sdr = false;
+  pyrowave::policy::framing_e pyrowave_framing = pyrowave::policy::framing_e::records;
+  std::size_t pyrowave_frame_header_bytes = pyrowave::protocol::FRAME_HEADER_BYTES;
+  std::size_t pyrowave_min_parity_shards = 2;
 };
-namespace video { using config_t = ::config_t; }
+namespace video {
+using config_t = ::config_t;
+enum class colorspace_e { rec601, rec709, bt2020sdr, bt2020 };
+struct sunshine_colorspace_t { colorspace_e colorspace; bool full_range; unsigned bit_depth; };
+''' + colorspace + r'''
+}
+using video::colorspace_from_client_config;
+using video::sunshine_colorspace_t;
+using video::consumer_is_pyrowave;
 using video::capture_source_e;
 namespace platf {
 struct img_t { int capture_id; };
@@ -209,13 +264,17 @@ int desktop_refresh_rounded = 0;
 struct display_t {
   int adapter = 0;
   int recovery_capture_instance = 0;
+  bool stable_images;
+  bool is_hdr() const { return true; }
+  auto alloc_img() const { return std::make_shared<img_t>(); }
+  int dummy_img(img_t *img) const { img->capture_id = adapter; return 0; }
   auto capture_adapter_id() const { return std::optional {adapter_id_t {0, adapter}}; }
   bool is_codec_supported(const std::string &, const config_t &) const { return true; }
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
   int display_refresh_rate_rounded = 0;
-  explicit display_t(const config_t &config) {
+  explicit display_t(const config_t &config): stable_images(config.shared_capture_pyrowave) {
     display_refresh_rate = desktop_refresh;
     display_refresh_rate_rounded = desktop_refresh_rounded;
 ''' + rate_init + r'''
@@ -365,6 +424,25 @@ int native_amf_attempts = 0, legacy_amf_attempts = 0, validated_amf_codec = -1;
 bool legacy_amf_succeeds = true;
 std::set<int> compatible_adapters;
 int validated_adapter = 0;
+std::mutex encode_session_teardown_mutex;
+namespace pyrowave::host {
+''' + pyrowave_params + r'''
+struct encoder_t { virtual ~encoder_t() = default; };
+std::set<int> compatible_adapters;
+int validated_adapter = 0;
+session_params_t validated_params;
+struct encoder_impl_t: encoder_t {
+  bool initialize(platf::img_t &image) {
+    validated_adapter = image.capture_id;
+    return compatible_adapters.contains(validated_adapter);
+  }
+};
+auto make_encoder_impl(const session_params_t &params, const std::shared_ptr<platf::display_t> &) {
+  validated_params = params;
+  return std::make_unique<encoder_impl_t>();
+}
+''' + pyrowave_probe + r'''
+}
 int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config,
                     safe::signal_t *, int, bool &amf_retry, bool *amf_init_failed = nullptr) {
   validated_adapter = disp->adapter;
@@ -740,6 +818,55 @@ int main() {
     }
   }
 
+  for (const bool manual_switch : {false, true}) {
+    for (const bool supported : {false, true}) {
+      run_t run(true);
+      config::output_override = "virtual-device";
+      run.display_names.emplace_back("panel");
+      owners["requested-output"] = amd;
+      owners["panel"] = new_amd;
+      platf::persistent_ids.clear();
+      auto web = run.add(60, 0, amd, capture_source_e::active_output, true, {}, 0);
+      run.start();
+      check(run.disp && run.disp->adapter == amd && !run.disp->stable_images,
+            "SharedPyroWave starts on the WebRTC adapter");
+
+      auto game = std::make_shared<image_event_t>();
+      config_t negotiated {30, 0, 30000, 2560};
+      negotiated.videoFormat = pyrowave::protocol::BITSTREAM_FORMAT;
+      negotiated.chromaSamplingType = 1;
+      negotiated.dynamicRange = 1;
+      check(run.capture_ctx_queue->try_raise(capture_ctx_t {game, negotiated}), "admit the PyroWave peer");
+      run.tick();
+      check(run.disp && run.disp->adapter == amd && run.disp->stable_images,
+            "SharedPyroWave adds stable images without changing the adapter");
+
+      run.encoder.native_adapter = new_amd;
+      validated_adapter = pyrowave::host::validated_adapter = 0;
+      pyrowave::host::compatible_adapters = supported ? std::set<int> {new_amd} : std::set<int> {};
+      if (manual_switch) {
+        run.switch_display_event->raise(1);
+      } else {
+        owners["requested-output"] = new_amd;
+      }
+      run.recreate();
+      const auto &params = pyrowave::host::validated_params;
+      check(validated_adapter == new_amd && pyrowave::host::validated_adapter == new_amd &&
+              params.width == 2560 && params.height == 1080 && params.framerate == 30 &&
+              params.yuv444 && params.colorspace.bit_depth == 10 && params.colorspace.colorspace == video::colorspace_e::bt2020,
+            "SharedPyroWave validates both consumers and the negotiated PyroWave mode on the candidate adapter");
+      if (supported) {
+        check(run.disp && run.disp->adapter == new_amd && run.disp->stable_images && run.producer_config.videoFormat == 0 &&
+                platf::opened_output == (manual_switch ? "panel" : "requested-output"),
+              "SharedPyroWave accepts a compatible display with stable images");
+      } else {
+        check(manual_switch ? run.disp && run.disp->adapter == amd && run.disp->stable_images : !run.disp,
+              "SharedPyroWave rejects a candidate without PyroWave support");
+      }
+      config::output_override.reset();
+    }
+  }
+
   for (const auto [republished_owner, exact_device, compatible, explicit_adapter] : {
          std::tuple {amd, true, true, false}, {new_amd, true, true, false}, {new_amd, false, true, false},
          {new_amd, true, false, false}, {new_amd, true, true, true}}) {
@@ -898,6 +1025,33 @@ int main() {
           return_owner == amd ? "ManualSwitchPnpRecovery reopens the original device after its LUID changes" :
                                 "ManualSwitchPnpRecovery keeps the distinct adapter when returning to the original output");
     config::output_override.reset();
+  }
+  for (const auto [owner, missing_pnp, restart] : {
+         std::tuple {amd, true, true}, {amd, false, true}, {amd, true, false}, {nvidia, true, false}}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    platf::configured_adapters["amd-pnp"] = amd;
+    platf::persistent_ids = missing_pnp ? std::map<int, std::string> {} : std::map<int, std::string> {{amd, "amd-pnp"}};
+    owners["requested-output"] = amd;
+    owners["panel"] = owner;
+    compatible_adapters = {nvidia};
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, true, "amd-pnp");
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && run.disp->adapter == owner,
+          "ManualPanelPnpRecovery opens the selected panel");
+    if (restart) {
+      platf::configured_adapters["amd-pnp"] = new_amd;
+      platf::persistent_ids = {{new_amd, "amd-pnp"}};
+      owners["requested-output"] = owners["panel"] = new_amd;
+    }
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && run.disp->adapter == (restart ? new_amd : owner),
+          "ManualPanelPnpRecovery reopens the same panel after re-enumeration or an ordinary reinit");
+    config::output_override.reset();
+    platf::persistent_ids.clear();
   }
   {
     run_t run(true);
@@ -1081,12 +1235,32 @@ def main():
     if 'await_capture_config' not in (root / 'src/video_capture_source.h').read_text():
         text = text.replace('using video::await_capture_config;', '')
     with tempfile.TemporaryDirectory(prefix='capture-demand-') as directory:
-        source = Path(directory) / 'fixture.cpp'
+        directory = Path(directory)
+        # Compile the actual header with minimal SDK types. The config slice must
+        # resolve its own declarations, independently of the classifier definition.
+        (directory / 'winsock2.h').touch()
+        (directory / 'windows.h').write_text('''
+#pragma once
+using HRESULT = long;
+using LSTATUS = long;
+using LONG = long;
+using HANDLE = void *;
+struct GUID {};
+struct LUID {};
+constexpr HRESULT E_NOTIMPL = -1;
+constexpr LONG ERROR_NOT_SUPPORTED = 50;
+''')
+        config_source = directory / 'config_declarations.cpp'
+        config_source.write_text(config_declaration_fixture(root))
+        config_check = subprocess.run([compiler, '-std=c++23', '-fsyntax-only', '-I' + str(directory),
+                                       '-I' + str(root), '-I' + str(root / 'src'), str(config_source)])
+        source = directory / 'fixture.cpp'
         source.write_text(text)
-        binary = Path(directory) / 'fixture'
+        binary = directory / 'fixture'
         subprocess.run([compiler, '-std=c++23', '-pthread', '-I' + str(root), str(source),
                         str(root / 'src/video_policy.cpp'), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
+        config_check.check_returncode()
 
 
 if __name__ == '__main__':

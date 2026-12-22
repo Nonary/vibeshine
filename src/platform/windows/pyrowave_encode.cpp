@@ -106,6 +106,11 @@ namespace pyrowave::host {
                         << " (shard payload "sv << framing.shard_payload << "), budget "sv << budget.bytes_per_frame() << " bytes/frame"sv;
       }
 
+      bool initialize(platf::img_t &image) {
+        auto *img = dynamic_cast<platf::dxgi::img_d3d_t *>(&image);
+        return img && img->capture_texture && create_core(*img);
+      }
+
       int encode(platf::img_t &img_base, std::vector<std::uint8_t> &out, std::size_t &critical_bytes) override {
         critical_bytes = 0;
         if (failed) {
@@ -386,18 +391,34 @@ namespace pyrowave::host {
       logging::min_max_avg_periodic_logger<double> encode_rate_logger;
       logging::min_max_avg_periodic_logger<std::size_t> budget_logger;
     };
+
+    std::unique_ptr<encoder_impl_t> make_encoder_impl(const session_params_t &params, std::shared_ptr<platf::display_t> display) {
+      if (params.framerate <= 0 || params.bitrate_kbps <= 0 || policy::max_frame_bytes(params.packetsize) == 0) {
+        BOOST_LOG(error) << "PyroWave: invalid negotiated frame rate, bitrate or packet size"sv;
+        return nullptr;
+      }
+      if (params.width <= 0 || params.height <= 0 || (!params.yuv444 && ((params.width & 1) || (params.height & 1)))) {
+        BOOST_LOG(error) << "PyroWave: invalid stream size "sv << params.width << 'x' << params.height;
+        return nullptr;
+      }
+      return std::make_unique<encoder_impl_t>(params, std::move(display));
+    }
   }  // namespace
 
   std::unique_ptr<encoder_t> make_encoder(const session_params_t &params, std::shared_ptr<platf::display_t> display) {
-    if (params.framerate <= 0 || params.bitrate_kbps <= 0 || policy::max_frame_bytes(params.packetsize) == 0) {
-      BOOST_LOG(error) << "PyroWave: invalid negotiated frame rate, bitrate or packet size"sv;
+    return make_encoder_impl(params, std::move(display));
+  }
+
+  std::unique_ptr<encoder_t> make_capture_probe_encoder(const session_params_t &params, const std::shared_ptr<platf::display_t> &display) {
+    auto encoder = make_encoder_impl(params, display);
+    if (!encoder) {
       return nullptr;
     }
-    if (params.width <= 0 || params.height <= 0 || (!params.yuv444 && ((params.width & 1) || (params.height & 1)))) {
-      BOOST_LOG(error) << "PyroWave: invalid stream size "sv << params.width << 'x' << params.height;
+    auto image = display->alloc_img();
+    if (!image || display->dummy_img(image.get()) || !encoder->initialize(*image)) {
       return nullptr;
     }
-    return std::make_unique<encoder_impl_t>(params, std::move(display));
+    return encoder;
   }
 
   bool probe(const std::optional<platf::adapter_id_t> &adapter, std::string &detail) {

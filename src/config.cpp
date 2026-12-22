@@ -71,6 +71,7 @@
   #include "platform/windows/hotkey_manager.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/rtx_hdr_runtime.h"
+  #include "platform/windows/virtual_display.h"
 
   #include <shellapi.h>
   #include <Windows.h>
@@ -83,14 +84,6 @@
 
 namespace fs = std::filesystem;
 using namespace std::literals;
-
-#ifdef _WIN32
-namespace VDISPLAY {
-  bool is_virtual_display_output(const std::string &output_identifier);
-  bool is_virtual_display_selection(const std::string &output_identifier);
-  bool has_active_physical_display();
-}  // namespace VDISPLAY
-#endif
 
 #define CA_DIR "credentials"
 #define PRIVATE_KEY_FILE CA_DIR "/cakey.pem"
