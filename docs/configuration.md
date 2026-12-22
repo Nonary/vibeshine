@@ -4862,8 +4862,9 @@ distribution, not only a single maximum. Restore `0` if there is no repeatable b
             not guarantee that a keyframe or scene change can be sent with FEC: that limit depends on the packet size
             and FEC percentage, not on this option. In a five minute HEVC 4K60 test at 119 Mbit/s (RX 9070 XT, packet
             size 1024, 20% FEC), frames too large to carry FEC fell from 156 to 6, so some still occurred.
-            CBR pads static scenes with filler data, so the stream uses the full bitrate even when the screen does
-            not change. The default AMD rate control (this option off) pads the same way.
+            CBR can add filler data to easy-to-encode frames, increasing bandwidth in static scenes. The encoded video
+            can reach the target bitrate when frames continue at the negotiated rate. If capture slows, the video
+            bitrate can be lower. The default AMD rate control (this option off) can also add filler data.
             @note{This option only applies for H.264 and HEVC when using VA-API [encoder](#encoder) on AMD GPUs.}
         </td>
     </tr>
