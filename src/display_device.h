@@ -5,9 +5,11 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 // lib includes
@@ -46,6 +48,17 @@ namespace display_device {
 #ifdef _WIN32
   // A GDI name can be reused. Return the device ID only for an unambiguous active match.
   [[nodiscard]] std::optional<std::string> active_device_id_for_display_name(const std::string &display_name);
+
+  struct active_display_source_t {
+    std::int32_t adapter_high_part;
+    std::uint32_t adapter_low_part;
+    std::uint32_t source_id;
+    std::set<std::string> device_ids;
+
+    bool operator==(const active_display_source_t &) const = default;
+  };
+  // All active paths with this name must refer to one adapter and source.
+  [[nodiscard]] std::optional<active_display_source_t> active_display_source_for_display_name(const std::string &display_name);
 #endif
 
   enum class output_state_e {

@@ -63,7 +63,8 @@ def fixture(root):
     retry_loop = capture.index(loop, capture.index('std::size_t display_retry_failures = 0;', reinit))
     retry = block(capture[retry_loop:], loop).replace(loop, 'for (int attempt = 0; attempt < 2; ++attempt)', 1)
     helpers = {name: block(capture, f'const auto {name} = ') + ';'
-               for name in ('clear_manual_display_switch', 'matches_device_id', 'resolve_capture_device', 'take_display_recovery_request',
+               for name in ('clear_manual_display_switch', 'matches_device_id', 'resolve_capture_device', 'switched_device_id',
+                            'recovery_is_published', 'take_display_recovery_request',
                             'validate_capture_encoder', 'try_hardware_display_switch',
                             'revalidate_startup_adapter', 'validate_opened_adapter',
                             'recover_virtual_adapter', 'apply_pending_display_switch')
@@ -97,16 +98,22 @@ def fixture(root):
     windows = (root / 'src/platform/windows/display_base.cpp').read_text()
     display_factory = windows[windows.index('  std::shared_ptr<display_t> display('):windows.index('    const auto &capture_mode = config::video.capture;')]
     display_device = (root / 'src/display_device.cpp').read_text()
-    device_lookup = (block(display_device, 'std::optional<std::string> active_device_id_for_display_name(')
-                     if 'active_device_id_for_display_name(' in display_device else '')
+    device_header = (root / 'src/display_device.h').read_text()
+    device_lookup = block(device_header, 'struct active_display_source_t ') + ';\n'
+    device_lookup += '\n'.join(block(display_device, marker) for marker in (
+        'std::optional<active_display_source_t> active_display_source_for_display_name(',
+        'std::optional<std::string> active_device_id_for_display_name('))
     config_source = (root / 'src/config.cpp').read_text()
+    config_header = (root / 'src/config.h').read_text()
+    output_recovery_type = block(config_header, 'struct runtime_output_recovery_t ') + ';'
     reapply_worker = config_source[config_source.index('    struct deferred_virtual_output_reapply_worker_t'):
                                    config_source.index('\n#endif\n\n    std::uint64_t set_runtime_output_name_override_impl(')]
     reapply_worker = reapply_worker.replace('std::condition_variable wake;', 'reapply_wake_t wake;').replace(
         'void schedule_deferred_virtual_output_reapply()', 'void schedule_reapply_worker()')
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
-        'bool runtime_output_override_is_deferred(') if marker in config_source)
+        'bool runtime_output_override_is_deferred(', 'void request_runtime_output_recovery(',
+        'std::optional<runtime_output_recovery_t> published_runtime_output_recovery(') if marker in config_source)
     driver_test = ''
     for driver in ('sunshine', 'sudovda'):
         backend = (root / f'src/platform/windows/virtual_display_{driver}.cpp').read_text()
@@ -191,7 +198,11 @@ AVRational framerateX100_to_rational(int value) {
 }
 #define BOOST_LOG(level) std::cerr
 namespace platf {
-struct adapter_id_t { int high_part, low_part; bool operator==(const adapter_id_t &) const = default; };
+struct adapter_id_t {
+  std::int32_t high_part;
+  std::uint32_t low_part;
+  bool operator==(const adapter_id_t &) const = default;
+};
 enum class mem_type_e { dxgi, system };
 }
 namespace config {
@@ -240,7 +251,7 @@ using video::capture_source_e;
 namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
-struct LUID { int LowPart, HighPart; };
+struct LUID { std::uint32_t LowPart; std::int32_t HighPart; };
 std::atomic_bool locked = false;
 bool is_lock_screen_active() { return locked; }
 bool adapter_luid_equal(const LUID &a, const LUID &b) {
@@ -251,10 +262,12 @@ struct adapter_resolution_t {
   std::optional<LUID> luid;
   std::string pnp_id {};
   adapter_resolution_status_e status = adapter_resolution_status_e::resolved;
+  std::string description;
   explicit operator bool() const { return luid.has_value(); }
 };
 std::map<std::string, int> output_owners {{"requested-output", 0}};
 std::map<std::string, int> configured_adapters;
+std::map<int, std::string> adapter_descriptions {{1, "AMD"}, {2, "NVIDIA"}, {3, "AMD"}};
 std::map<int, std::string> persistent_ids;
 auto missing_identity_status = adapter_resolution_status_e::unknown;
 std::string opened_output;
@@ -270,12 +283,14 @@ adapter_resolution_t resolve_output_adapter(const std::string &output) {
   }
   const auto found = output_owners.find(output);
   if (found == output_owners.end()) return {std::nullopt, {}, adapter_resolution_status_e::not_found};
-  return {LUID {found->second, 0}, persistent_ids[found->second]};
+  return {LUID {static_cast<std::uint32_t>(found->second), 0}, persistent_ids[found->second], adapter_resolution_status_e::resolved,
+          adapter_descriptions[found->second]};
 }
 adapter_resolution_t resolve_adapter(const std::string &name, const std::string &pnp) {
   const auto found = configured_adapters.find(pnp.empty() ? name : pnp);
   if (found == configured_adapters.end()) return {std::nullopt, {}, missing_identity_status};
-  return {LUID {found->second, 0}, persistent_ids[found->second]};
+  return {LUID {static_cast<std::uint32_t>(found->second), 0}, persistent_ids[found->second],
+          adapter_resolution_status_e::resolved, adapter_descriptions[found->second]};
 }
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
@@ -286,7 +301,7 @@ struct display_t {
   bool is_hdr() const { return true; }
   auto alloc_img() const { return std::make_shared<img_t>(); }
   int dummy_img(img_t *img) const { img->capture_id = adapter; return 0; }
-  auto capture_adapter_id() const { return std::optional {adapter_id_t {0, adapter}}; }
+  auto capture_adapter_id() const { return std::optional {adapter_id_t {0, static_cast<std::uint32_t>(adapter)}}; }
   bool is_codec_supported(const std::string &, const config_t &) const { return true; }
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
@@ -333,7 +348,6 @@ std::optional<std::string> active_display_name_for_device_id(const std::string &
 enum class DisplayRecoveryBehavior { Skip };
 struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
 enum class DeviceEnumerationDetail { Minimal };
-struct WinApiLayer {};
 struct device_t {
   std::string m_device_id, m_display_name, m_monitor_device_path, m_friendly_name;
   std::optional<int> m_edid;
@@ -349,14 +363,40 @@ auto enumerate_devices() {
 }
 bool fail_next_reverse_lookup = false;
 int empty_reverse_lookups = 0;
+bool inventory_available() {
+  if (std::exchange(fail_next_reverse_lookup, false)) return false;
+  if (empty_reverse_lookups <= 0) return true;
+  --empty_reverse_lookups;
+  return false;
+}
+enum class QueryType { Active };
+struct active_path_t {
+  struct {
+    struct { std::uint32_t LowPart; std::int32_t HighPart; } adapterId;
+    std::uint32_t id;
+  } sourceInfo;
+  std::string name, device_id;
+};
+struct path_data_t { std::vector<active_path_t> m_paths; };
+struct WinApiLayer {
+  std::optional<path_data_t> queryDisplayConfig(QueryType) {
+    if (!inventory_available()) return std::nullopt;
+    static std::map<std::string, std::uint32_t> source_ids;
+    path_data_t topology;
+    for (const auto &[id, name] : active_devices) {
+      const auto owner = static_cast<std::uint32_t>(platf::output_owners.at(name));
+      const auto source = source_ids.try_emplace(id == "another-panel" ? id : name, source_ids.size()).first->second;
+      topology.m_paths.push_back({{{owner, 0}, source}, name, id});
+    }
+    return topology;
+  }
+  std::string getDisplayName(const active_path_t &path) { return path.name; }
+  std::string getDeviceId(const active_path_t &path) { return path.device_id; }
+};
 struct WinDisplayDevice {
   explicit WinDisplayDevice(std::shared_ptr<WinApiLayer>) {}
   std::vector<device_t> enumAvailableDevices(DeviceEnumerationDetail) {
-    if (std::exchange(fail_next_reverse_lookup, false)) return {};
-    if (empty_reverse_lookups > 0) {
-      --empty_reverse_lookups;
-      return {};
-    }
+    if (!inventory_available()) return {};
     return enumerate_devices();
   }
 };
@@ -396,11 +436,13 @@ bool apply_pending_if_ready(const std::function<bool()> &) { return false; }
 }
 namespace config {
 using runtime_output_override_lease_t = std::uint64_t;
+''' + output_recovery_type + r'''
 std::shared_mutex g_output_override_mutex;
 auto &g_runtime_output_name_override = output_override;
 std::optional<std::string> g_deferred_virtual_output_name_override;
 std::uint64_t g_runtime_output_override_lease = 0, g_deferred_virtual_output_override_lease = 0;
 std::uint64_t g_next_runtime_output_override_lease = 0;
+std::uint64_t g_runtime_output_recovery_lease = 0;
 std::counting_semaphore<> reapply_idle {0};
 struct reapply_wake_t {
   std::condition_variable cv;
@@ -586,7 +628,7 @@ struct run_t {
   formats_t formats;
   encoder_t encoder {&formats};
   const encoder_t *capture_encoder = &encoder;
-  std::optional<std::string> switched_device_id;
+  std::optional<display_device::active_display_source_t> switched_source;
   bool rebound_startup_adapter = false;
   std::vector<std::string> display_names {"requested-output"};
   int display_p = 0;
@@ -599,7 +641,7 @@ struct run_t {
     auto images = std::make_shared<image_event_t>();
     config_t config {fps, x100, fps * 1000};
     if (adapter) {
-      config.required_capture_adapter = platf::adapter_id_t {0, *adapter};
+      config.required_capture_adapter = platf::adapter_id_t {0, static_cast<std::uint32_t>(*adapter)};
       config.required_capture_adapter_pnp_id = pnp_id.empty() ? config::video.adapter_pnp_id : pnp_id;
     }
     if (automatic_hardware) {
@@ -627,14 +669,15 @@ struct run_t {
     std::size_t display_retry_failures = 0;
 ''' + (shared_helpers or switch_helper) + retry + r'''
   }
-  std::optional<std::string> switched_output;
+  std::string switched_output;
   platf::adapter_resolution_t switched_adapter;
   std::shared_ptr<safe::event_t<int>> switch_display_event = std::make_shared<safe::event_t<int>>();
   std::uint64_t switch_display_generation = 0;
   std::optional<std::string> pending_switch_output;
   std::shared_ptr<safe::event_t<std::string>> recover_capture_display_event = std::make_shared<safe::event_t<std::string>>();
   std::uint64_t recover_capture_display_generation = 0;
-  std::optional<std::string> required_reopen_device_id;
+  config::runtime_output_override_lease_t handled_recovery_lease = 0;
+  std::optional<config::runtime_output_recovery_t> required_reopen;
   bool tick() {
 ''' + callback + r'''
     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});
@@ -724,6 +767,32 @@ int main() {
     run.recreate();
     check(!run.disp, "recovery cannot bind a different GPU without a switch");
     config::video.adapter_name.clear();
+  }
+
+  for (const auto [inferred_pnp, explicit_pnp, same_description] : {
+         std::tuple {true, false, true}, {false, false, true}, {true, true, true}, {true, false, false}}) {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    config::video.adapter_name = "AMD";
+    config::video.adapter_pnp_id = explicit_pnp ? "amd-pnp" : "";
+    platf::configured_adapters = {{"AMD", amd}, {"amd-pnp", amd}};
+    owners["requested-output"] = amd;
+    owners["panel"] = same_description ? new_amd : nvidia;
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, false, inferred_pnp ? "amd-pnp" : "");
+    run.start();
+    check(run.disp && run.disp->adapter == amd, "LegacyNameSwitch starts on the preferred adapter");
+    run.switch_display_event->raise(1);
+    run.tick();
+    if (same_description && !explicit_pnp) {
+      check(run.disp && run.disp->adapter == new_amd && platf::opened_output == "panel",
+            inferred_pnp ? "LegacyNameSwitch accepts a second matching adapter with an inferred PnP ID" :
+                           "LegacyNameSwitch accepts a second matching adapter without an inferred PnP ID");
+    } else {
+      check(!run.disp || platf::opened_output == "requested-output",
+            explicit_pnp ? "LegacyNameSwitch honors explicit PnP binding" :
+                           "LegacyNameSwitch rejects a different adapter description");
+    }
+    config::video = {};
   }
 
   for (const auto type : {platf::mem_type_e::system, platf::mem_type_e::dxgi}) {
@@ -1121,6 +1190,33 @@ int main() {
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
   }
+  for (const auto [cloned, change_membership] : {std::pair {false, false}, {true, false}, {true, true}}) {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = nvidia;
+    if (cloned) display_device::active_devices["clone-target"] = "panel";
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    if (change_membership) {
+      platf::before_native_open = [] {
+        display_device::active_devices.erase("clone-target");
+        display_device::active_devices["replacement-target"] = "panel";
+      };
+    }
+    platf::native_attempts.clear();
+    run.switch_display_event->raise(1);
+    run.tick();
+    const auto expected = change_membership ? "requested-output" : "panel";
+    check(run.disp && platf::opened_output == expected && platf::native_attempts["panel"] == 1,
+          change_membership ? "ManualSwitchToClonedSource rejects changed membership during open" :
+          cloned ? "ManualSwitchToClonedSource opens the shared source" : "ManualSwitchToClonedSource still opens a unique panel");
+    run.switch_display_event->raise(-1);
+    run.tick();
+    check(run.disp && platf::opened_output == expected, "ManualSwitchToClonedSource retains the verified output");
+    platf::before_native_open = {};
+    display_device::active_devices.erase("clone-target");
+    display_device::active_devices.erase("replacement-target");
+  }
   for (const bool compatible : {true, false}) {
     run_t run(true);
     config::output_override = "virtual-device";
@@ -1290,6 +1386,47 @@ int main() {
           "WebRtcRecreationAfterPanelSwitch opens the recreated device by its published UUID");
     display_device::active_devices = {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
     config::output_override.reset();
+  }
+  for (const std::string_view superseded : {"never", "while-locked", "during-open"}) {
+    run_t run(true);
+    config::set_runtime_output_name_override_with_lease("virtual-device");
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = owners["panel"] = owners["recovered-output"] = nvidia;
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel", "DeferredRecreationAfterPanelSwitch starts on the panel");
+    platf::locked = true;
+    const auto &device_id = display_device::virtual_uuid;
+    display_device::active_devices = {{device_id, "recovered-output"}, {"panel-device", "panel"},
+                                      {"other-monitor", "requested-output"}};
+    run.display_names = {"panel", "requested-output", "recovered-output"};
+    mail::manager = {run.switch_display_event, run.recover_capture_display_event};
+    notify_webrtc_recreation(device_id);
+    run.tick();
+    check(!config::output_override && run.disp && platf::opened_output == "panel",
+          "DeferredRecreationAfterPanelSwitch retains the panel while locked");
+    run.recover_capture_display_event->raise("other-virtual-device");
+    run.switch_display_event->raise(-1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel",
+          "DeferredRecreationAfterPanelSwitch ignores unrelated recovery");
+    if (superseded == "while-locked") config::set_runtime_output_name_override_with_lease(device_id);
+    platf::locked = false;
+    check(config::reapply_on_unlock(), "DeferredRecreationAfterPanelSwitch publishes the deferred override");
+    if (superseded == "during-open") {
+      platf::before_native_open = [&] { config::set_runtime_output_name_override_with_lease(device_id); };
+    }
+    run.switch_display_event->raise(-1);
+    run.tick();
+    check(config::output_override == device_id && run.disp &&
+          platf::opened_output == (superseded == "never" ? "recovered-output" : "panel"),
+          superseded == "never" ? "DeferredRecreationAfterPanelSwitch opens the recreated UUID on unlock" :
+                                   "DeferredRecreationAfterPanelSwitch discards a superseded lease for the same UUID");
+    platf::before_native_open = {};
+    display_device::active_devices = {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
+    config::set_runtime_output_name_override_impl(std::nullopt);
   }
   {
     run_t run(true);

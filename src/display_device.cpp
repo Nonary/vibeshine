@@ -607,6 +607,47 @@ namespace display_device {
   }
 
 #ifdef _WIN32
+  std::optional<active_display_source_t> active_display_source_for_display_name(const std::string &display_name) {
+    if (display_name.empty()) {
+      return std::nullopt;
+    }
+    try {
+      DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
+      WinApiLayer api;
+      auto topology = api.queryDisplayConfig(QueryType::Active);
+      if (!topology || topology->m_paths.empty()) {
+        topology = api.queryDisplayConfig(QueryType::Active);
+        if (!topology) {
+          return std::nullopt;
+        }
+      }
+      std::optional<active_display_source_t> source;
+      for (const auto &path : topology->m_paths) {
+        const auto name = api.getDisplayName(path);
+        if (name.empty()) {
+          return std::nullopt;
+        }
+        if (!boost::iequals(name, display_name)) {
+          continue;
+        }
+        const auto &info = path.sourceInfo;
+        if (!source) {
+          source = active_display_source_t {info.adapterId.HighPart, info.adapterId.LowPart, info.id, {}};
+        } else if (source->adapter_high_part != info.adapterId.HighPart ||
+                   source->adapter_low_part != info.adapterId.LowPart || source->source_id != info.id) {
+          return std::nullopt;
+        }
+        auto device_id = api.getDeviceId(path);
+        if (device_id.empty() || !source->device_ids.insert(std::move(device_id)).second) {
+          return std::nullopt;
+        }
+      }
+      return source;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
   std::optional<std::string> active_device_id_for_display_name(const std::string &display_name) {
     if (display_name.empty()) {
       return std::nullopt;

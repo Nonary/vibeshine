@@ -1630,8 +1630,16 @@ namespace platf {
         .LowPart = required_adapter->low_part,
         .HighPart = required_adapter->high_part,
       };
-      if (!config.required_capture_adapter_pnp_id.empty() &&
-          (!config::video.adapter_pnp_id.empty() || hwdevice_type != mem_type_e::system || config.videoFormat == 3)) {
+      if (config.required_capture_adapter && !config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
+        // Description-only selection can follow the output to another GPU
+        // with the same description, even when startup inferred a PnP ID.
+        const auto owner = display_name.empty() ? resolve_adapter(config::video.adapter_name, {}) : resolve_output_adapter(display_name);
+        if (!owner || owner.description != config::video.adapter_name) {
+          return nullptr;
+        }
+        required_adapter_luid = owner.luid;
+      } else if (!config.required_capture_adapter_pnp_id.empty() &&
+                 (!config::video.adapter_pnp_id.empty() || hwdevice_type != mem_type_e::system || config.videoFormat == 3)) {
         // A persistent identity can survive a driver restart. The encoder
         // session initializes again on this device before it can send frames.
         const auto adapter = resolve_adapter({}, config.required_capture_adapter_pnp_id);
@@ -1649,8 +1657,6 @@ namespace platf {
             return nullptr;
           }
         }
-      } else if (config.required_capture_adapter && !config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
-        required_adapter_luid = resolve_adapter(config::video.adapter_name, {}).luid;
       } else if (hwdevice_type == mem_type_e::system && config.videoFormat != 3 && config.required_capture_adapter) {
         // CPU encoding can use the current owner of the selected output.
         required_adapter_luid = resolve_output_adapter(display_name).luid;

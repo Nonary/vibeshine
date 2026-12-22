@@ -3346,13 +3346,17 @@ namespace video {
 #ifdef _WIN32
     const auto recover_capture_display_event = mail::man->event<std::string>(mail::recover_capture_display);
     auto recover_capture_display_generation = recover_capture_display_event->generation();
-    std::optional<std::string> required_reopen_device_id;
-    std::optional<std::string> switched_device_id;
+    const auto initial_recovery = config::published_runtime_output_recovery();
+    auto handled_recovery_lease = initial_recovery ? initial_recovery->lease : 0;
+    std::optional<config::runtime_output_recovery_t> required_reopen;
+    std::optional<display_device::active_display_source_t> switched_source;
+    std::string switched_output;
     platf::adapter_resolution_t switched_adapter;
     bool rebound_startup_adapter = false;
 
     const auto clear_manual_display_switch = [&]() {
-      switched_device_id.reset();
+      switched_source.reset();
+      switched_output.clear();
       switched_adapter = {};
     };
 
@@ -3368,18 +3372,36 @@ namespace video {
       return std::nullopt;
     };
 
+    const auto switched_device_id = [&]() -> std::optional<std::string> {
+      if (switched_source && switched_source->device_ids.size() == 1) {
+        return *switched_source->device_ids.begin();
+      }
+      return std::nullopt;
+    };
+
+    const auto recovery_is_published = [&]() {
+      if (required_reopen->lease) {
+        const auto recovery = config::published_runtime_output_recovery();
+        return recovery && recovery->lease == required_reopen->lease;
+      }
+      return matches_device_id(config::runtime_output_name_override(), required_reopen->device_id);
+    };
+
     const auto take_display_recovery_request = [&]() {
       const auto requested = recover_capture_display_event->view_if_newer(recover_capture_display_generation);
-      if (!required_reopen_device_id && (!requested || !switched_device_id)) {
-        return;
+      if (required_reopen && !recovery_is_published()) {
+        required_reopen.reset();
       }
-      const auto published = config::runtime_output_name_override();
-      if (required_reopen_device_id && !matches_device_id(published, *required_reopen_device_id)) {
-        required_reopen_device_id.reset();
+      // The recovery lease becomes visible to capture only once its output is published.
+      if (const auto recovery = config::published_runtime_output_recovery(); recovery && recovery->lease != handled_recovery_lease) {
+        handled_recovery_lease = recovery->lease;
+        if (switched_source) {
+          required_reopen = recovery;
+          pending_switch_output.reset();
+        }
       }
-      if (requested && switched_device_id && matches_device_id(published, *requested)) {
-        required_reopen_device_id = requested;
-        clear_manual_display_switch();
+      if (!required_reopen && requested && switched_source && matches_device_id(config::runtime_output_name_override(), *requested)) {
+        required_reopen = config::runtime_output_recovery_t {0, *requested};
         pending_switch_output.reset();
       }
     };
@@ -3400,8 +3422,9 @@ namespace video {
       const std::string &output,
       const std::optional<std::string> &expected_device_id = std::nullopt
     ) -> bool {
-      const auto device_id = display_device::active_device_id_for_display_name(output);
-      if (!device_id || (expected_device_id && device_id != expected_device_id)) {
+      auto source = display_device::active_display_source_for_display_name(output);
+      if (!source || (expected_device_id && (source->device_ids.size() != 1 ||
+                                            !boost::iequals(*source->device_ids.begin(), *expected_device_id)))) {
         return false;
       }
       auto owner = platf::resolve_output_adapter(output);
@@ -3413,6 +3436,9 @@ namespace video {
         return false;
       }
       const auto adapter = adapter_id_from_luid(*owner.luid);
+      if (adapter != platf::adapter_id_t {source->adapter_high_part, source->adapter_low_part}) {
+        return false;
+      }
       auto switch_config = producer_config;
       switch_config.required_capture_adapter = adapter;
       switch_config.required_capture_adapter_pnp_id.clear();
@@ -3428,7 +3454,7 @@ namespace video {
         BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
         return false;
       }
-      if (display_device::active_device_id_for_display_name(output) != device_id) {
+      if (display_device::active_display_source_for_display_name(output) != source) {
         return false;
       }
       if (owner.pnp_id.empty()) {
@@ -3439,7 +3465,8 @@ namespace video {
           owner.pnp_id = producer_config.required_capture_adapter_pnp_id;
         }
       }
-      switched_device_id = device_id;
+      switched_source = std::move(source);
+      switched_output = output;
       switched_adapter = std::move(owner);
       disp = std::move(candidate);
       return true;
@@ -3497,7 +3524,7 @@ namespace video {
 
     const auto validate_opened_adapter = [&]() {
       if (rebound_startup_adapter) {
-        if (!switched_device_id && !validate_capture_encoder(disp)) {
+        if (!switched_source && !validate_capture_encoder(disp)) {
           BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
           return false;
         }
@@ -3519,7 +3546,7 @@ namespace video {
       const auto published_device_id = config::runtime_output_name_override();
       const auto device_id = display_device::active_device_id_for_display_name(output);
       if (!published_device_id || !device_id || !boost::iequals(*published_device_id, *device_id) ||
-          (switched_device_id && switched_device_id != device_id)) {
+          (!required_reopen && switched_source && switched_device_id() != device_id)) {
         return;
       }
       const auto owner = platf::resolve_output_adapter(output);
@@ -3538,14 +3565,15 @@ namespace video {
       std::shared_ptr<platf::display_t> candidate;
       reset_display(candidate, capture_encoder->platform_formats->dev_type, output, retry_config, adapter);
       if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate) ||
-          config::runtime_output_name_override() != published_device_id || display_device::active_device_id_for_display_name(output) != device_id) {
+          display_device::active_device_id_for_display_name(output) != device_id ||
+          (required_reopen ? !recovery_is_published() : config::runtime_output_name_override() != published_device_id)) {
         return;
       }
 
       auto &config = capture_ctxs.front().config;
       config.required_capture_adapter = producer_config.required_capture_adapter = adapter;
       config.required_capture_adapter_pnp_id = producer_config.required_capture_adapter_pnp_id = owner.pnp_id;
-      if (switched_device_id) {
+      if (!required_reopen && switched_source) {
         switched_adapter = owner;
       }
       disp = std::move(candidate);
@@ -3887,7 +3915,7 @@ namespace video {
           }
         }
 #ifdef _WIN32
-        if (switched_device_id && recover_capture_display_event->generation() != recover_capture_display_generation) {
+        if (switched_source && recover_capture_display_event->generation() != recover_capture_display_generation) {
           artificial_reinit = true;
           return false;
         }
@@ -4000,7 +4028,7 @@ namespace video {
 #endif
             if (
 #ifdef _WIN32
-              !required_reopen_device_id &&
+              !required_reopen &&
 #endif
               disp->commit_pending_capture_metadata()
             ) {
@@ -4024,7 +4052,7 @@ namespace video {
 #ifdef _WIN32
               if (!producer_config.capture_adapter_hint_lease) {
                 clear_manual_display_switch();
-                required_reopen_device_id.reset();
+                required_reopen.reset();
               }
               take_display_recovery_request();
 #endif
@@ -4051,16 +4079,20 @@ namespace video {
               );
 #ifdef _WIN32
               std::optional<int> switched_index;
-              if (required_reopen_device_id) {
-                const auto recovery_index = resolve_capture_device(*required_reopen_device_id);
+              if (required_reopen) {
+                const auto recovery_index = resolve_capture_device(required_reopen->device_id);
                 if (!recovery_index) {
                   wait_before_display_retry(display_retry_failures);
                   continue;
                 }
                 display_p = *recovery_index;
                 allow_process_display_preference = false;
-              } else if (switched_device_id) {
-                switched_index = resolve_capture_device(*switched_device_id);
+              } else if (switched_source) {
+                if (const auto device_id = switched_device_id()) {
+                  switched_index = resolve_capture_device(*device_id);
+                } else if (display_device::active_display_source_for_display_name(switched_output) == switched_source) {
+                  switched_index = video::policy::resolve_display_output(switched_output, display_names);
+                }
                 if (!switched_index) {
                   clear_manual_display_switch();
                   display_p = -1;
@@ -4081,7 +4113,7 @@ namespace video {
                 wait_before_display_retry(display_retry_failures);
                 continue;
               }
-              if (!required_reopen_device_id)
+              if (!required_reopen)
 #endif
               {
                 apply_pending_display_switch();
@@ -4102,13 +4134,14 @@ namespace video {
                 if (switched_index &&
                     config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
                   const auto published = config::runtime_output_name_override();
-                  if (published && !boost::iequals(*published, *switched_device_id) &&
+                  const auto device_id = switched_device_id();
+                  if (published && !matches_device_id(device_id, *published) &&
                       resolve_capture_device(*published) &&
-                      (!switched_adapter.pnp_id.empty() ||
-                       !try_hardware_display_switch(display_names[display_p], switched_device_id))) {
+                      (!device_id || !switched_adapter.pnp_id.empty() ||
+                       !try_hardware_display_switch(display_names[display_p], device_id))) {
                     // The panel could not reopen with its saved binding. Resume
                     // the published device using the original capture demand.
-                    required_reopen_device_id = published;
+                    required_reopen = config::runtime_output_recovery_t {0, *published};
                     clear_manual_display_switch();
                     continue;
                   }
@@ -4120,17 +4153,30 @@ namespace video {
 #endif
               if (disp) {
 #ifdef _WIN32
-                const auto &expected_device_id = required_reopen_device_id ? required_reopen_device_id : switched_device_id;
-                if (expected_device_id &&
-                    (!matches_device_id(display_device::active_device_id_for_display_name(display_names[display_p]), *expected_device_id) ||
-                     (required_reopen_device_id && !matches_device_id(config::runtime_output_name_override(), *required_reopen_device_id)))) {
+                const auto &output = display_names[display_p];
+                bool wrong_output = false;
+                if (required_reopen) {
+                  wrong_output = !matches_device_id(display_device::active_device_id_for_display_name(output), required_reopen->device_id) ||
+                                 !recovery_is_published();
+                } else if (const auto device_id = switched_device_id()) {
+                  wrong_output = !matches_device_id(display_device::active_device_id_for_display_name(output), *device_id);
+                } else if (switched_source) {
+                  wrong_output = display_device::active_display_source_for_display_name(output) != switched_source ||
+                                 disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid);
+                }
+                if (wrong_output) {
                   disp.reset();
-                  clear_manual_display_switch();
+                  if (!required_reopen) {
+                    clear_manual_display_switch();
+                  }
                   display_p = -1;
                   wait_before_display_retry(display_retry_failures);
                   continue;
                 }
-                required_reopen_device_id.reset();
+                if (required_reopen) {
+                  required_reopen.reset();
+                  clear_manual_display_switch();
+                }
                 if (!validate_opened_adapter()) {
                   return;
                 }

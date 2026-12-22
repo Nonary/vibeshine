@@ -587,6 +587,13 @@ namespace config {
 #ifdef _WIN32
   bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease);
 
+  struct runtime_output_recovery_t {
+    runtime_output_override_lease_t lease;
+    std::string device_id;
+  };
+  void request_runtime_output_recovery(runtime_output_override_lease_t lease);
+  std::optional<runtime_output_recovery_t> published_runtime_output_recovery();
+
   // The lock-screen virtual-output retry worker is owned work.  Main stops
   // and joins it before configuration, display-helper, and mail teardown.
   void request_deferred_virtual_output_reapply_shutdown();
