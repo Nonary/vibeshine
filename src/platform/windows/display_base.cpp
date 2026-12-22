@@ -1630,7 +1630,8 @@ namespace platf {
         .LowPart = required_adapter->low_part,
         .HighPart = required_adapter->high_part,
       };
-      if (!config.required_capture_adapter_pnp_id.empty()) {
+      if (!config.required_capture_adapter_pnp_id.empty() &&
+          (!config::video.adapter_pnp_id.empty() || hwdevice_type != mem_type_e::system || config.videoFormat == 3)) {
         // A persistent identity can survive a driver restart. The encoder
         // session initializes again on this device before it can send frames.
         required_adapter_luid = resolve_adapter({}, config.required_capture_adapter_pnp_id).luid;

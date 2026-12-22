@@ -28,6 +28,10 @@ extern "C" {
 struct AVPacket;
 
 namespace video {
+#ifdef _WIN32
+  using encoder_probe_adapter_hint_lease_t = std::uint64_t;
+#endif
+
   /* Encoding configuration requested by remote client */
   struct config_t {
     int width;  // Video width in pixels
@@ -76,6 +80,9 @@ namespace video {
     // the binding for a persistent device identity or a software encoder.
     std::optional<platf::adapter_id_t> required_capture_adapter;
     std::string required_capture_adapter_pnp_id {};
+#ifdef _WIN32
+    std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
+#endif
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.
     std::function<bool()> capture_target_valid;
@@ -509,7 +516,6 @@ namespace video {
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.
-  using encoder_probe_adapter_hint_lease_t = std::uint64_t;
   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid);
   // Once the replacement output is published, capability identity must agree
   // with its WGC/DXGI adapter before a successful probe can remain cached.

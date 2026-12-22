@@ -200,7 +200,10 @@ namespace webrtc_stream {
     };
 
 #ifdef _WIN32
-    LUID select_virtual_capture_adapter(const std::string &device_id, const LUID &preferred) {
+    platf::adapter_resolution_t select_virtual_capture_adapter(
+      const std::string &device_id,
+      const platf::adapter_resolution_t &preferred
+    ) {
       if (device_id.empty()) {
         return preferred;
       }
@@ -211,13 +214,13 @@ namespace webrtc_stream {
       constexpr int max_polls = 11;
       const auto shutdown = mail::process_shutdown_event();
       const auto lookup_owner = [&] {
-        return platf::resolve_output_adapter(display_device::map_output_name(device_id)).luid;
+        return platf::resolve_output_adapter(display_device::map_output_name(device_id));
       };
-      std::optional<LUID> owner;
+      platf::adapter_resolution_t owner;
       for (int poll = 0; poll < max_polls; ++poll) {
         owner = lookup_owner();
-        if (owner && platf::adapter_luid_equal(*owner, preferred)) {
-          return preferred;
+        if (owner && platf::adapter_luid_equal(*owner.luid, *preferred.luid)) {
+          return owner.pnp_id.empty() ? preferred : owner;
         }
         if (poll + 1 == max_polls) {
           break;
@@ -239,7 +242,7 @@ namespace webrtc_stream {
         }
         if (owner) {
           BOOST_LOG(info) << "WebRTC: validating the virtual output's current capture adapter.";
-          return *owner;
+          return owner;
         }
       }
       return preferred;
@@ -249,7 +252,7 @@ namespace webrtc_stream {
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
       std::optional<config::runtime_output_override_lease_t> &output_override_lease,
-      std::optional<LUID> &preferred_virtual_adapter
+      platf::adapter_resolution_t &preferred_virtual_adapter
     ) {
       if (!session) {
         return;
@@ -624,7 +627,7 @@ namespace webrtc_stream {
         preferred_virtual_adapter = platf::resolve_preferred_render_adapter(
           config::video.adapter_name,
           config::video.adapter_pnp_id
-        ).luid;
+        );
         session->virtual_display = true;
         session->virtual_display_failed = false;
         if (display_info->device_id && !display_info->device_id->empty()) {
@@ -3453,7 +3456,7 @@ namespace webrtc_stream {
         }
       });
 #ifdef _WIN32
-      std::optional<LUID> preferred_virtual_adapter;
+      platf::adapter_resolution_t preferred_virtual_adapter;
       std::optional<platf::adapter_id_t> required_capture_adapter;
       std::string required_capture_adapter_pnp_id;
       std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
@@ -3562,19 +3565,28 @@ namespace webrtc_stream {
 #endif
 
 #ifdef _WIN32
-        if (preferred_virtual_adapter) {
-          const auto adapter = select_virtual_capture_adapter(
-            launch_session->virtual_display_device_id,
-            *preferred_virtual_adapter
-          );
-          required_capture_adapter = platf::adapter_id_t {adapter.HighPart, adapter.LowPart};
-          required_capture_adapter_pnp_id = config::video.adapter_pnp_id;
-          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(adapter);
+        const auto select_capture_adapter = [&](const platf::adapter_resolution_t &adapter) {
+          required_capture_adapter = platf::adapter_id_t {adapter.luid->HighPart, adapter.luid->LowPart};
+          required_capture_adapter_pnp_id = config::video.adapter_pnp_id.empty() ?
+                                              adapter.pnp_id :
+                                              config::video.adapter_pnp_id;
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(*adapter.luid);
           if (!launch_session->virtual_display_device_id.empty()) {
             (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
           }
+        };
+        if (preferred_virtual_adapter) {
+          select_capture_adapter(select_virtual_capture_adapter(
+            launch_session->virtual_display_device_id,
+            preferred_virtual_adapter
+          ));
         }
-        if (!video::has_successful_encoder_probe()) {
+        const auto validate_selected_adapter = [&]() -> std::optional<std::string> {
+          if (video::has_successful_encoder_probe()) {
+            BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
+            return validate_requested_video_capabilities(options);
+          }
+
           VDISPLAY::ensure_display_result ensure_result {};
           auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
             VDISPLAY::cleanup_ensure_display(ensure_result);
@@ -3588,12 +3600,34 @@ namespace webrtc_stream {
             }
           }
 
-          const bool probe_failed = video::probe_encoders();
-          if (probe_failed) {
+          if (video::probe_encoders()) {
             return std::string {"Failed to initialize a video encoder on the selected adapter."};
           }
-        } else {
-          BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
+          return validate_requested_video_capabilities(options);
+        };
+        const bool automatic_adapter = config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty();
+        auto capability_error = validate_selected_adapter();
+        if (capability_error && automatic_adapter && pending_adapter_hint &&
+            !launch_session->virtual_display_device_id.empty()) {
+          const auto shutdown = mail::process_shutdown_event();
+          if (!(shutdown && shutdown->peek())) {
+            const auto output = display_device::map_output_name(launch_session->virtual_display_device_id);
+            if (!output.empty() && display_device::output_is_active(output)) {
+              const auto owner = platf::resolve_output_adapter(output);
+              if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
+                select_capture_adapter(owner);
+                capability_error = validate_selected_adapter();
+              }
+            }
+          }
+        }
+        if (capability_error) {
+          return capability_error;
+        }
+        // Configured adapters have a live resolver for active cache lookups.
+        if (!automatic_adapter && pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+          pending_adapter_hint.reset();
         }
 #else
         if (video::probe_encoders()) {
@@ -3602,8 +3636,13 @@ namespace webrtc_stream {
 #endif
       }
 
-      if (const auto capability_error = validate_requested_video_capabilities(options)) {
-        return capability_error;
+#ifdef _WIN32
+      if (rtsp_active)
+#endif
+      {
+        if (const auto capability_error = validate_requested_video_capabilities(options)) {
+          return capability_error;
+        }
       }
 
       // Capability probing can change the active HEVC/AV1 modes. Rebuild the
@@ -3613,6 +3652,7 @@ namespace webrtc_stream {
 #ifdef _WIN32
       video_config.required_capture_adapter = required_capture_adapter;
       video_config.required_capture_adapter_pnp_id = std::move(required_capture_adapter_pnp_id);
+      video_config.capture_adapter_hint_lease = pending_adapter_hint;
 #endif
       apply_rtsp_video_overrides(video_config, rtsp_config);
       video_config.capture_qualification = launch_session->capture_qualification;

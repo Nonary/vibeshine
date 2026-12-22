@@ -2924,6 +2924,21 @@ namespace video {
       << lease << ").";
     return true;
   }
+
+  void confirm_capture_adapter(const config_t &config, const platf::display_t &display) {
+    if (!config.capture_adapter_hint_lease) {
+      return;
+    }
+    const auto adapter = display.capture_adapter_id();
+    if (!adapter) {
+      return;
+    }
+    auto &state = encoder_probe_cache_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
+      state.pending_virtual_display_adapter_hint = LUID {adapter->low_part, adapter->high_part};
+    }
+  }
 #endif
 
   static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);
@@ -3172,6 +3187,17 @@ namespace video {
     return true;
   }
 
+#ifdef _WIN32
+  int validate_config(
+    std::shared_ptr<platf::display_t> disp,
+    const encoder_t &encoder,
+    const config_t &config,
+    safe::signal_t *shutdown,
+    const encoder_t::codec_flags_t &probe_flags,
+    bool &amf_retry
+  );
+#endif
+
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
@@ -3214,6 +3240,54 @@ namespace video {
     std::shared_ptr<platf::display_t> disp;
     std::size_t display_retry_failures = 0;
     config_t producer_config {};
+
+#ifdef _WIN32
+    std::optional<std::string> switched_output;
+    platf::adapter_resolution_t switched_adapter;
+    // The old display and its encoders have been released before a manual
+    // switch reaches this path. Verify the new binding before publishing it.
+    const auto try_hardware_display_switch = [&](const std::string &output) {
+      const auto owner = platf::resolve_output_adapter(output);
+      if (!owner) {
+        return;
+      }
+      const platf::adapter_id_t adapter {owner.luid->HighPart, owner.luid->LowPart};
+      auto switch_config = producer_config;
+      switch_config.required_capture_adapter = adapter;
+      switch_config.required_capture_adapter_pnp_id.clear();
+      auto candidate = platf::display(encoder.platform_formats->dev_type, output, switch_config, adapter);
+      if (!candidate || candidate->capture_adapter_id() != adapter) {
+        return;
+      }
+
+      const auto previous = switched_adapter ? platf::adapter_id_t {switched_adapter.luid->HighPart, switched_adapter.luid->LowPart} :
+                                               *producer_config.required_capture_adapter;
+      if (adapter != previous) {
+        const auto shutdown = mail::process_shutdown_event();
+        const bool compatible = std::all_of(capture_ctxs.begin(), capture_ctxs.end(), [&](const auto &ctx) {
+          if (!ctx.images->running()) {
+            return true;
+          }
+          const auto &config = ctx.config;
+          if (config.videoFormat == 3) {
+            return false;
+          }
+          const auto &codec = encoder.codec_from_config(config);
+          bool amf_retry = false;
+          return candidate->is_codec_supported(codec.name, config) &&
+                 validate_config(candidate, encoder, config, shutdown.get(), codec.capability_flags(), amf_retry) >= 0;
+        });
+        if (!compatible) {
+          BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
+          return;
+        }
+      }
+      switched_output = output;
+      switched_adapter = owner;
+      disp = std::move(candidate);
+      disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
+    };
+#endif
 
     auto capture_pacing_for_display = [&]() {
       capture_pacing_context_t pacing;
@@ -3279,6 +3353,9 @@ namespace video {
       }
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config, capture_config.required_capture_adapter);
       if (disp) {
+#ifdef _WIN32
+        confirm_capture_adapter(capture_config, *disp);
+#endif
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
       }
@@ -3641,6 +3718,12 @@ namespace video {
                 return;
               }
               producer_config = *demand;
+#ifdef _WIN32
+              if (!producer_config.capture_adapter_hint_lease) {
+                switched_output.reset();
+                switched_adapter = {};
+              }
+#endif
 
               // Release the display before reenumerating displays, since some capture backends
               // only support a single display session per device/application.
@@ -3657,11 +3740,14 @@ namespace video {
                 display_retry_failures, &producer_config
               )) return;
 
-              const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
+              bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
                 capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
                   video::policy::capture_selection_e::process_preferred :
                   video::policy::capture_selection_e::exact_output
               );
+#ifdef _WIN32
+              allow_process_display_preference = allow_process_display_preference && !switched_output;
+#endif
               if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
                 wait_before_display_retry(display_retry_failures);
                 continue;
@@ -3678,14 +3764,41 @@ namespace video {
               }
               if (pending_switch_output) {
                 if (auto requested_index = video::policy::resolve_display_output(*pending_switch_output, display_names)) {
-                  display_p = *requested_index;
+#ifdef _WIN32
+                  if (producer_config.capture_adapter_hint_lease && producer_config.required_capture_adapter &&
+                      encoder.platform_formats->dev_type == platf::mem_type_e::dxgi) {
+                    try_hardware_display_switch(display_names[*requested_index]);
+                  } else
+#endif
+                  {
+                    display_p = *requested_index;
+                  }
                 }
                 pending_switch_output.reset();
               }
 
-              // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config, producer_config.required_capture_adapter);
+#ifdef _WIN32
+              if (switched_output) {
+                const auto index = video::policy::resolve_display_output(*switched_output, display_names);
+                if (!index) {
+                  switched_output.reset();
+                  switched_adapter = {};
+                  wait_before_display_retry(display_retry_failures);
+                  continue;
+                }
+                display_p = *index;
+                producer_config.required_capture_adapter = adapter_id_from_luid(*switched_adapter.luid);
+                producer_config.required_capture_adapter_pnp_id = switched_adapter.pnp_id;
+              }
+#endif
+              if (!disp) {
+                // reset_display() will sleep between retries
+                reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config, producer_config.required_capture_adapter);
+              }
               if (disp) {
+#ifdef _WIN32
+                confirm_capture_adapter(producer_config, *disp);
+#endif
                 break;
               }
               wait_before_display_retry(display_retry_failures);
@@ -7057,6 +7170,9 @@ namespace video {
         // Use a probe-local mail/queue to avoid stale packets from previous encoder sessions.
         auto probe_mail = std::make_shared<safe::mail_raw_t>();
         auto packets = probe_mail->queue<packet_t>(mail::video_packets);
+        // WebRTC receives packets with a null channel pointer. Validation
+        // during a live display switch must only feed the probe-local queue.
+        int probe_channel {};
 
         // Bound the whole codec probe by both submissions and wall time. An AMF driver
         // stalled in INPUT_FULL can make a single encode() call take hundreds of
@@ -7086,7 +7202,7 @@ namespace video {
             return util::false_v<util::optional_t<int>>;
           }
           const auto probe_frame_index = static_cast<int64_t>(probe_attempts) + 1;
-          if (encode(probe_frame_index, *session, packets, nullptr, {}, {})) {
+          if (encode(probe_frame_index, *session, packets, &probe_channel, {}, {})) {
             return util::false_v<util::optional_t<int>>;
           }
         }
