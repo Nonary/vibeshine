@@ -58,7 +58,11 @@ namespace display_device {
     bool operator==(const active_display_source_t &) const = default;
   };
   // All active paths with this name must refer to one adapter and source.
-  [[nodiscard]] std::optional<active_display_source_t> active_display_source_for_display_name(const std::string &display_name);
+  // If supplied, the classified member set must match the active paths exactly.
+  [[nodiscard]] std::optional<active_display_source_t> active_display_source_for_display_name(
+    const std::string &display_name,
+    const std::set<std::string> *expected_device_ids = nullptr
+  );
 #endif
 
   enum class output_state_e {

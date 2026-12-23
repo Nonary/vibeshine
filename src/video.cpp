@@ -3394,6 +3394,15 @@ namespace video {
       });
     };
 
+    const auto source_matches_publication = [&]( 
+      const std::optional<display_device::active_display_source_t> &source,
+      const std::string &output,
+      const std::string &published
+    ) {
+      return source_has_device(source, published) ||
+             (source && boost::iequals(output, published) && config::runtime_output_matches_deferred_source(published, *source));
+    };
+
     const auto is_independent_source = [](const display_device::active_display_source_t &source) {
       return std::all_of(source.device_ids.begin(), source.device_ids.end(), [](const auto &member) {
         return VDISPLAY::is_any_managed_virtual_display_output(member) == false;
@@ -3492,25 +3501,24 @@ namespace video {
       const auto adapter = adapter_id_from_luid(*owner.luid);
       const auto previous = switched_adapter ? adapter_id_from_luid(*switched_adapter.luid) :
                                                *producer_config.required_capture_adapter;
-      std::optional<std::string> indirect_device_id;
+      std::optional<std::string> indirect_publication;
       if (adapter != platf::adapter_id_t {source->adapter_high_part, source->adapter_low_part}) {
         // An indirect display's CCD source and DXGI render adapter have separate identities.
         auto published = config::runtime_output_name_override();
-        if (published && source_has_device(source, *published)) {
+        if (adapter != previous && (!config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) &&
+            (!published || !source_has_device(source, *published))) {
+          return false;
+        }
+        if (published && source_matches_publication(source, output, *published)) {
           if (!VDISPLAY::is_virtual_display_output(*published)) {
             return false;
           }
-          indirect_device_id = std::move(published);
-        } else {
-          if (adapter != previous && (!config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty())) {
+          indirect_publication = std::move(published);
+        } else if (!is_independent_source(*source)) {
+          // Only a manual switch on the current GPU may select an unowned permanent target.
+          if (expected_device_id || adapter != previous || source->device_ids.size() != 1 ||
+              !VDISPLAY::is_permanent_sunshine_display(*source->device_ids.begin())) {
             return false;
-          }
-          if (!is_independent_source(*source)) {
-            // Only a manual switch on the current GPU may select an unowned permanent target.
-            if (expected_device_id || adapter != previous || source->device_ids.size() != 1 ||
-                !VDISPLAY::is_permanent_sunshine_display(*source->device_ids.begin())) {
-              return false;
-            }
           }
         }
       }
@@ -3528,7 +3536,8 @@ namespace video {
         return false;
       }
       if (display_device::active_display_source_for_display_name(output) != source ||
-          (indirect_device_id && config::runtime_output_name_override() != indirect_device_id)) {
+          (indirect_publication && (config::runtime_output_name_override() != indirect_publication ||
+                                    !source_matches_publication(source, output, *indirect_publication)))) {
         return false;
       }
       if (owner.pnp_id.empty()) {
@@ -3546,14 +3555,12 @@ namespace video {
       return true;
     };
 
-    const auto startup_capture_source = [&](const std::string &output, const std::string &published_output) {
+    const auto published_capture_source = [&](const std::string &output, const std::string &published_output) {
       auto source = display_device::active_display_source_for_display_name(output);
-      if (source_has_device(source, published_output) ||
-          (source && boost::iequals(output, published_output) &&
-           config::runtime_output_matches_deferred_source(published_output, *source))) {
-        return source;
+      if (!source_matches_publication(source, output, published_output)) {
+        source.reset();
       }
-      return std::optional<display_device::active_display_source_t> {};
+      return source;
     };
 
     const auto revalidate_startup_adapter = [&](const std::string &output, const std::string &device_id)
@@ -3565,7 +3572,7 @@ namespace video {
       }
       // Only reconsider the verified startup GPU for the session's published
       // virtual device. An arbitrary fallback display cannot change it.
-      auto source = startup_capture_source(output, device_id);
+      auto source = published_capture_source(output, device_id);
       if (!source) {
         return std::nullopt;
       }
@@ -3596,7 +3603,7 @@ namespace video {
       const auto can_publish = [&] {
         if (!capture_adapter_handoff_pending(producer_config.capture_adapter_hint_lease) ||
             !matches_device_id(config::runtime_output_name_override(), device_id) ||
-            startup_capture_source(output, device_id) != source) {
+            published_capture_source(output, device_id) != source) {
           return false;
         }
         const auto current_owner = platf::resolve_output_adapter(output);
@@ -3622,7 +3629,7 @@ namespace video {
     ) {
       return disp->capture_adapter_id() == producer_config.required_capture_adapter &&
              config::runtime_output_name_override() == device_id &&
-             startup_capture_source(output, *device_id) == source;
+             published_capture_source(output, *device_id) == source;
     };
 
     const auto validate_opened_adapter = [&]() {
@@ -3646,11 +3653,12 @@ namespace video {
           !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty()) {
         return;
       }
-      const auto published_device_id = config::runtime_output_name_override();
-      if (!published_device_id || (!required_reopen && switched_source && !source_has_device(switched_source, *published_device_id))) {
+      const auto published_output = config::runtime_output_name_override();
+      if (!published_output || (!required_reopen && switched_source &&
+                                !source_matches_publication(switched_source, switched_output, *published_output))) {
         return;
       }
-      const auto source = capture_source_for_device(output, *published_device_id);
+      const auto source = published_capture_source(output, *published_output);
       if (!source || (recovery_source && *source != *recovery_source)) {
         return;
       }
@@ -3670,8 +3678,8 @@ namespace video {
       std::shared_ptr<platf::display_t> candidate;
       reset_display(candidate, capture_encoder->platform_formats->dev_type, output, retry_config, adapter);
       if (!candidate || candidate->capture_adapter_id() != adapter || !validate_capture_encoder(candidate) ||
-          display_device::active_display_source_for_display_name(output) != source ||
-          (required_reopen ? !recovery_is_published() : config::runtime_output_name_override() != published_device_id)) {
+          published_capture_source(output, *published_output) != source ||
+          (required_reopen ? !recovery_is_published() : config::runtime_output_name_override() != published_output)) {
         return;
       }
 

@@ -6,6 +6,9 @@
 #include "display_device.h"
 #include "display_device_policy.h"
 
+// standard includes
+#include <algorithm>
+
 // lib includes
 #include <boost/algorithm/string.hpp>
 #include <display_device/json.h>
@@ -607,13 +610,17 @@ namespace display_device {
   }
 
 #ifdef _WIN32
-  std::optional<active_display_source_t> active_display_source_for_display_name(const std::string &display_name) {
+  std::optional<active_display_source_t> active_display_source_for_display_name(
+    const std::string &display_name,
+    const std::set<std::string> *expected_device_ids
+  ) {
     if (display_name.empty()) {
       return std::nullopt;
     }
     try {
       DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
       WinApiLayer api;
+      std::optional<active_display_source_t> partial_source;
       for (int attempt = 0; attempt < 2; ++attempt) {
         const auto topology = api.queryDisplayConfig(QueryType::Active);
         if (!topology || topology->m_paths.empty()) {
@@ -632,11 +639,13 @@ namespace display_device {
             continue;
           }
           const auto &info = path.sourceInfo;
+          const auto &known_source = source ? source : partial_source;
+          if (known_source && (known_source->adapter_high_part != info.adapterId.HighPart ||
+                               known_source->adapter_low_part != info.adapterId.LowPart || known_source->source_id != info.id)) {
+            return std::nullopt;
+          }
           if (!source) {
             source = active_display_source_t {info.adapterId.HighPart, info.adapterId.LowPart, info.id, {}};
-          } else if (source->adapter_high_part != info.adapterId.HighPart ||
-                     source->adapter_low_part != info.adapterId.LowPart || source->source_id != info.id) {
-            return std::nullopt;
           }
           auto device_id = api.getDeviceId(path);
           if (device_id.empty()) {
@@ -648,9 +657,17 @@ namespace display_device {
             return std::nullopt;
           }
         }
-        if (complete) {
+        if (!complete || !source) {
+          continue;
+        }
+        if (!expected_device_ids || source->device_ids == *expected_device_ids) {
           return source;
         }
+        if (!std::ranges::includes(*expected_device_ids, source->device_ids)) {
+          return std::nullopt;
+        }
+        // Retry a partial clone inventory on the same CCD source.
+        partial_source = std::move(source);
       }
       return std::nullopt;
     } catch (...) {

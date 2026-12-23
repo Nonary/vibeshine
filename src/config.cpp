@@ -3025,10 +3025,7 @@ namespace config {
         if (device_ids.size() == 1) {
           output_name = *device_ids.begin();
         } else if (device_ids.size() > 1) {
-          auto source = display_device::active_display_source_for_display_name(*output_name);
-          if (source && source->device_ids == device_ids) {
-            g_deferred_virtual_output_source = std::move(source);
-          }
+          g_deferred_virtual_output_source = display_device::active_display_source_for_display_name(*output_name, &device_ids);
         }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";
