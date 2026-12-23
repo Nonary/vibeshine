@@ -48,6 +48,9 @@ namespace mail {
   MAIL(video_packets);
   MAIL(audio_packets);
   MAIL(switch_display);
+#ifdef _WIN32
+  MAIL(recover_capture_display);  // Device ID accompanying an owned-display restart
+#endif
 
   // Local mail
   MAIL(touch_port);

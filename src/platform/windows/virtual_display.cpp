@@ -547,7 +547,8 @@ namespace VDISPLAY_SUNSHINE {
     const std::array<std::uint8_t, 16> &guid_bytes,
     const std::string &device_id);
   bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target);
-  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier);
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr);
+  bool is_permanent_display(const std::string &device_id);
   std::optional<std::string> resolveVirtualDisplayDeviceId(const std::wstring &display_name);
   std::optional<std::string> resolveVirtualDisplayDeviceIdForClient(const std::string &client_name);
   std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &preferred_output_identifier, const std::string &client_name, bool allow_any_fallback);
@@ -631,7 +632,7 @@ namespace VDISPLAY_SUDOVDA {
     const std::array<std::uint8_t, 16> &guid_bytes,
     const std::string &device_id);
   bool remove_tracked_display_cleanup_target(const TrackedDisplayCleanupTarget &target);
-  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier);
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr);
   std::optional<std::string> resolveVirtualDisplayDeviceId(const std::wstring &display_name);
   std::optional<std::string> resolveVirtualDisplayDeviceIdForClient(const std::string &client_name);
   std::optional<std::string> resolveActiveVirtualDisplayDeviceId(const std::string &preferred_output_identifier, const std::string &client_name, bool allow_any_fallback);
@@ -954,12 +955,19 @@ namespace VDISPLAY {
     return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveAnyVirtualDisplayDeviceId() : VDISPLAY_SUDOVDA::resolveAnyVirtualDisplayDeviceId();
   }
 
-  bool is_virtual_display_output(const std::string &output_identifier) {
-    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::is_virtual_display_output(output_identifier) : VDISPLAY_SUDOVDA::is_virtual_display_output(output_identifier);
+  bool is_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids) {
+    const auto classified = use_sunshine_driver() ?
+                              VDISPLAY_SUNSHINE::classify_virtual_display_output(output_identifier, device_ids) :
+                              VDISPLAY_SUDOVDA::classify_virtual_display_output(output_identifier, device_ids);
+    return classified.value_or(false);
   }
 
   bool is_sunshine_virtual_display_output(const std::string &output_identifier) {
     return VDISPLAY_SUNSHINE::is_virtual_display_output(output_identifier);
+  }
+
+  bool is_permanent_sunshine_display(const std::string &device_id) {
+    return VDISPLAY_SUNSHINE::is_permanent_display(device_id);
   }
 
   bool driver_supports_frame_push_capture() {

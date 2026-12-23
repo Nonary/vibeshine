@@ -111,6 +111,8 @@ namespace video {
   } first, second, amdvce_experimental, amdvce_ffmpeg;
   constexpr int REF_FRAMES_INVALIDATION = 1;
   const std::vector<encoder_t *> encoders {&first, &second};
+  const encoder_t *working_encoder = &second;
+  int observed_adapter = 7;
   encoder_t *chosen_encoder = nullptr;
   int active_hevc_mode = 0, active_av1_mode = 0;
   std::atomic_int active_pyrowave_mode {0};
@@ -136,20 +138,22 @@ namespace video {
     encoder.av1.capabilities.set();
     native_amf_probe_retry_allowed.store(true);
     if (inside_validation) inside_validation();
-    *observed = 7;
-    return &encoder == &second;
+    *observed = observed_adapter;
+    return &encoder == working_encoder;
   }
   int probe_pyrowave(const std::optional<int> &) { ++pyrowave_probes; return 2; }
 """
 
 CACHE_LOOKUP = r"""
-  probe_target_t resolve_probe_target(bool = true, safe::signal_t * = nullptr) {
-    ++probe_targets;
+  platf::adapter_id_t adapter_id_from_luid(LUID luid) { return luid; }
+  probe_target_t resolve_probe_target(bool materialize = true, safe::signal_t * = nullptr,
+                                      const std::optional<platf::adapter_id_t> & = std::nullopt) {
+    if (materialize) ++probe_targets;
     return {.required_adapter = 7};
   }
   std::string current_adapter = "7";
-  probe_cache_key_t build_probe_cache_key(const probe_target_t *target = nullptr, safe::signal_t * = nullptr) {
-    if (!target && ++key_lookups == shutdown_on_lookup) {
+  probe_cache_key_t build_probe_cache_key(const probe_target_t * = nullptr, safe::signal_t * = nullptr) {
+    if (++key_lookups == shutdown_on_lookup) {
       mail::process_shutdown_event()->raise(true);
     }
     return {
@@ -169,10 +173,11 @@ STAGED_VALIDATION = r"""
     flags.h264.set();
     flags.hevc.set();
     flags.av1.set();
+    if (observed_adapter != 7) flags.av1.reset(encoder_t::YUV444);
     amf_retry = true;
     if (inside_validation) inside_validation();
-    *observed = 7;
-    return &encoder == &second;
+    *observed = observed_adapter;
+    return &encoder == working_encoder;
   }
 """
 
@@ -185,7 +190,7 @@ struct http_encoder_capabilities_t {
 void log_http_encoder_capabilities(const video::advertised_encoder_capabilities_t &, bool,
                                    std::string_view, std::string_view) {}
 std::mutex &stream_lifecycle_mutex() { static std::mutex mutex; return mutex; }
-bool has_stream_session_activity() { return false; }
+bool has_stream_session_activity(bool = true) { return false; }
 bool has_active_or_stopping_stream_session() { return false; }
 """
 
@@ -283,6 +288,51 @@ int main(int argc, char **argv) {
             validations == before + 1,
             "the fully verified matching snapshot must still be returned during shutdown");
     require(VDISPLAY::requests == VDISPLAY::releases, "cancelled discovery must return its temporary display lease");
+  } else if (scenario == "adapter-changes-during-probe") {
+    require(advertised_encoder_capabilities_for_http().probe_complete, "seed the original GPU's capabilities");
+    first.h264.capabilities.reset();
+    native_amf_probe_retry_allowed.store(false);
+    current_adapter = "8";
+    observed_adapter = 8;
+    working_encoder = &first;
+    bool binding_current = true;
+    const probe_target_t target {.required_adapter = 8};
+    const std::function<bool()> can_publish = [&] { return binding_current; };
+    const auto handoff = [&]<class Probe>(Probe probe) {
+      if constexpr (std::is_invocable_v<Probe, safe::signal_t *, const probe_target_t *, decltype(can_publish) &>) {
+        return probe(event.get(), &target, can_publish);
+      } else {
+        return probe(event.get(), &target);
+      }
+    };
+    inside_validation = [&] { binding_current = false; };
+    const auto stale = handoff(probe_encoders_impl);
+    current_adapter = "7";
+    const auto original = cached_encoder_capabilities(std::nullopt, nullptr, nullptr);
+    require(!stale && chosen_encoder == &second && active_hevc_mode == 3 && active_av1_mode == 3 &&
+            first.h264.capabilities.none() && !native_amf_probe_retry_allowed.load() && original.yuv444_for_codec[2],
+            "a discarded handoff must preserve the original encoder, flags, modes and capability cache");
+
+    inside_validation = {};
+    current_adapter = "8";
+    working_encoder = nullptr;
+    binding_current = true;
+    require(handoff(probe_encoders_impl) == -1, "unsupported candidate must fail the handoff");
+    current_adapter = "7";
+    require(cached_encoder_capabilities(std::nullopt, nullptr, nullptr).av1_mode == 3,
+            "a failed speculative probe must preserve the successful cache");
+
+    current_adapter = "8";
+    working_encoder = &first;
+    require(handoff(probe_encoders_impl) == 0 && chosen_encoder == &first &&
+            first.h264.capabilities.any() && native_amf_probe_retry_allowed.load() &&
+            active_av1_mode == 3 && !last_encoder_probe_supported_yuv444_for_codec[2] &&
+            !cached_encoder_capabilities(std::nullopt, nullptr, nullptr).yuv444_for_codec[2],
+            "a stable handoff must publish the new encoder and its capabilities");
+    binding_current = false;
+    const int before = validations;
+    require(!handoff(probe_encoders_impl) && validations == before,
+            "a cached handoff must still verify its binding without probing again");
   } else {
     require(false, "unknown scenario");
   }
@@ -315,10 +365,11 @@ def main():
     advertised = video[video.index("  bool has_attempted_encoder_probe()"):video.index("  void reset_display(")]
     # Skip the Windows adapter lease mutators, whose effects are stubbed above.
     advertised = advertised[advertised.index("  advertised_encoder_capabilities_t advertised_encoder_capabilities("):]
-    signature = ("  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);"
-                 if "probe_encoders_impl(" in video else "")
-    probe = definition(video, "  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {"
-                       if signature else "  int probe_encoders() {")
+    if "cached_encoder_capabilities(" in video:
+        advertised += "\n" + definition(video, "  advertised_encoder_capabilities_t cached_encoder_capabilities(")
+    probe_marker = "  static std::optional<int> probe_encoders_impl("
+    signature = next((line for line in video.splitlines() if line.startswith(probe_marker) and line.endswith(";")), "")
+    probe = definition(video.split(signature, 1)[1], probe_marker) if signature else definition(video, "  int probe_encoders() {")
     if signature:
         probe += "\n" + definition(video, "  int probe_encoders() {")
     status = video[video.index("    struct encoder_probe_status_t"):video.index("  bool has_attempted_encoder_probe()")]
@@ -363,7 +414,7 @@ def main():
         )
         failures = []
         for scenario in (
-            "normal", "queued", "after-gate", "in-flight",
+            "normal", "queued", "after-gate", "in-flight", "adapter-changes-during-probe",
             "route-windows-serverinfo", "route-windows-applist",
             "route-other-serverinfo", "route-other-applist",
         ):

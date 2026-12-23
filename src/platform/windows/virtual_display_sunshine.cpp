@@ -4894,6 +4894,7 @@ namespace VDISPLAY_SUNSHINE {
       state.capture_lease_id = lease->lease_id;
       state.capture_display_id = lease->display_id;
       state.capture_device_id = lease->device_id;
+      mail::man->event<std::string>(mail::recover_capture_display)->raise(*state.capture_device_id);
       mail::man->event<int>(mail::switch_display)->raise(-1);
       // Capture reinitializes outside the operation lock. Keep this observation
       // until a frame from the new capture instance arrives.
@@ -5121,6 +5122,7 @@ namespace VDISPLAY_SUNSHINE {
                                   << state.describe_target();
                   break;
                 case video::capture_recovery::confirmation_status::retry:
+                  mail::man->event<std::string>(mail::recover_capture_display)->raise(*state.capture_device_id);
                   mail::man->event<int>(mail::switch_display)->raise(-1);
                   break;
                 case video::capture_recovery::confirmation_status::stalled:
@@ -8701,20 +8703,35 @@ namespace VDISPLAY_SUNSHINE {
     return std::nullopt;
   }
 
-  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier) {
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr) {
     if (output_identifier.empty()) return std::nullopt;
     const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
     if (!devices) {
       return std::nullopt;
     }
 
-    bool matched = false;
-    for (const auto &device : *devices) {
+    const auto matches_output = [&](const auto &device) {
       const bool same_device_id = !device.m_device_id.empty() && equals_ci(device.m_device_id, output_identifier);
       const bool same_display_name = !device.m_display_name.empty() && equals_ci(device.m_display_name, output_identifier);
-      if (!same_device_id && !same_display_name) continue;
+      return same_device_id || same_display_name;
+    };
+    bool matched = false;
+    for (const auto &device : *devices) {
+      if (!matches_output(device)) continue;
       matched = true;
-      if (is_virtual_display_device(device)) return true;
+      if (is_virtual_display_device(device)) {
+        if (device_ids) {
+          std::set<std::string> members;
+          for (const auto &member : *devices) {
+            if (matches_output(member) &&
+                (member.m_device_id.empty() || !members.insert(member.m_device_id).second)) {
+              return true;
+            }
+          }
+          *device_ids = std::move(members);
+        }
+        return true;
+      }
       // Missing identity fields cannot establish that this is a physical output.
       if (device.m_monitor_device_path.empty() || device.m_friendly_name.empty() || !device.m_edid) {
         return std::nullopt;
@@ -8725,6 +8742,39 @@ namespace VDISPLAY_SUNSHINE {
 
   bool is_virtual_display_output(const std::string &output_identifier) {
     return classify_virtual_display_output(output_identifier).value_or(false);
+  }
+
+  bool is_permanent_display(const std::string &device_id) {
+    const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return false;
+    }
+    const auto device = std::find_if(devices->begin(), devices->end(), [&](const auto &candidate) {
+      return candidate.m_info && equals_ci(candidate.m_device_id, device_id) && is_virtual_display_device(candidate);
+    });
+    if (device == devices->end()) {
+      return false;
+    }
+    const auto container = monitor_container_id_from_device_path(platf::from_utf8(device->m_monitor_device_path));
+    const auto transport = control_transport_snapshot();
+    if (!container || !transport || !transport->valid()) {
+      return false;
+    }
+    sunshine_driver::ControlClient client {*transport};
+    const auto state = client.query_display_state();
+    if (!state.ok()) {
+      return false;
+    }
+    for (std::uint32_t index = 0;
+         index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
+         ++index) {
+      const auto &entry = state.value.entries[index];
+      if (entry.kind == sunshine_driver::kDisplayStateKindPermanent &&
+          IsEqualGUID(*container, sunshine_driver::to_windows_guid(entry.container_id))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool is_virtual_display_selection(const std::string &output_identifier) {

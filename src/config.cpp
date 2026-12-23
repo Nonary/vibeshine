@@ -42,7 +42,6 @@
 #include "config_key.h"
 #include "config_playnite.h"
 #include "config_lutris.h"
-#include "display_device.h"
 #include "display_helper_integration.h"
 #include "config_steam.h"
 #include "entry_handler.h"
@@ -69,9 +68,11 @@
 #endif
 
 #ifdef _WIN32
+  #include "display_device.h"
   #include "platform/windows/hotkey_manager.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/rtx_hdr_runtime.h"
+  #include "platform/windows/virtual_display.h"
 
   #include <shellapi.h>
   #include <Windows.h>
@@ -84,14 +85,6 @@
 
 namespace fs = std::filesystem;
 using namespace std::literals;
-
-#ifdef _WIN32
-namespace VDISPLAY {
-  bool is_virtual_display_output(const std::string &output_identifier);
-  bool is_virtual_display_selection(const std::string &output_identifier);
-  bool has_active_physical_display();
-}  // namespace VDISPLAY
-#endif
 
 #define CA_DIR "credentials"
 #define PRIVATE_KEY_FILE CA_DIR "/cakey.pem"
@@ -2563,6 +2556,8 @@ namespace config {
 #ifdef _WIN32
     std::optional<std::string> g_deferred_virtual_output_name_override;
     std::uint64_t g_deferred_virtual_output_override_lease {0};
+    std::optional<display_device::active_display_source_t> g_deferred_virtual_output_source;
+    std::uint64_t g_runtime_output_recovery_lease {0};
 #endif
 
     // Runtime config override map applied on top of config file values (not persisted).
@@ -2816,22 +2811,13 @@ namespace config {
     }
 
 #ifdef _WIN32
-    bool is_virtual_output_override(const std::optional<std::string> &output_name) {
-      if (!output_name || output_name->empty()) {
-        return false;
-      }
-      if (VDISPLAY::is_virtual_display_selection(*output_name)) {
-        return true;
-      }
-      return VDISPLAY::is_virtual_display_output(*output_name);
-    }
-
     struct deferred_virtual_output_reapply_worker_t {
       // `worker` is declared last so its destructor requests stop and joins
       // while the mutex/condition variable it uses are still alive.
       std::mutex mutex;
       std::condition_variable wake;
       bool shutdown_requested {false};
+      bool rescan_requested {false};
       std::jthread worker;
 
       ~deferred_virtual_output_reapply_worker_t() {
@@ -2874,8 +2860,9 @@ namespace config {
     ) {
       std::unique_lock<std::mutex> lock(worker.mutex);
       worker.wake.wait_for(lock, delay, [&] {
-        return worker.shutdown_requested || stop_token.stop_requested();
+        return worker.rescan_requested || worker.shutdown_requested || stop_token.stop_requested();
       });
+      worker.rescan_requested = false;
       return worker.shutdown_requested || stop_token.stop_requested();
     }
 
@@ -2996,6 +2983,7 @@ namespace config {
             return;
           }
         }
+        worker.rescan_requested = true;
       }
       worker.wake.notify_all();
     }
@@ -3012,6 +3000,9 @@ namespace config {
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+#ifdef _WIN32
+      g_deferred_virtual_output_source.reset();
+#endif
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3025,9 +3016,17 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      if (is_virtual_output_override(output_name) &&
-          platf::is_lock_screen_active() &&
+      std::set<std::string> device_ids;
+      if (!output_name->empty() && platf::is_lock_screen_active() &&
+          (VDISPLAY::is_virtual_display_selection(*output_name) ||
+           VDISPLAY::is_virtual_display_output(*output_name, &device_ids)) &&
           VDISPLAY::has_active_physical_display()) {
+        // Keep the identity from the same inventory that identified the virtual output.
+        if (device_ids.size() == 1) {
+          output_name = *device_ids.begin();
+        } else if (device_ids.size() > 1) {
+          g_deferred_virtual_output_source = display_device::active_display_source_for_display_name(*output_name, &device_ids);
+        }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";
         }
@@ -3193,6 +3192,9 @@ namespace config {
       g_deferred_virtual_output_override_lease = 0;
       cleared = true;
     }
+    if (cleared) {
+      g_deferred_virtual_output_source.reset();
+    }
 #endif
     return cleared;
   }
@@ -3229,6 +3231,43 @@ namespace config {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
     return g_runtime_output_name_override;
   }
+
+#ifdef _WIN32
+  bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_deferred_virtual_output_name_override && g_deferred_virtual_output_override_lease == lease;
+  }
+
+  bool runtime_output_matches_deferred_source(const std::string &output_name, const display_device::active_display_source_t &source) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_runtime_output_name_override == output_name && g_deferred_virtual_output_source == source;
+  }
+
+  void request_runtime_output_recovery(runtime_output_override_lease_t lease) {
+    std::unique_lock lock(g_output_override_mutex);
+    if (lease && (lease == g_runtime_output_override_lease || lease == g_deferred_virtual_output_override_lease)) {
+      g_runtime_output_recovery_lease = lease;
+    }
+  }
+
+  std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_deferred_virtual_output_name_override && g_runtime_output_recovery_lease &&
+        g_deferred_virtual_output_override_lease == g_runtime_output_recovery_lease) {
+      return g_runtime_output_recovery_lease;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<runtime_output_recovery_t> published_runtime_output_recovery() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_runtime_output_recovery_lease && g_runtime_output_override_lease == g_runtime_output_recovery_lease &&
+        g_runtime_output_name_override) {
+      return runtime_output_recovery_t {g_runtime_output_override_lease, *g_runtime_output_name_override};
+    }
+    return std::nullopt;
+  }
+#endif
 
   std::string get_active_output_name() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);

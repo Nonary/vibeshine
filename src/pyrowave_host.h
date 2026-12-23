@@ -86,6 +86,11 @@ namespace pyrowave::host {
    */
   std::unique_ptr<encoder_t> make_encoder(const session_params_t &params, std::shared_ptr<platf::display_t> display);
 
+#if defined(_WIN32) && defined(SUNSHINE_ENABLE_PYROWAVE)
+  /// Initialize a probe encoder from a dummy GPU image on the candidate display.
+  std::unique_ptr<encoder_t> make_capture_probe_encoder(const session_params_t &params, const std::shared_ptr<platf::display_t> &display);
+#endif
+
   /**
    * @brief Whether this build can encode PyroWave on the given capture adapter.
    *

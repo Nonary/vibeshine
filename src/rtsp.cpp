@@ -1604,6 +1604,17 @@ namespace rtsp_stream {
   rtsp_server_t server {};
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
+#ifdef _WIN32
+    // The HTTP caller holds the lifecycle gate through pending-launch admission.
+    if (video::capture_adapter_handoff_pending()) {
+      if (!launch_session || launch_session->role != remote_session::role_e::input) {
+        return false;
+      }
+      // Input uses a private black source and can negotiate SDR H.264
+      // independently of the shared producer.
+      launch_session->input_h264_only = true;
+    }
+#endif
     return server.session_raise(std::move(launch_session));
   }
 
@@ -1803,6 +1814,26 @@ namespace rtsp_stream {
     return false;
   }
 
+  static void describe_video_formats(std::stringstream &ss, const launch_session_t &session) {
+    if (session.input_h264_only) {
+      return;
+    }
+    if (video::last_encoder_probe_supported_ref_frames_invalidation) {
+      ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
+    }
+    if (video::active_hevc_mode != 1) {
+      ss << "sprop-parameter-sets=AAAAAU"sv << std::endl;
+    }
+    if (video::active_av1_mode != 1) {
+      ss << "a=rtpmap:98 AV1/90000"sv << std::endl;
+    }
+    // PyroWave capability marker and bitstream version (docs/pyrowave-protocol.md).
+    if (video::active_pyrowave_mode >= 2) {
+      ss << pyrowave::protocol::DESCRIBE_RTPMAP << std::endl;
+      ss << pyrowave::protocol::DESCRIBE_BITSTREAM_ATTRIBUTE << pyrowave::protocol::BITSTREAM_ID << std::endl;
+    }
+  }
+
   bool cmd_describe(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     OPTION_ITEM option {};
 
@@ -1851,23 +1882,7 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
-    if (video::last_encoder_probe_supported_ref_frames_invalidation) {
-      ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
-    }
-
-    if (video::active_hevc_mode != 1) {
-      ss << "sprop-parameter-sets=AAAAAU"sv << std::endl;
-    }
-
-    if (video::active_av1_mode != 1) {
-      ss << "a=rtpmap:98 AV1/90000"sv << std::endl;
-    }
-
-    // PyroWave capability marker and bitstream version (docs/pyrowave-protocol.md).
-    if (video::active_pyrowave_mode >= 2) {
-      ss << pyrowave::protocol::DESCRIBE_RTPMAP << std::endl;
-      ss << pyrowave::protocol::DESCRIBE_BITSTREAM_ATTRIBUTE << pyrowave::protocol::BITSTREAM_ID << std::endl;
-    }
+    describe_video_formats(ss, *session);
 
     if (!session->surround_params.empty()) {
       // If we have our own surround parameters, advertise them twice first
@@ -2386,6 +2401,12 @@ namespace rtsp_stream {
     return true;
   }
 
+  static bool accepts_handoff_video_format(const launch_session_t &session, const video::config_t &config) {
+    return !session.input_h264_only ||
+           (config.videoFormat == 0 && config.dynamicRange == 0 &&
+            (config.chromaSamplingType == 0 || config.chromaSamplingType == 1));
+  }
+
   bool cmd_announce(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     // Capture before parsing: cancellation may clear this launch while the
     // io_context is still validating ANNOUNCE, before worker submission.
@@ -2410,6 +2431,10 @@ namespace rtsp_stream {
 
     std::int64_t configuredBitrateKbps;
     if (!parse_announce_stream_config(config, args, socket, session, req, option, configuredBitrateKbps)) {
+      return false;
+    }
+    if (!accepts_handoff_video_format(*session, config.monitor)) {
+      respond(socket->sock, *session, &option, 400, "Capture adapter handoff requires SDR H.264 for Remote Input", req->sequenceNumber, {});
       return false;
     }
 
@@ -2536,6 +2561,12 @@ namespace rtsp_stream {
           if (pending_launch->new_monitor_display) {
             nvhttp::end_remote_monitor_transport(client_uuid, pending_launch->role_generation, "Remote Monitor transport is incompatible");
           }
+#ifdef _WIN32
+        } else if (pending_launch->input_h264_only && config.monitor.chromaSamplingType == 1 &&
+                   !video::bind_verified_input_yuv444(config.monitor)) {
+          startup_status = 400;
+          startup_error = "H.264 4:4:4 is unavailable on the verified Remote Input encoder";
+#endif
         } else {
           // A second ANNOUNCE may still refer to the same HTTP launch. Claim
           // this layout once, under the admission/lifecycle lock, so only one
