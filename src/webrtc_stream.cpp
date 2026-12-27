@@ -3513,6 +3513,9 @@ namespace webrtc_stream {
           pending_output_override_lease,
           preferred_virtual_adapter
         );
+        // Display APPLY and any codec-driven owner rechecks share one deadline.
+        const auto display_start_deadline = std::chrono::steady_clock::now() +
+                                            display_helper_integration::kStreamStartApplyVerificationTimeout;
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
         }
@@ -3534,7 +3537,8 @@ namespace webrtc_stream {
           if (!request) {
             BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
           } else if (!display_helper_integration::apply(
-                       *request, nullptr, {}, display_helper_integration::ApplyRetryPolicy::StreamStart)) {
+                       *request, nullptr, {}, display_helper_integration::ApplyRetryPolicy::StreamStart,
+                       display_start_deadline)) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing WebRTC stream startup with the existing display.";
           }
         }
@@ -3617,12 +3621,13 @@ namespace webrtc_stream {
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);
-          // AV1 may be unavailable on the temporary owner. Give its render
-          // adapter up to one second to become observable before rejecting it.
-          constexpr auto av1_recheck_budget = std::chrono::seconds(1);
-          const int max_rechecks = options.codec == "av1"sv ? av1_recheck_budget / recheck_interval + 1 : 4;
-          for (int recheck = 0; capability_error && recheck < max_rechecks; ++recheck) {
-            if (shutdown && shutdown->peek()) {
+          const auto hdr_override = config::video.dd.hdr_request_override;
+          using hdr_override_e = config::video_t::dd_t::hdr_request_override_e;
+          const bool hevc_hdr = options.codec == "hevc"sv && hdr_override != hdr_override_e::force_off &&
+                                (options.hdr.value_or(false) || hdr_override == hdr_override_e::force_on);
+          const bool wait_for_codec_owner = options.codec == "av1"sv || hevc_hdr;
+          for (int recheck = 0; capability_error; ++recheck) {
+            if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_start_deadline) {
               break;
             }
             const auto output = display_device::map_output_name(launch_session->virtual_display_device_id);
@@ -3639,15 +3644,21 @@ namespace webrtc_stream {
             if (!capability_error || !preferred_virtual_adapter ||
                 *required_capture_adapter == platf::adapter_id_t {
                   preferred_virtual_adapter.luid->HighPart, preferred_virtual_adapter.luid->LowPart
-                } || recheck + 1 == max_rechecks) {
+                } || (!wait_for_codec_owner && recheck == 3)) {
               break;
             }
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+              display_start_deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero()) {
+              break;
+            }
+            const auto wait = std::min(recheck_interval, remaining);
             if (shutdown) {
-              if (shutdown->view(recheck_interval)) {
+              if (shutdown->view(wait)) {
                 break;
               }
             } else {
-              std::this_thread::sleep_for(recheck_interval);
+              std::this_thread::sleep_for(wait);
             }
           }
         }

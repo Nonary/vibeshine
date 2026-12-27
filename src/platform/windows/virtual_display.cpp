@@ -955,11 +955,14 @@ namespace VDISPLAY {
     return use_sunshine_driver() ? VDISPLAY_SUNSHINE::resolveAnyVirtualDisplayDeviceId() : VDISPLAY_SUDOVDA::resolveAnyVirtualDisplayDeviceId();
   }
 
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids) {
+    return use_sunshine_driver() ?
+             VDISPLAY_SUNSHINE::classify_virtual_display_output(output_identifier, device_ids) :
+             VDISPLAY_SUDOVDA::classify_virtual_display_output(output_identifier, device_ids);
+  }
+
   bool is_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids) {
-    const auto classified = use_sunshine_driver() ?
-                              VDISPLAY_SUNSHINE::classify_virtual_display_output(output_identifier, device_ids) :
-                              VDISPLAY_SUDOVDA::classify_virtual_display_output(output_identifier, device_ids);
-    return classified.value_or(false);
+    return classify_virtual_display_output(output_identifier, device_ids).value_or(false);
   }
 
   bool is_sunshine_virtual_display_output(const std::string &output_identifier) {

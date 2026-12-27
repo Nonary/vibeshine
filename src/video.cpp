@@ -2875,7 +2875,21 @@ namespace video {
   }
 
 #ifdef _WIN32
-  bool bind_verified_input_encoder(config_t &config) {
+  bool bind_verified_input_encoder(config_t &config, bool handoff_restricted) {
+    auto &state = encoder_probe_cache_state();
+    if (!handoff_restricted) {
+      // Ordinary Input keeps its full format offer. Bind SDR H.264 when a
+      // WebRTC producer owns an adapter lease, including after confirmation.
+      if (config.videoFormat != 0 || config.dynamicRange != 0 ||
+          (config.chromaSamplingType != 0 && config.chromaSamplingType != 1) ||
+          !webrtc_stream::has_capture_active()) {
+        return true;
+      }
+      std::lock_guard lock {state.mutex};
+      if (!state.pending_virtual_display_adapter_hint_lease) {
+        return true;
+      }
+    }
     // A private black producer can use the completed probe as soon as it is
     // published. Shared capture still waits for native display confirmation.
     std::unique_lock probe_lock {encoder_probe_mutex, std::try_to_lock};
@@ -2888,7 +2902,6 @@ namespace video {
                                       platf::adapter_resolution_t {};
     const probe_target_t target {};
     const auto key = build_probe_cache_key(&target);
-    auto &state = encoder_probe_cache_state();
     std::lock_guard lock {state.mutex};
     const encoder_t *encoder = chosen_encoder;
     if (!encoder || !state.valid || !state.cache_key || !state.verified_adapter ||
@@ -3558,7 +3571,11 @@ namespace video {
           return false;
         }
         if (published && source_matches_publication(source, output, *published)) {
-          if (!VDISPLAY::is_virtual_display_output(*published)) {
+          auto managed = VDISPLAY::classify_virtual_display_output(*published);
+          if (!managed) {
+            managed = VDISPLAY::classify_virtual_display_output(*published);
+          }
+          if (!managed.value_or(false)) {
             return false;
           }
           indirect_publication = std::move(published);
@@ -4304,8 +4321,11 @@ namespace video {
                 allow_process_display_preference = false;
               } else if (switched_source) {
                 if (const auto device_id = switched_device_id()) {
-                  if (const auto output = display_device::active_display_name_for_device_id(*device_id);
-                      output && matches_device_id(display_device::active_device_id_for_display_name(*output), *device_id)) {
+                  auto output = display_device::active_display_name_for_device_id(*device_id);
+                  if (!output) {
+                    output = display_device::active_display_name_for_device_id(*device_id);
+                  }
+                  if (output && matches_device_id(display_device::active_device_id_for_display_name(*output), *device_id)) {
                     switched_index = video::policy::resolve_display_output(*output, display_names);
                   }
                 } else if (source_is_current(switched_output, *switched_source)) {
@@ -4382,14 +4402,25 @@ namespace video {
 #ifdef _WIN32
                 const auto &output = display_names[display_p];
                 bool wrong_output = false;
+                std::optional<LUID> reopened_renderer;
                 if (required_reopen) {
                   wrong_output = !source_is_current(output, recovery_target->second) ||
                                  !recovery_is_published();
                 } else if (const auto device_id = switched_device_id()) {
                   wrong_output = !matches_device_id(display_device::active_device_id_for_display_name(output), *device_id);
                 } else if (switched_source) {
-                  wrong_output = !source_is_current(output, *switched_source) ||
-                                 disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid);
+                  wrong_output = !source_is_current(output, *switched_source);
+                  if (!wrong_output && disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid)) {
+                    // The native factory can reopen the same persistent GPU
+                    // with a new LUID after a driver restart.
+                    if (!switched_adapter.pnp_id.empty()) {
+                      const auto renderer = platf::resolve_adapter({}, switched_adapter.pnp_id);
+                      if (renderer && disp->capture_adapter_id() == adapter_id_from_luid(*renderer.luid)) {
+                        reopened_renderer = renderer.luid;
+                      }
+                    }
+                    wrong_output = !reopened_renderer;
+                  }
                 }
                 if (wrong_output || (startup_source && !startup_open_is_current(output, startup_source, startup_device))) {
                   disp.reset();
@@ -4399,6 +4430,9 @@ namespace video {
                   display_p = -1;
                   wait_before_display_retry(display_retry_failures);
                   continue;
+                }
+                if (reopened_renderer) {
+                  switched_adapter.luid = reopened_renderer;
                 }
                 if (required_reopen) {
                   required_reopen.reset();

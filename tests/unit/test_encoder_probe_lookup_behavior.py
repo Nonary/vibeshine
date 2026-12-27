@@ -10,14 +10,15 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import unittest
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
 cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed',
-         'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444')
+         'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444', 'confirmed-input', 'startup-av1', 'startup-main10',
+         'input-offer', 'input-stale', 'startup-ready', 'startup-expired')
 parser.add_argument('--case', choices=cases)
-args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
 nvhttp = (root / 'src/nvhttp.cpp').read_text()
@@ -26,8 +27,10 @@ video_header = (root / 'src/video.h').read_text()
 webrtc = (root / 'src/webrtc_stream.cpp').read_text()
 rtsp = (root / 'src/rtsp.cpp').read_text()
 config_source = (root / 'src/config.cpp').read_text()
-input_binding_condition = rtsp.split('} else if (pending_launch->input_h264_only', 1)[1].split(') {', 1)[0]
-input_binding_condition = 'pending_launch->input_h264_only' + input_binding_condition.replace('config.monitor', 'config')
+input_binding_call = rtsp.index('!video::bind_verified_input_encoder(config.monitor')
+input_binding_begin = rtsp.rindex('} else if (', 0, input_binding_call) + len('} else if (')
+input_binding_condition = rtsp[input_binding_begin:rtsp.index(') {', input_binding_call)]
+input_binding_condition = input_binding_condition.replace('config.monitor', 'config')
 
 
 def definition(marker, source=source, body_after=None):
@@ -59,6 +62,7 @@ prefix = r'''
 #include <thread>
 #include <utility>
 #include "src/power_action.h"
+#include "src/platform/windows/display_helper_v2/timing.h"
 #include "src/pyrowave_protocol.h"
 #include "src/thread_safe.h"
 #include "src/video_encoder_probe_policy.h"
@@ -68,12 +72,18 @@ prefix = r'''
 #endif
 using namespace std::literals;
 struct LUID { unsigned long LowPart; long HighPart; };
+namespace display_helper_integration {
+constexpr auto kStreamStartApplyVerificationTimeout = display_helper::v2::timing::kStreamStartApplyBudget;
+}
 namespace mail {
 static int adapter_waits;
+static std::chrono::steady_clock::time_point adapter_clock;
+static std::chrono::milliseconds display_apply_elapsed;
 static std::function<void()> on_adapter_wait;
 struct shutdown_signal_t: safe::signal_t {
-  bool view(std::chrono::milliseconds) {
+  bool view(std::chrono::milliseconds duration) {
     ++adapter_waits;
+    adapter_clock += duration;
     if (on_adapter_wait) on_adapter_wait();
     return peek();
   }
@@ -323,6 +333,10 @@ probe_start = min(start_capture.index(marker) for marker in (
     '        if (!video::has_successful_encoder_probe())',
 ) if marker in start_capture)
 probe = start_capture[probe_start:start_capture.index('#else', probe_start)]
+deadline_start = start_capture.find('        const auto display_start_deadline')
+display_deadline = (start_capture[deadline_start:start_capture.index(';', deadline_start) + 1]
+                    if deadline_start >= 0 else '')
+fake_clock = lambda code: code.replace('std::chrono::steady_clock::now()', 'mail::adapter_clock')
 validation = definition('if (const auto capability_error = validate_requested_video_capabilities(options))', start_capture)
 if 'const auto validate_selected_adapter' in probe:
     validation = 'if (rtsp_active) { ' + validation + ' }'
@@ -451,7 +465,9 @@ std::optional<std::string> web_start(const SessionOptions &options, bool rtsp_ac
   const auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
   std::optional<config::runtime_output_override_lease_t> pending_output_override_lease;
   const bool allow_display_changes = !rtsp_active;
-''' + hint_guard + '  if (!rtsp_active) {\n' + prepare_call + probe + '  }\n' + validation + r'''
+''' + hint_guard + '  if (!rtsp_active) {\n' + prepare_call + fake_clock(display_deadline + '\n') + r'''
+  mail::adapter_clock += mail::display_apply_elapsed;
+''' + fake_clock(probe) + '  }\n' + validation + r'''
   video::capture_config_t video_config;
   const int mail = 0;
 ''' + adapter_assignment + '\n' + r'''
@@ -592,6 +608,8 @@ static void hybrid_setup(bool virtual_output) {
   fail_probe = stream_active = false;
   webrtc_capture_active = false;
   mail::adapter_waits = 0;
+  mail::adapter_clock = {};
+  mail::display_apply_elapsed = 0ms;
   mail::on_adapter_wait = {};
   video::capture_adapter.reset();
   video::capture_pnp_id.clear();
@@ -892,7 +910,8 @@ static void check_handoff() {
     const auto error = web_start({"av1", false}, false);
     if (error.has_value() == moves) std::cerr << "AV1 handoff scenario: " << mode << '\n';
     assert(error.has_value() != moves && "AV1 must follow a confirmed handoff and reject a stale WGC identity");
-    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? 30 : 11;
+    constexpr auto startup_waits = display_helper_integration::kStreamStartApplyVerificationTimeout / 50ms;
+    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? startup_waits : 11;
     assert(mail::adapter_waits == expected_waits && probes == (moves ? 2 : 1));
     if (mode == "shutdown") {
       assert(lookups == 12 && !video_worker && !state.pending_virtual_display_adapter_hint);
@@ -900,7 +919,7 @@ static void check_handoff() {
     }
     if (!error) {
       finish_video();
-      assert(capture_adapter == adapter_id_from_luid(nvidia));
+      assert(video::capture_adapter == adapter_id_from_luid(nvidia));
     }
   }
   std::cout << "13 virtual capture handoff scenarios passed\n";
@@ -920,6 +939,45 @@ static void check_late_av1() {
     finish_video();
     assert(capture_adapter == adapter_id_from_luid(nvidia));
     assert(mail::adapter_waits == (ready ? 0 : 14) && probes == (ready ? 0 : 2));
+  }
+}
+
+static void check_startup_codec_deadline(const SessionOptions &request, int handoff_wait, std::string_view scenario) {
+  for (const auto mode : {"preferred"sv, "handoff"sv, "expired"sv, "spent"sv, "shutdown"sv}) {
+    if (scenario == "ready" && mode != "preferred") continue;
+    if (scenario == "boundary" && (mode == "handoff" || mode == "preferred")) continue;
+    hybrid_setup(false);
+    create_virtual_display = true;
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
+    cache_gpu(nvidia);
+    const bool admits = mode == "preferred" || mode == "handoff";
+    if (mode == "spent") {
+      mail::display_apply_elapsed = display_helper_integration::kStreamStartApplyVerificationTimeout - 675ms;
+    }
+    platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
+      assert(output == "virtual-output");
+      const bool moves = (mode == "handoff" || mode == "spent") && mail::adapter_waits >= handoff_wait;
+      return {mode == "preferred" || moves ? nvidia : amd};
+    };
+    if (mode == "shutdown") mail::on_adapter_wait = [] {
+      if (mail::adapter_waits == 12) mail::process_shutdown_event()->raise(true);
+    };
+    const auto error = web_start(request, false);
+    assert(error.has_value() != admits && "Admission requires observing a compatible owner within the startup deadline");
+    if (admits) {
+      finish_video();
+      assert(video::capture_adapter == adapter_id_from_luid(nvidia));
+      assert(mail::adapter_waits == (mode == "preferred" ? 0 : handoff_wait));
+      assert(video::probes == (mode == "preferred" ? 0 : 2));
+    } else {
+      assert(!video_worker && !state.pending_virtual_display_adapter_hint && video::probes == 1);
+      constexpr auto startup_waits = display_helper_integration::kStreamStartApplyVerificationTimeout / 50ms;
+      assert(mail::adapter_waits == (mode == "shutdown" ? 12 : mode == "spent" ? 14 : startup_waits));
+      if (mode == "spent") {
+        assert(mail::adapter_clock.time_since_epoch() == display_helper_integration::kStreamStartApplyVerificationTimeout);
+      }
+    }
+    mail::process_shutdown_event()->reset();
   }
 }
 
@@ -1187,6 +1245,50 @@ static void check_input_probe_publication(int chroma) {
   chosen_encoder = &verified_encoder;
 }
 
+static void check_confirmed_input(std::string_view scenario) {
+  using namespace video;
+  hybrid_setup(false);
+  webrtc_capture_active = true;
+  const auto lease = set_pending_virtual_display_adapter_hint(amd, true);
+  encoder_t old_encoder, new_encoder;
+  chosen_encoder = &old_encoder;
+  cache_capabilities(build_probe_cache_key(), adapter_id_from_luid(amd));
+
+  auto input = std::make_shared<rtsp_stream::launch_session_t>();
+  input->role = remote_session::role_e::input;
+  const probe_target_t new_target {
+    .required_adapter = adapter_id_from_luid(nvidia),
+    .adapter_identity = {luid_cache_identity(nvidia), "native-probe", true},
+  };
+  chosen_encoder = &new_encoder;
+  cache_capabilities(build_probe_cache_key(&new_target), new_target.required_adapter);
+  confirm_capture_adapter({.capture_adapter_hint_lease = lease}, {new_target.required_adapter});
+  active_av1_mode = 2;
+  assert(rtsp_stream::launch_session_raise(input) && !input->input_h264_only && describe_offers_av1(*input));
+
+  if (scenario == "binding") {
+    video::config_t announced {};
+    assert(bind_announced_input(input.get(), announced));
+    assert(announced.private_capture_encoder == &new_encoder && "Fresh H.264 Input must hold the verified encoder");
+    const auto black = make_black_display(announced);
+    assert(black && black->capture_adapter_id() == new_target.required_adapter);
+    assert(!probes);
+  }
+  if (scenario == "offer") {
+    video::config_t advanced {.videoFormat = 2};
+    assert(accepts_handoff_video_format(*input, advanced) && bind_announced_input(input.get(), advanced));
+    assert(!advanced.private_capture_encoder);
+  }
+  video::config_t stale {};
+  if (scenario == "stale") {
+    config::video.av1_mode = 2;
+    assert(!bind_announced_input(input.get(), stale) && !stale.private_capture_encoder);
+  }
+  assert(clear_pending_virtual_display_adapter_hint(lease));
+  assert(bind_announced_input(input.get(), stale) && !stale.private_capture_encoder);
+  chosen_encoder = &verified_encoder;
+}
+
 static void check_input_during_locked_fallback() {
   hybrid_setup(false);
   create_virtual_display = defer_virtual_display = true;
@@ -1255,6 +1357,13 @@ int main(int argc, char **argv) {
   else if (name == "late-av1") check_late_av1();
   else if (name == "input-420") check_input_probe_publication(0);
   else if (name == "input-444") check_input_probe_publication(1);
+  else if (name == "confirmed-input") check_confirmed_input("binding");
+  else if (name == "input-offer") check_confirmed_input("offer");
+  else if (name == "input-stale") check_confirmed_input("stale");
+  else if (name == "startup-av1") check_startup_codec_deadline({"av1", false}, 31, "all");
+  else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
+  else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
+  else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
   else if (name == "rtsp-offer") {
     check_rtsp_offer_during_handoff();
     check_input_during_locked_fallback();
@@ -1262,7 +1371,12 @@ int main(int argc, char **argv) {
   else assert(false && "Unknown scenario");
 }
 '''
-with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
+def run_cases(case=None, compiler='g++', sanitize=False):
+    with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
+        run_fixture(temp, case, compiler, sanitize)
+
+
+def run_fixture(temp, selected_case, compiler, sanitize):
     for name, code, expect_success in [
         ('production', production, True),
         ('old-eager-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
@@ -1270,19 +1384,22 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
         ('old-automatic-key', production.replace('resolve_probe_target(false, shutdown).adapter_identity',
                                                   'resolve_probe_target(false).adapter_identity'), False),
     ]:
-        if not expect_success and args.case not in (None, 'lookup'):
+        if not expect_success and selected_case not in (None, 'lookup'):
             continue
         cpp = Path(temp) / (name + '.cpp')
         binary = Path(temp) / name
         cpp.write_text(prefix + code + http_discovery + power_service + web_startup + main)
         flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-pthread', '-I', str(root)]
-        if args.sanitize:
+        if sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
-        subprocess.run([args.compiler, *flags, str(cpp), '-o', str(binary)], check=True)
+        build = subprocess.run([compiler, *flags, str(cpp), '-o', str(binary)],
+                               capture_output=True, text=True)
+        if build.returncode:
+            raise AssertionError(build.stderr)
         env = {**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'}
         expected_failure = ('!unresolved.adapter_identity_resolved' if name == 'old-automatic-key'
                             else 'capture_tests == 0')
-        selected_cases = (args.case,) if args.case else cases
+        selected_cases = (selected_case,) if selected_case else cases
         for case in selected_cases if expect_success else ('lookup',):
             result = subprocess.run([str(binary), case], env=env, capture_output=True, text=True, timeout=15)
             if expect_success != (result.returncode == 0):
@@ -1291,3 +1408,31 @@ with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:
                 raise AssertionError(f'negative control failed for an unrelated reason:\n{result.stderr}')
             print(result.stdout, end='')
             print(f'{name}/{case}: expected outcome verified')
+
+
+class EncoderProbeLookupTest(unittest.TestCase):
+    def test_confirmed_input(self):
+        run_cases('confirmed-input')
+
+    def test_startup_av1(self):
+        run_cases('startup-av1')
+
+    def test_startup_main10(self):
+        run_cases('startup-main10')
+
+    def test_unrestricted_offer(self):
+        run_cases('input-offer')
+
+    def test_stale_input_binding(self):
+        run_cases('input-stale')
+
+    def test_preferred_owner_ready(self):
+        run_cases('startup-ready')
+
+    def test_startup_budget_boundary(self):
+        run_cases('startup-expired')
+
+
+if __name__ == '__main__':
+    args = parser.parse_args()
+    run_cases(args.case, args.compiler, args.sanitize)

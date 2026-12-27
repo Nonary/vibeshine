@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import unittest
 
 
 def block(text, marker):
@@ -180,10 +181,13 @@ struct ControlClient {
     driver_test += 'namespace VDISPLAY {\nbool sunshine_driver = true;\n'
     driver_test += 'bool use_sunshine_driver() { return sunshine_driver; }\n'
     driver_test += 'bool is_virtual_display_output(const std::string &, std::set<std::string> * = nullptr);\n'
-    driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
+    facade = facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):]
+    if 'std::optional<bool> classify_virtual_display_output(' in facade:
+        driver_test += 'std::optional<bool> classify_virtual_display_output(const std::string &, std::set<std::string> * = nullptr);\n'
+        driver_test += block(facade, 'std::optional<bool> classify_virtual_display_output(') + '\n'
+    driver_test += block(facade,
                          'bool is_virtual_display_output(const std::string &output_identifier') + '\n'
-    driver_test += block(facade[facade.index('resolveAnyVirtualDisplayDeviceId() {'):],
-                         'bool is_permanent_sunshine_display(') + '\n'
+    driver_test += block(facade, 'bool is_permanent_sunshine_display(') + '\n'
     driver_test += 'struct tracked_target_t { std::string device_id; };\n'
     driver_test += 'std::vector<tracked_target_t> tracked_display_cleanup_targets() { return {}; }\n'
     driver_test += block(facade, 'std::optional<bool> is_any_managed_virtual_display_output(') + '\n'
@@ -410,7 +414,12 @@ namespace display_device {
 std::map<std::string, std::string> active_devices {{"virtual-device", "requested-output"}, {"panel-device", "panel"}};
 std::map<std::string, int> source_adapters;
 int unrelated_name_failures = 0;
+int forward_name_failures = 0;
 std::optional<std::string> active_display_name_for_device_id(const std::string &device) {
+  if (device == "panel-device" && forward_name_failures > 0) {
+    --forward_name_failures;
+    return std::nullopt;
+  }
   const auto found = active_devices.find(device);
   if (found == active_devices.end()) return std::nullopt;
   return found->second;
@@ -514,10 +523,14 @@ struct WinDisplayDevice {
 namespace platf::display_helper {
 struct Coordinator {
   static Coordinator &instance() { static Coordinator coordinator; return coordinator; }
-  int enumerations = 0, fail_on_enumeration = 0;
+  int enumerations = 0, fail_on_enumeration = 0, unavailable_inventories = 0;
   std::function<void()> after_enumeration;
   std::optional<std::vector<display_device::device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
     if (++enumerations == fail_on_enumeration) return std::nullopt;
+    if (unavailable_inventories > 0) {
+      --unavailable_inventories;
+      return std::nullopt;
+    }
     auto devices = display_device::enumerate_devices();
     if (auto callback = std::exchange(after_enumeration, {})) callback();
     return devices;
@@ -901,7 +914,141 @@ struct run_t {
     return static_cast<int>(ids.size());
   }
 };
-int main() {
+void check_retained_output(bool clone, std::string_view scenario = {}) {
+  constexpr int primary = 2, renderer = 4, replacement_renderer = 5;
+  for (const std::string_view mode : {"healthy", "transient", "missing", "changed", "wrong-native"}) {
+    if (!clone && mode == "wrong-native") continue;
+    if (scenario == "healthy" && mode != "healthy") continue;
+    if (scenario == "boundary" && (mode == "healthy" || mode == "transient")) continue;
+    run_t run(true);
+    // The retained output must win over the other usable primary only if
+    // its exact identity still holds while the virtual replacement is deferred.
+    platf::locked = true;
+    config::output_override.reset();
+    run.display_names = {"requested-output", "panel"};
+    platf::output_owners = {{"requested-output", primary}, {"panel", renderer}};
+    platf::persistent_ids = {{renderer, "renderer-pnp"}};
+    platf::configured_adapters = {{"renderer-pnp", renderer}};
+    compatible_adapters = {primary, renderer, replacement_renderer};
+    if (clone) {
+      display_device::active_devices["clone-target"] = "panel";
+      display_device::source_adapters["panel"] = 7;
+    }
+    auto client = run.add(60, 0, primary, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && run.disp->adapter == renderer,
+          "Manually select the original exact output");
+    display_device::active_devices[display_device::virtual_uuid] = "deferred-virtual";
+    platf::output_owners["deferred-virtual"] = renderer;
+    const auto deferred = config::set_runtime_output_name_override_with_lease(display_device::virtual_uuid);
+    check(config::runtime_output_override_is_deferred(deferred) && !config::output_override,
+          "The replacement is deferred while the manually selected output is still available");
+    platf::native_attempts.clear();
+
+    if (mode == "wrong-native") {
+      platf::next_native_adapter = replacement_renderer;
+    } else if (clone && mode != "healthy") {
+      platf::output_owners["panel"] = replacement_renderer;
+      platf::persistent_ids = {{replacement_renderer, mode == "missing" ? "foreign-pnp" : "renderer-pnp"}};
+      if (mode != "missing") platf::configured_adapters["renderer-pnp"] = replacement_renderer;
+      if (mode == "changed") {
+        // CCD changes after the renderer has successfully opened.
+        platf::before_matching_native_open = [] {
+          display_device::active_devices.erase("clone-target");
+          display_device::active_devices["replacement-target"] = "panel";
+        };
+      }
+    } else if (!clone) {
+      display_device::forward_name_failures = mode == "transient" ? 1 : mode == "missing" ? 2 : 0;
+      if (mode == "changed") display_device::final_panel_conflict = "reassigned";
+    }
+
+    run.recreate(4);
+    const bool keeps_panel = mode == "healthy" || mode == "transient";
+    const int expected = keeps_panel ? (clone && mode == "transient" ? replacement_renderer : renderer) : primary;
+    const bool correct_output = clone && mode == "missing" ? !run.disp :
+      run.disp && run.disp->adapter == expected && platf::opened_output == (keeps_panel ? "panel" : "requested-output");
+    check(correct_output,
+          "Retain only the verified exact output through " + std::string(mode));
+    if (clone && mode == "transient") {
+      check(run.switched_adapter.luid && run.switched_adapter.luid->LowPart == replacement_renderer,
+            "Commit the verified replacement renderer for the next reopen");
+      run.recreate();
+      check(run.disp && run.disp->adapter == replacement_renderer, "The refreshed renderer is reusable");
+    }
+    display_device::active_devices.erase("clone-target");
+    display_device::active_devices.erase("replacement-target");
+    display_device::active_devices.erase(display_device::virtual_uuid);
+    display_device::source_adapters.erase("panel");
+    config::set_runtime_output_name_override_impl(std::nullopt);
+  }
+}
+
+void check_managed_inventory(std::string_view scenario = {}) {
+  constexpr int physical = 1, renderer = 2;
+  for (const bool sunshine : {true, false}) {
+    for (const int outages : {0, 1, 2}) {
+      if (scenario == "healthy" && outages != 0) continue;
+      if (scenario == "boundary" && outages != 2) continue;
+      run_t run(true);
+      const std::string gdi = R"(\\.\DISPLAY12)";
+      VDISPLAY::sunshine_driver = sunshine;
+      display_device::active_devices[display_device::virtual_uuid] = gdi;
+      display_device::active_devices["clone-target"] = gdi;
+      display_device::source_adapters[gdi] = 7;
+      platf::output_owners = {{"panel", physical}, {gdi, renderer}, {"requested-output", renderer}};
+      platf::locked = true;
+      run.display_names = {"panel", gdi};
+      config::set_runtime_output_name_override_with_lease(gdi);
+      auto client = run.add(60, 0, std::nullopt, capture_source_e::active_output, true, {}, 0, true);
+      run.start();
+      platf::locked = false;
+      check(config::reapply_on_unlock(), "Publish the confirmed deferred clone");
+      run.display_names = {gdi, "panel"};
+      run.recreate(5);
+      platf::output_owners["panel"] = renderer;
+      run.switch_display_event->raise(1);
+      run.recreate();
+      check(run.disp && platf::opened_output == "panel", "Start the manual return from the panel");
+      platf::native_attempts.clear();
+      auto &coordinator = platf::display_helper::Coordinator::instance();
+      const auto enumerations = coordinator.enumerations;
+      coordinator.unavailable_inventories = outages;
+      run.switch_display_event->raise(0);
+      run.recreate();
+      check(run.disp && platf::opened_output == (outages < 2 ? gdi : "panel") &&
+              platf::native_attempts[gdi] == (outages < 2 ? 1 : 0),
+            "A one-shot managed-display outage must not consume a valid switch");
+      check(coordinator.enumerations - enumerations == (outages ? 2 : 1), "Managed ownership recheck is bounded");
+      coordinator.unavailable_inventories = 0;
+      config::set_runtime_output_name_override_impl(std::nullopt);
+      display_device::active_devices.erase(display_device::virtual_uuid);
+      display_device::active_devices.erase("clone-target");
+      display_device::source_adapters.erase(gdi);
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2) {
+    const std::string_view scenario = argv[1];
+    if (scenario == "retained-clone") check_retained_output(true);
+    else if (scenario == "retained-panel") check_retained_output(false);
+    else if (scenario == "managed-inventory") check_managed_inventory();
+    else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
+    else if (scenario == "clone-boundary") check_retained_output(true, "boundary");
+    else if (scenario == "inventory-healthy") {
+      check_retained_output(false, "healthy");
+      check_managed_inventory("healthy");
+    } else if (scenario == "inventory-boundary") {
+      check_retained_output(false, "boundary");
+      check_managed_inventory("boundary");
+    }
+    else check(false, "unknown scenario");
+    return failures ? 1 : 0;
+  }
 ''' + parity + r'''
   constexpr int amd = 1, nvidia = 2, new_amd = 3, second_nvidia = 4;
   platf::adapter_descriptions[second_nvidia] = "NVIDIA";
@@ -2305,15 +2452,16 @@ int main() {
     }
   }
   check(platf::active == 0, "final producer released");
+  check_retained_output(true);
+  check_retained_output(false);
+  check_managed_inventory();
   if (!failures) std::cout << "PASS: adapter selection, pending admission, Windows pacing and single producer\n";
   return failures ? 1 : 0;
 }
 '''
 
 
-def main():
-    root = Path(sys.argv[1]).resolve()
-    compiler = sys.argv[2] if len(sys.argv) > 2 else 'g++'
+def run_fixture(root, compiler='g++', scenario=None):
     text = fixture(root)
     # Before the repair these helpers do not exist. They are unused by the
     # shipping callback, allowing the exact same fixture to expose its behavior.
@@ -2340,15 +2488,46 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
         config_source = directory / 'config_declarations.cpp'
         config_source.write_text(config_declaration_fixture(root))
         config_check = subprocess.run([compiler, '-std=c++23', '-fsyntax-only', '-I' + str(directory),
-                                       '-I' + str(root), '-I' + str(root / 'src'), str(config_source)])
+                                       '-I' + str(root), '-I' + str(root / 'src'), str(config_source)],
+                                      capture_output=True, text=True)
+        if config_check.returncode:
+            raise AssertionError(config_check.stderr)
         source = directory / 'fixture.cpp'
         source.write_text(text)
         binary = directory / 'fixture'
-        subprocess.run([compiler, '-std=c++23', '-pthread', '-I' + str(root), str(source),
-                        str(root / 'src/video_policy.cpp'), '-o', str(binary)], check=True)
-        subprocess.run([str(binary)], check=True)
-        config_check.check_returncode()
+        build = subprocess.run([compiler, '-std=c++23', '-pthread', '-I' + str(root), str(source),
+                                str(root / 'src/video_policy.cpp'), '-o', str(binary)],
+                               capture_output=True, text=True)
+        if build.returncode:
+            raise AssertionError(build.stderr)
+        result = subprocess.run([str(binary)] + ([scenario] if scenario else []), capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        print(result.stdout, end='')
+
+
+class VideoCaptureDemandTest(unittest.TestCase):
+    def test_retained_clone(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='retained-clone')
+
+    def test_retained_panel(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='retained-panel')
+
+    def test_managed_inventory(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='managed-inventory')
+
+    def test_clone_healthy(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='clone-healthy')
+
+    def test_clone_identity_boundary(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='clone-boundary')
+
+    def test_complete_inventory(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='inventory-healthy')
+
+    def test_persistent_inventory_failure(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='inventory-boundary')
 
 
 if __name__ == '__main__':
-    main()
+    run_fixture(Path(sys.argv[1]).resolve(), sys.argv[2] if len(sys.argv) > 2 else 'g++')

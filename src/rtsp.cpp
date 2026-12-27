@@ -2562,7 +2562,8 @@ namespace rtsp_stream {
             nvhttp::end_remote_monitor_transport(client_uuid, pending_launch->role_generation, "Remote Monitor transport is incompatible");
           }
 #ifdef _WIN32
-        } else if (pending_launch->input_h264_only && !video::bind_verified_input_encoder(config.monitor)) {
+        } else if (pending_launch->role == remote_session::role_e::input &&
+                   !video::bind_verified_input_encoder(config.monitor, pending_launch->input_h264_only)) {
           startup_status = 400;
           startup_error = config.monitor.chromaSamplingType == 1 ?
                             "H.264 4:4:4 is unavailable on the verified Remote Input encoder" :

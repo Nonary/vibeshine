@@ -523,7 +523,7 @@ namespace video {
   // request from clearing a newer session's identity.
   encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const std::optional<LUID> &adapter_luid, bool handoff_pending = false);
   bool capture_adapter_handoff_pending(std::optional<encoder_probe_adapter_hint_lease_t> lease = std::nullopt);
-  bool bind_verified_input_encoder(config_t &config);
+  bool bind_verified_input_encoder(config_t &config, bool handoff_restricted);
   // Once the replacement output is published, capability identity must agree
   // with its WGC/DXGI adapter before a successful probe can remain cached.
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(encoder_probe_adapter_hint_lease_t lease);

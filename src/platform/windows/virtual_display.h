@@ -255,6 +255,8 @@ namespace VDISPLAY {
   );
   std::optional<std::string> resolveAnyVirtualDisplayDeviceId();
   // A positive match can also return the complete device ID set from that inventory.
+  // An unavailable inventory cannot establish ownership.
+  std::optional<bool> classify_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr);
   bool is_virtual_display_output(const std::string &output_identifier, std::set<std::string> *device_ids = nullptr);
   bool is_sunshine_virtual_display_output(const std::string &output_identifier);
   bool is_permanent_sunshine_display(const std::string &device_id);
