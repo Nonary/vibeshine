@@ -23,6 +23,7 @@ PREFIX = r"""
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <boost/algorithm/string/predicate.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <functional>

@@ -455,6 +455,10 @@ namespace video {
       // This is evidence for a verified virtual return, never a device ID.
       std::optional<platf::adapter_id_t> published_replacement_demand;
       std::string published_replacement_pnp_id;
+      // Outstanding admissions live in their sessions, not in the current
+      // output selection. Never keep a session alive across a display switch.
+      std::vector<std::pair<std::string, std::weak_ptr<platf::adapter_id_t>>> admitted_renderers;
+      std::string pending_return_pnp_id;
       std::optional<platf::adapter_id_t> pending_return_adapter;
 
       // None of these bindings are reusable across capture leases, even
@@ -464,6 +468,8 @@ namespace video {
         published_replacement_demand.reset();
         published_replacement_pnp_id.clear();
         pending_return_adapter.reset();
+        pending_return_pnp_id.clear();
+        admitted_renderers.clear();
         recovered_adapter.reset();
         recovered_renderer.reset();
         verified_renderer.reset();
@@ -473,6 +479,28 @@ namespace video {
 
       bool matches_published_replacement(platf::adapter_id_t demand) const {
         return published_replacement == demand || published_replacement_demand == demand;
+      }
+
+      void remember_renderer() {
+        std::erase_if(admitted_renderers, [](const auto &entry) { return entry.second.expired(); });
+        if (!recovered_renderer || recovered_adapter != published_replacement ||
+            *recovered_renderer != published_replacement || published_replacement_pnp_id.empty()) {
+          return;
+        }
+        for (const auto &entry : admitted_renderers) {
+          if (entry.second.lock() == recovered_renderer) return;
+        }
+        admitted_renderers.emplace_back(published_replacement_pnp_id, recovered_renderer);
+      }
+
+      void refresh_admissions() {
+        if (!published_replacement || published_replacement_pnp_id.empty()) return;
+        for (const auto &[device, weak] : admitted_renderers) {
+          if (!boost::iequals(device, published_replacement_pnp_id)) continue;
+          if (auto renderer = weak.lock()) {
+            *renderer = *published_replacement;
+          }
+        }
       }
 
       void refresh_renderer(platf::adapter_id_t previous, platf::adapter_id_t actual) {
@@ -489,6 +517,7 @@ namespace video {
             if (recovered_renderer) *recovered_renderer = actual;
           }
           published_replacement = actual;
+          refresh_admissions();
         }
       }
 
@@ -499,6 +528,7 @@ namespace video {
           recovered_adapter = recovery_origin = target;
           published_replacement = target;
           if (!target) published_replacement_pnp_id.clear();
+          refresh_admissions();
         }
       }
       std::shared_ptr<const std::function<bool()>> pending_return;
@@ -3001,7 +3031,7 @@ namespace video {
     // Freeze the effective implementation, including an eligible
     // automatic AMF retry, before testing the private producer.
     encoder = &capture_consumer_encoder(*encoder, false);
-    if (state.recovered_adapter && state.pending_return) {
+    if (state.pending_return) {
       // Inventory may have recovered since the native open. Query it
       // outside the cache lock and discard superseded confirmations.
       const auto check = state.pending_return;
@@ -3012,6 +3042,12 @@ namespace video {
         return false;
       }
       if (returned) {
+        if (state.pending_return_adapter && state.pending_return_adapter != state.verified_adapter &&
+            state.pending_return_adapter != state.published_replacement) {
+          state.remember_renderer();
+          state.published_replacement = state.pending_return_adapter;
+          state.published_replacement_pnp_id = state.pending_return_pnp_id;
+        }
         state.restore_published_adapter(state.pending_return_adapter ? state.pending_return_adapter : state.verified_adapter);
         state.pending_return.reset();
       }
@@ -3154,6 +3190,7 @@ namespace video {
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
       state.pending_return.reset();
+      state.remember_renderer();
       // The producer can retain the original demand through multiple
       // same-device reopens before falling back to explicit validation.
       if (same_device && !replaced) {
@@ -3187,7 +3224,8 @@ namespace video {
         // Use the persistent identity to refresh the admitted replacement.
         state.published_replacement_pnp_id = config.required_capture_adapter_pnp_id;
         state.refresh_renderer(*state.published_replacement, *adapter);
-        state.recovery_origin = state.recovered_adapter = adapter;
+        // Detach a panel admission before transferring the live binding.
+        state.restore_published_adapter(adapter);
       } else if (replaced && ((virtual_replacement && state.matches_published_replacement(*replaced)) ||
                               state.published_replacement == replaced ||
                               state.recovered_adapter == replaced || state.recovery_origin == replaced ||
@@ -3889,6 +3927,7 @@ namespace video {
         std::lock_guard lock {state.mutex};
         if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease) {
           state.pending_return.reset();
+          state.remember_renderer();
           const bool restart_of_original = restarted &&
             (state.verified_adapter == producer_config.required_capture_adapter ||
              state.original_probe_adapter == producer_config.required_capture_adapter);
@@ -4691,7 +4730,8 @@ namespace video {
                 bool returning_to_verified_adapter;
                 {
                   std::lock_guard lock {state.mutex};
-                  returning_to_verified_adapter = state.recovered_adapter && state.verified_adapter &&
+                  returning_to_verified_adapter = (state.recovered_adapter || state.published_replacement_demand) &&
+                    state.verified_adapter &&
                     producer_config.required_capture_adapter &&
                     (state.verified_adapter == producer_config.required_capture_adapter ||
                      state.original_probe_adapter == producer_config.required_capture_adapter ||
@@ -4827,12 +4867,16 @@ namespace video {
                   return;
                 }
                 if (!opened_deferred_recovery_fallback && return_publication && !returned_to_published_output) {
+                  const auto opened = disp->capture_adapter_id();
+                  const bool matches_demand = opened && (opened == producer_config.required_capture_adapter ||
+                    capture_adapter_matches_pnp_id(*disp, producer_config.required_capture_adapter_pnp_id));
                   auto &state = encoder_probe_cache_state();
                   std::lock_guard lock {state.mutex};
                   if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease &&
-                      state.recovered_adapter && disp->capture_adapter_id() &&
-                      (state.verified_adapter == disp->capture_adapter_id() || state.published_replacement == disp->capture_adapter_id())) {
-                    state.pending_return_adapter = disp->capture_adapter_id();
+                      opened && (state.verified_adapter == opened || state.published_replacement == opened ||
+                      (matches_demand && state.published_replacement_demand == producer_config.required_capture_adapter))) {
+                    state.pending_return_adapter = opened;
+                    state.pending_return_pnp_id = producer_config.required_capture_adapter_pnp_id;
                     state.pending_return = std::make_shared<const std::function<bool()>>(confirm_return);
                   }
                 }
