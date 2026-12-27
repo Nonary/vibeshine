@@ -1042,7 +1042,7 @@ void check_managed_inventory(std::string_view scenario = {}) {
   }
 }
 
-void check_recovered_panel_binding(bool returns_to_published_output) {
+void check_recovered_panel_binding(bool returns_to_published_output, int shortcut = 0) {
   constexpr int amd = 1, nvidia = 2, new_amd = 3;
   auto &owners = platf::output_owners;
   for (const bool associated : {true, false}) {
@@ -1070,6 +1070,11 @@ void check_recovered_panel_binding(bool returns_to_published_output) {
     check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
           "A recovered panel replaces only the corresponding private Input binding");
     if (returns_to_published_output && associated) {
+      if (shortcut) {
+        compatible_adapters.insert(nvidia);
+        run.switch_display_event->raise(0);
+        if (shortcut == 2) run.tick();
+      }
       display_device::active_devices.erase("panel-device");
       owners.erase("panel");
       run.recreate();
@@ -1091,7 +1096,9 @@ int main(int argc, char **argv) {
     const std::string_view scenario = argv[1];
     if (scenario == "retained-clone") check_retained_output(true);
     else if (scenario == "retained-panel") check_retained_output(false);
-    else if (scenario == "retained-return") check_recovered_panel_binding(true);
+    else if (scenario == "retained-return") {
+      for (int shortcut : {0, 1, 2}) check_recovered_panel_binding(true, shortcut);
+    }
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
     else if (scenario == "clone-boundary") check_retained_output(true, "boundary");

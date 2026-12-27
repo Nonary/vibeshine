@@ -194,7 +194,9 @@ inline bool output_is_active(const std::string &) {
   if (!skip_recovery) ++recovery_queries;
   return active;
 }
+inline int name_queries, inconclusive_name;
 inline std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
+  if (++name_queries == inconclusive_name) return std::nullopt;
   return active && id == "virtual-output" ? std::optional {id} : std::nullopt;
 }
 }
@@ -374,6 +376,12 @@ web_startup = r'''
 struct SessionOptions { std::optional<std::string> codec; std::optional<bool> hdr; };
 namespace config {
 using runtime_output_override_lease_t = int;
+struct runtime_output_recovery_t { int lease; std::string device_id; };
+inline int publication_lease = 1;
+inline std::optional<runtime_output_recovery_t> runtime_output_publication() {
+  if (auto output = runtime_output_name_override()) return runtime_output_recovery_t {publication_lease, *output};
+  return std::nullopt;
+}
 std::shared_mutex g_output_override_mutex;
 std::optional<std::string> g_deferred_virtual_output_name_override;
 runtime_output_override_lease_t g_deferred_virtual_output_override_lease;
@@ -995,7 +1003,9 @@ static void check_late_av1() {
 static void check_materialized_owner() {
   using namespace video;
   for (const bool warm : {false, true}) {
-    for (const int last_amd : {10, 11, 12}) {
+    for (const int last_amd : {10, 11, 12}) for (int outage : {0, 1, 2}) {
+      display_device::name_queries = 0;
+      display_device::inconclusive_name = outage;
       hybrid_setup(false);
       create_virtual_display = true;
       if (warm) cache_gpu(nvidia);
@@ -1011,6 +1021,37 @@ static void check_materialized_owner() {
       assert(probes == (warm ? 0 : 1) && (warm || probed_adapter == capture_adapter));
       if (!warm && last_amd == 12) assert(probed_output == "virtual-output");
     }
+  }
+}
+
+static void check_superseded_mapping() {
+  using namespace video;
+  hybrid_setup(false);
+  create_virtual_display = true;
+  int observations = 0;
+  platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
+    if (++observations == 13) {
+      ++config::publication_lease;
+      return {nvidia};
+    }
+    return {amd};
+  };
+  assert(web_start({"h264", false}, false));
+  assert(!video_worker && !probes && !state.pending_virtual_display_adapter_hint);
+  config::publication_lease = 1;
+}
+
+static void check_disabled_request() {
+  using namespace video;
+  for (const bool av1 : {false, true}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    platf::mapped.luid = nvidia;
+    (av1 ? config::video.av1_mode : config::video.hevc_mode) = 1;
+    cache_gpu(nvidia);
+    (av1 ? state.advertised_capabilities.av1_mode : state.advertised_capabilities.hevc_mode) = 1;
+    const auto error = web_start({av1 ? "av1" : "hevc", false}, false);
+    assert(error && !video_worker && mail::adapter_waits == 0 && probes == 0);
   }
 }
 
@@ -1649,7 +1690,7 @@ int main(int argc, char **argv) {
   else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
   else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
-  else if (name == "materialized-owner") check_materialized_owner();
+  else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); }
   else if (name == "owner-budget") check_initial_owner_budget(true);
   else if (name == "owner-budget-control") check_initial_owner_budget(false);
   else if (name == "preferred-incompatible") check_preferred_codec_owner("handoff");

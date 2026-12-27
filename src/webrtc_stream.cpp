@@ -3581,6 +3581,13 @@ namespace webrtc_stream {
 
 #ifdef _WIN32
         const bool automatic_adapter = config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty();
+        // Migration cannot enable a codec explicitly disabled by host policy.
+        if (options.codec == "av1"sv && config::video.av1_mode == 1) {
+          return std::string {"AV1 is disabled by host configuration."};
+        }
+        if (options.codec == "hevc"sv && config::video.hevc_mode == 1) {
+          return std::string {"HEVC is disabled by host configuration."};
+        }
         deferred_virtual_capture = automatic_adapter && pending_output_override_lease &&
                                    config::runtime_output_override_is_deferred(*pending_output_override_lease);
         const auto select_capture_adapter = [&](const platf::adapter_resolution_t &adapter) {
@@ -3602,20 +3609,36 @@ namespace webrtc_stream {
           if (automatic_adapter && !device_id.empty() &&
               !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid) &&
               config::runtime_output_name_override() == device_id) {
-            if (auto output = display_device::active_display_name_for_device_id(device_id)) {
-              auto owner = platf::resolve_output_adapter(*output);
-              if (owner && display_device::active_display_name_for_device_id(device_id) == output &&
-                  config::runtime_output_name_override() == device_id) {
-                if (owner.pnp_id.empty()) {
-                  if (platf::adapter_luid_equal(*owner.luid, *selected.luid)) {
-                    owner.pnp_id = selected.pnp_id;
-                  } else if (platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid)) {
-                    owner.pnp_id = preferred_virtual_adapter.pnp_id;
-                  }
-                }
-                selected = std::move(owner);
-                materialized_probe_output = std::move(*output);
+            const auto shutdown = mail::process_shutdown_event();
+            for (int attempt = 0; attempt < 3; ++attempt) {
+              if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_startup_deadline) {
+                break;
               }
+              // Re-read the whole mapping after a transient CCD or DXGI
+              // failure. Never pair a previous owner with a reassigned name.
+              auto output = display_device::active_display_name_for_device_id(device_id);
+              if (!output || output->empty()) {
+                continue;
+              }
+              auto owner = platf::resolve_output_adapter(*output);
+              if (!owner || display_device::active_display_name_for_device_id(device_id) != output) {
+                continue;
+              }
+              if (owner.pnp_id.empty()) {
+                if (platf::adapter_luid_equal(*owner.luid, *selected.luid)) {
+                  owner.pnp_id = selected.pnp_id;
+                } else if (platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid)) {
+                  owner.pnp_id = preferred_virtual_adapter.pnp_id;
+                }
+              }
+              selected = std::move(owner);
+              materialized_probe_output = std::move(*output);
+              break;
+            }
+            const auto publication = config::runtime_output_publication();
+            if (!publication || publication->device_id != device_id ||
+                (pending_output_override_lease && publication->lease != *pending_output_override_lease)) {
+              return std::string {"The virtual display changed during encoder selection."};
             }
           }
           select_capture_adapter(selected);

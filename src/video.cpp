@@ -3726,6 +3726,23 @@ namespace video {
           owner.pnp_id = producer_config.required_capture_adapter_pnp_id;
         }
       }
+      // A pending shortcut can complete the return before the ordinary
+      // reopen path runs. Retire only a recovery of this probe, on its
+      // original verified renderer and still-published display source.
+      if (!expected_device_id && !expected_source && publication &&
+          source_matches_publication(source, output, publication->device_id)) {
+        const auto current = config::runtime_output_publication();
+        if (!current || current->lease != publication->lease || current->device_id != publication->device_id) {
+          return false;
+        }
+        auto &state = encoder_probe_cache_state();
+        std::lock_guard lock {state.mutex};
+        if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease &&
+            state.verified_adapter == adapter && state.recovered_adapter) {
+          state.recovered_adapter.reset();
+          state.recovery_origin.reset();
+        }
+      }
       switched_source = std::move(source);
       switched_output = output;
       switched_adapter = std::move(owner);
