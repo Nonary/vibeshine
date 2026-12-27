@@ -355,7 +355,9 @@ adapter_resolution_t resolve_output_adapter(const std::string &output) {
   return {LUID {static_cast<std::uint32_t>(found->second), 0}, persistent_ids[found->second], adapter_resolution_status_e::resolved,
           adapter_descriptions[found->second]};
 }
+static bool miss_renderer_once;
 adapter_resolution_t resolve_adapter(const std::string &name, const std::string &pnp) {
+  if (std::exchange(miss_renderer_once, false)) return {std::nullopt, {}, adapter_resolution_status_e::unknown};
   const auto found = configured_adapters.find(pnp.empty() ? name : pnp);
   if (found == configured_adapters.end()) return {std::nullopt, {}, missing_identity_status};
   return {LUID {static_cast<std::uint32_t>(found->second), 0}, persistent_ids[found->second],
@@ -623,7 +625,7 @@ using encoder_probe_adapter_hint_lease_t = unsigned;
 struct {
   std::mutex mutex;
   std::optional<LUID> pending_virtual_display_adapter_hint;
-  std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter;
+  std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
   bool capture_adapter_handoff_pending = true;
 } probe_cache;
@@ -1522,10 +1524,11 @@ int main(int argc, char **argv) {
     platf::native_attempts.clear();
     validated_adapter = 0;
     auto &inventory = platf::display_helper::Coordinator::instance();
+    if (outcome == "permanent") inventory.fail_on_enumeration = inventory.enumerations + 3;
     // Each classification consults both managed-display drivers.
     inventory.unavailable_inventories = outcome == "inventory-once" ? 1 : outcome == "inventory-unavailable" ? 4 : 0;
     run.recreate();
-    inventory.unavailable_inventories = 0;
+    inventory.unavailable_inventories = inventory.fail_on_enumeration = 0;
     const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent" || outcome == "inventory-once";
     const bool rejected_before_open = unpublished || outcome == "inventory-unavailable";
     const auto expected_output = opens ? "panel" : "requested-output";
@@ -1689,6 +1692,8 @@ int main(int argc, char **argv) {
       }
       owners["requested-output"] = new_amd;
       compatible_adapters = compatible ? std::set<int> {new_amd} : std::set<int> {};
+      probe_cache.verified_adapter = platf::adapter_id_t {0, amd};
+      probe_cache.recovered_adapter.reset();
       validated_adapter = reprobed_adapter = 0;
       if (change_membership) platf::before_matching_native_open = [] {
         display_device::active_devices["replacement-target"] = "requested-output";
@@ -1697,6 +1702,8 @@ int main(int argc, char **argv) {
       check(validated_adapter == (exact_device ? new_amd : 0) && reprobed_adapter == 0,
             "AutomaticCaptureRepublishedLuidSharedSource validates only a source containing the published device");
       const bool rebind = compatible && exact_device && !change_membership;
+      check(rebind ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
+            "Only a verified recovery publishes a replacement for private validation");
       check(rebind ? run.disp && run.disp->adapter == new_amd : !run.disp,
             "AutomaticCaptureRepublishedLuidSharedSource requires a compatible owner and stable membership");
       if (rebind) {
@@ -2104,6 +2111,25 @@ int main(int argc, char **argv) {
                                 "ManualSwitchPnpRecovery keeps the distinct adapter when returning to the original output");
     config::output_override.reset();
   }
+  {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    platf::persistent_ids.clear();
+    owners["requested-output"] = amd;
+    owners["panel"] = nvidia;
+    compatible_adapters = {nvidia, second_nvidia};
+    auto client = run.add(60, 0, amd, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && run.disp->adapter == nvidia, "select independent panel before deferral");
+    config::output_override.reset();
+    owners["panel"] = second_nvidia;
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && run.disp->adapter == second_nvidia,
+          "retain validated panel across renderer restart without a published fallback");
+  }
   for (const auto [owner, missing_pnp, restart] : {
          std::tuple {amd, true, true}, {amd, false, true}, {amd, true, false}, {nvidia, true, false}}) {
     run_t run(true);
@@ -2124,6 +2150,7 @@ int main(int argc, char **argv) {
       platf::configured_adapters["amd-pnp"] = new_amd;
       platf::persistent_ids = {{new_amd, "amd-pnp"}};
       owners["requested-output"] = owners["panel"] = new_amd;
+      platf::before_matching_native_open = [] { platf::miss_renderer_once = true; };
     }
     run.recreate();
     check(run.disp && platf::opened_output == "panel" && run.disp->adapter == (restart ? new_amd : owner),

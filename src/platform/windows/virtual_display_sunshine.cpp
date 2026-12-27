@@ -8745,7 +8745,11 @@ namespace VDISPLAY_SUNSHINE {
   }
 
   bool is_permanent_display(const std::string &device_id) {
-    const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+    auto &coordinator = platf::display_helper::Coordinator::instance();
+    auto devices = coordinator.enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      devices = coordinator.enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+    }
     if (!devices) {
       return false;
     }

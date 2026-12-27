@@ -103,6 +103,7 @@ static void pause_lookup() {
 namespace platf {
 struct adapter_id_t { long high_part; unsigned long low_part; bool operator==(const adapter_id_t &) const = default; };
 enum class mem_type_e { dxgi };
+enum adapter_resolution_status_e { unknown, not_found };
 struct resolution_t {
   std::optional<LUID> luid;
   int status = 0;
@@ -112,7 +113,11 @@ struct resolution_t {
 using adapter_resolution_t = resolution_t;
 static resolution_t configured, mapped, preferred;
 static std::function<resolution_t(const std::string &)> output_lookup;
-inline resolution_t resolve_adapter(const std::string &, const std::string &) { return configured; }
+static bool miss_renderer_once;
+inline resolution_t resolve_adapter(const std::string &, const std::string &) {
+  if (std::exchange(miss_renderer_once, false)) return {};
+  return configured;
+}
 inline resolution_t resolve_output_adapter(const std::string &output) {
   return output_lookup ? output_lookup(output) : mapped;
 }
@@ -403,6 +408,10 @@ struct config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter {};
   const encoder_t *private_capture_encoder = nullptr;
 };
+static bool replacement_supported;
+static bool validate_recovered_input(const config_t &candidate, const encoder_t &) {
+  return replacement_supported && candidate.required_capture_adapter == platf::adapter_id_t {0, 123458};
+}
 ''' + (definition('bool bind_verified_input_encoder(', source) if 'bool bind_verified_input_encoder(' in source else
        definition('bool bind_verified_input_yuv444(', source)) + r'''
 struct capture_config_t {
@@ -1010,7 +1019,18 @@ static void check_amf_final_lookup() {
   assert(!web_start({"h264", false}, false));
   finish_video();
   assert(capture_pnp_id == "amd-pnp");
-  std::cout << "5 AMF adapter scenarios passed\n";
+  hybrid_setup(false);
+  create_virtual_display = true;
+  config::video.encoder = "amdvce_ffmpeg";
+  platf::preferred.luid = amd;
+  platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {amd, "virtual-output"};
+  platf::output_lookup = [](const std::string &) -> platf::resolution_t {
+    return {mail::adapter_waits >= 14 ? amd : nvidia};
+  };
+  assert(!web_start({"h264", false}, false) && "Allow the explicit H.264 encoder to follow a delayed owner");
+  finish_video();
+  assert(capture_adapter == adapter_id_from_luid(amd) && mail::adapter_waits == 14);
+  std::cout << "6 AMF adapter scenarios passed\n";
 }
 
 static void check_active_capabilities() {
@@ -1282,6 +1302,7 @@ static void check_confirmed_input(std::string_view scenario) {
     confirm_capture_adapter(prior, {replacement});
     assert(state.verified_adapter == new_target.required_adapter);
     platf::configured.luid = restarted;
+    platf::miss_renderer_once = true;
     confirm_capture_adapter(prior, {replacement});
     video::config_t fresh {};
     assert(bind_announced_input(input.get(), fresh));
@@ -1290,6 +1311,14 @@ static void check_confirmed_input(std::string_view scenario) {
     const auto second = adapter_id_from_luid(*platf::configured.luid);
     confirm_capture_adapter(prior, {second});
     assert(state.verified_adapter == second);
+    const auto recovered = adapter_id_from_luid({123458, 0});
+    confirm_capture_adapter({.required_capture_adapter = second, .capture_adapter_hint_lease = lease},
+                            {recovered}, second);
+    video::config_t next {};
+    assert(!bind_announced_input(input.get(), next) && !next.private_capture_encoder);
+    replacement_supported = true;
+    assert(bind_announced_input(input.get(), next) && next.required_capture_adapter == recovered);
+    assert(make_black_display(next)->capture_adapter_id() == recovered && state.verified_adapter == second);
   }
   if (scenario == "offer") {
     for (const int codec : {1, 2}) {

@@ -175,6 +175,7 @@ STAGED_VALIDATION = r"""
     flags.av1.set();
     if (observed_adapter != 7) flags.av1.reset(encoder_t::YUV444);
     amf_retry = true;
+    if (&encoder != working_encoder) flags.h264.reset();
     if (inside_validation) inside_validation();
     *observed = observed_adapter;
     return &encoder == working_encoder;
@@ -316,6 +317,15 @@ int main(int argc, char **argv) {
     inside_validation = {};
     current_adapter = "8";
     working_encoder = nullptr;
+    require(probe_encoders_impl(nullptr) == -1 && second.h264.capabilities.any(),
+            "a failed foreground probe must leave the verified encoder intact");
+    current_adapter = "7";
+    observed_adapter = 7;
+    working_encoder = &second;
+    require(probe_encoders_impl(nullptr) == 0, "restore the original cache");
+    current_adapter = "8";
+    observed_adapter = 8;
+    working_encoder = nullptr;
     binding_current = true;
     require(handoff(probe_encoders_impl) == -1, "unsupported candidate must fail the handoff");
     current_adapter = "7";
@@ -329,6 +339,16 @@ int main(int argc, char **argv) {
             active_av1_mode == 3 && !last_encoder_probe_supported_yuv444_for_codec[2] &&
             !cached_encoder_capabilities(std::nullopt, nullptr, nullptr).yuv444_for_codec[2],
             "a stable handoff must publish the new encoder and its capabilities");
+    current_adapter = "9";
+    observed_adapter = 9;
+    working_encoder = &second;
+    const probe_target_t replacement {.required_adapter = 9};
+    require(probe_encoders_impl(event.get(), &replacement, can_publish) == 0 && chosen_encoder == &second &&
+            first.h264.capabilities.any(), "a failed candidate must not disable an announced private producer");
+    current_adapter = "8";
+    observed_adapter = 8;
+    working_encoder = &first;
+    require(handoff(probe_encoders_impl) == 0, "restore the new encoder");
     binding_current = false;
     const int before = validations;
     require(!handoff(probe_encoders_impl) && validations == before,

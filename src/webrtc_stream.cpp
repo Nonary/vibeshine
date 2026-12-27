@@ -3621,7 +3621,8 @@ namespace webrtc_stream {
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);
-          const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv;
+          const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv ||
+                                            !config::video.encoder.empty();
           for (int recheck = 0; capability_error; ++recheck) {
             if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_start_deadline) {
               break;
