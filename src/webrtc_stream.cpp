@@ -3611,9 +3611,32 @@ namespace webrtc_stream {
             (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
           }
         };
+        const auto &device_id = launch_session->virtual_display_device_id;
+        const auto publication_is_current = [&] {
+          const auto publication = config::runtime_output_publication();
+          return publication && publication->device_id == device_id &&
+                 (!pending_output_override_lease || publication->lease == *pending_output_override_lease);
+        };
+        const auto published_name = [&]() -> std::optional<std::string> {
+          if (auto exact = display_device::active_display_name_for_device_id(device_id); exact && !exact->empty()) {
+            return exact;
+          }
+          // The ordinary mapping also accepts friendly names. If CCD is
+          // inconclusive, corroborate the exact UUID through reverse membership.
+          auto mapped = display_device::map_output_name(device_id);
+          if (!mapped.empty() && display_device::output_is_active(mapped)) {
+            if (const auto source = display_device::active_display_source_for_display_name(mapped)) {
+              for (const auto &member : source->device_ids) {
+                if (boost::iequals(member, device_id)) {
+                  return mapped;
+                }
+              }
+            }
+          }
+          return std::nullopt;
+        };
         std::string materialized_probe_output;
         if (preferred_virtual_adapter && !deferred_virtual_capture) {
-          const auto &device_id = launch_session->virtual_display_device_id;
           auto selected = select_virtual_capture_adapter(device_id, preferred_virtual_adapter, display_startup_deadline);
           const bool unconfirmed = !selected;
           if (unconfirmed) {
@@ -3626,26 +3649,6 @@ namespace webrtc_stream {
               config::runtime_output_name_override() == device_id) {
             const auto shutdown = mail::process_shutdown_event();
             const auto provisional = selected;
-            const auto published_name = [&]() -> std::optional<std::string> {
-              if (auto exact = display_device::active_display_name_for_device_id(device_id); exact && !exact->empty()) {
-                return exact;
-              }
-              // A CCD snapshot can be unavailable while the ordinary
-              // probe's active display mapping is already usable.
-              auto mapped = display_device::map_output_name(device_id);
-              if (!mapped.empty() && display_device::output_is_active(mapped)) {
-                // map_output_name also accepts friendly names. Confirm
-                // the exact published UUID through reverse membership.
-                if (const auto source = display_device::active_display_source_for_display_name(mapped)) {
-                  for (const auto &member : source->device_ids) {
-                    if (boost::iequals(member, device_id)) {
-                      return mapped;
-                    }
-                  }
-                }
-              }
-              return std::nullopt;
-            };
             for (int attempt = 0; ; ++attempt) {
               // Materialization replaces the ordinary probe lookup. It
               // must still sample the current owner when APPLY has spent
@@ -3691,15 +3694,15 @@ namespace webrtc_stream {
               materialized_probe_output = std::move(*output);
               break;
             }
-            const auto publication = config::runtime_output_publication();
-            if (!publication || publication->device_id != device_id ||
-                (pending_output_override_lease && publication->lease != *pending_output_override_lease)) {
+            if (!publication_is_current()) {
               return std::string {"The virtual display changed during encoder selection."};
             }
           }
           select_capture_adapter(selected);
         }
+        bool encoder_probe_failed = false;
         const auto validate_selected_adapter = [&](const std::string &probe_output = {}) -> std::optional<std::string> {
+          encoder_probe_failed = false;
           if (video::has_successful_encoder_probe()) {
             BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
             return validate_requested_video_capabilities(options);
@@ -3721,6 +3724,7 @@ namespace webrtc_stream {
           const auto probe_result = probe_output.empty() ? video::probe_encoders() :
                                       video::probe_encoders_on_adapter(probe_output, *required_capture_adapter);
           if (probe_result) {
+            encoder_probe_failed = true;
             return std::string {"Failed to initialize a video encoder on the selected adapter."};
           }
           return validate_requested_video_capabilities(options);
@@ -3738,38 +3742,53 @@ namespace webrtc_stream {
            (options.codec == "hevc"sv && config::video.hevc_mode == 0));
         if (capability_error && !automatic_software_codec && (!hdr_requested || hdr_allowed) &&
             automatic_adapter && pending_adapter_hint &&
-            !launch_session->virtual_display_device_id.empty()) {
+            !device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);
           const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv ||
                                             !config::video.encoder.empty();
           for (int recheck = 0; capability_error; ++recheck) {
-            if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_startup_deadline) {
+            if (shutdown && shutdown->peek()) {
               break;
             }
-            const auto output = display_device::map_output_name(launch_session->virtual_display_device_id);
+            // An encoder initialization failure can reflect a transient owner
+            // even after APPLY or the last wait uses the entire budget. Give
+            // it one final exact-output observation without another wait.
+            const bool at_deadline = display_startup_deadline - std::chrono::steady_clock::now() < std::chrono::milliseconds(1);
+            if (at_deadline && (!encoder_probe_failed || !publication_is_current())) {
+              break;
+            }
+            const auto output = at_deadline ? published_name().value_or(std::string {}) :
+                                              display_device::map_output_name(device_id);
             bool preferred_confirmed = false;
             if (!output.empty() && display_device::output_is_active(output)) {
               const auto owner = platf::resolve_output_adapter(output);
+              if (at_deadline &&
+                  ((shutdown && shutdown->peek()) || published_name() != output || !publication_is_current())) {
+                break;
+              }
               preferred_confirmed = owner && preferred_virtual_adapter &&
                                     platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
               if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
                 select_capture_adapter(owner);
-                capability_error = validate_selected_adapter();
+                capability_error = validate_selected_adapter(at_deadline ? output : std::string {});
+                if (at_deadline && ((shutdown && shutdown->peek()) || !publication_is_current())) {
+                  return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+                }
               }
             }
             // A different owner can be visible while the render preference is
             // taking effect. Require a fresh owner observation even if WGC
             // has previously captured this output on the preferred adapter.
             // The preferred renderer can lack the requested codec or encoder.
-            if (!capability_error || !preferred_virtual_adapter ||
+            if (!capability_error || at_deadline || !preferred_virtual_adapter ||
                 (!wait_for_codec_owner && (preferred_confirmed || recheck == 3))) {
               break;
             }
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
               display_startup_deadline - std::chrono::steady_clock::now());
             if (remaining <= std::chrono::milliseconds::zero()) {
-              break;
+              continue;
             }
             const auto wait = std::min(recheck_interval, remaining);
             if (shutdown) {

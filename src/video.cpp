@@ -450,9 +450,22 @@ namespace video {
       // Keep the virtual output's validated replacement separate from
       // a temporary panel. Private sessions must still validate their format.
       std::optional<platf::adapter_id_t> published_replacement;
+      // The capture demand retains the LUID from the first validated open.
+      std::optional<platf::adapter_id_t> published_replacement_demand;
       std::optional<platf::adapter_id_t> pending_return_adapter;
+
+      bool matches_published_replacement(platf::adapter_id_t demand) const {
+        return published_replacement && (published_replacement == demand || published_replacement_demand == demand);
+      }
+
       void refresh_renderer(platf::adapter_id_t previous, platf::adapter_id_t actual) {
-        if (published_replacement == previous) {
+        if (matches_published_replacement(previous)) {
+          // An admission on this device can update in place. A temporary
+          // panel on a different device keeps its own renderer snapshot.
+          if (recovered_adapter == published_replacement) {
+            recovered_adapter = actual;
+            if (recovered_renderer) *recovered_renderer = actual;
+          }
           published_replacement = actual;
         } else if (verified_adapter == previous || original_probe_adapter == previous) {
           verified_adapter = actual;
@@ -466,6 +479,7 @@ namespace video {
           if (target != recovered_adapter) recovered_renderer.reset();
           recovered_adapter = recovery_origin = target;
           published_replacement = target;
+          if (!target) published_replacement_demand.reset();
         }
       }
       std::shared_ptr<const std::function<bool()>> pending_return;
@@ -911,6 +925,7 @@ namespace video {
       // Demand can keep its original binding through multiple driver resets.
       state.original_probe_adapter = state.verified_adapter;
       state.published_replacement.reset();
+      state.published_replacement_demand.reset();
       state.pending_return_adapter.reset();
       state.recovered_adapter.reset();
       state.recovered_renderer.reset();
@@ -3038,6 +3053,7 @@ namespace video {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
+    state.published_replacement_demand.reset();
     state.recovered_adapter.reset();
     state.recovered_renderer.reset();
     state.verified_renderer.reset();
@@ -3081,6 +3097,7 @@ namespace video {
     if (lease == 0 || state.pending_virtual_display_adapter_hint_lease != lease) {
       return false;
     }
+    state.published_replacement_demand.reset();
     state.recovered_adapter.reset();
     state.recovered_renderer.reset();
     state.verified_renderer.reset();
@@ -3144,7 +3161,9 @@ namespace video {
       } else if (replaced && (state.published_replacement == replaced ||
                               state.recovered_adapter == replaced || state.recovery_origin == replaced ||
                               state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
-        if (virtual_replacement) state.published_replacement = adapter;
+        if (virtual_replacement) {
+          state.published_replacement = state.published_replacement_demand = adapter;
+        }
         state.recovery_origin = adapter;
         state.recovered_renderer.reset();
         state.recovered_adapter = adapter;
@@ -4592,7 +4611,7 @@ namespace video {
                     producer_config.required_capture_adapter &&
                     (state.verified_adapter == producer_config.required_capture_adapter ||
                      state.original_probe_adapter == producer_config.required_capture_adapter ||
-                     state.published_replacement == producer_config.required_capture_adapter) &&
+                     state.matches_published_replacement(*producer_config.required_capture_adapter)) &&
                     producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease;
                 }
                 if (returning_to_verified_adapter) {

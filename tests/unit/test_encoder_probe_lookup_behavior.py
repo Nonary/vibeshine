@@ -20,7 +20,8 @@ cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 
          'input-offer', 'input-stale', 'startup-ready', 'startup-expired',
          'materialized-owner', 'owner-budget', 'owner-budget-control', 'preferred-incompatible',
          'codec-owner-control', 'codec-owner-boundary', 'input-pnp-restart', 'input-pnp-boundary',
-         'owner-shutdown', 'input-recovered-return')
+         'owner-shutdown', 'input-recovered-return', 'amf-deadline', 'amf-deadline-control', 'amf-deadline-boundary',
+         'published-input-restart', 'published-input-restart-control', 'published-input-restart-boundary')
 parser.add_argument('--case', choices=cases)
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -1146,6 +1147,55 @@ static void check_owner_at_deadline() {
   }
 }
 
+static void check_amf_at_deadline(std::string_view scenario) {
+  using namespace video;
+  constexpr auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+  for (bool warm : {false, true}) for (auto remaining : {0ms, 25ms}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    config::video.encoder = "amdvce_ffmpeg";
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {amd, "virtual-output"};
+    mail::display_apply_elapsed = budget - remaining;
+    const bool stable_amd = scenario == "control";
+    const bool rejects = scenario == "stable-nvidia" || scenario == "shutdown" ||
+                         scenario == "superseded" || scenario == "configured";
+    if (scenario == "configured") {
+      config::video.adapter_pnp_id = "nvidia-pnp";
+      platf::configured.luid = nvidia;
+    }
+    if (warm) cache_gpu(amd);
+    int reads = 0;
+    platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
+      assert(output == "virtual-output");
+      ++reads;
+      if (stable_amd) return {amd};
+      if (scenario == "stable-nvidia" || scenario == "shutdown" || scenario == "configured" ||
+          reads <= (remaining == 0ms ? 1 : 2)) return {nvidia};
+      if (scenario == "superseded") ++config::publication_lease;
+      return {amd};
+    };
+    if (scenario == "shutdown") {
+      if (remaining == 0ms) mail::process_shutdown_event()->raise(true);
+      mail::on_adapter_wait = [] { mail::process_shutdown_event()->raise(true); };
+    }
+    const auto error = web_start({"h264", false}, false);
+    assert(error.has_value() == rejects && "Confirm a compatible owner at the deadline before rejecting AMF");
+    if (!error) {
+      finish_video();
+      assert(capture_adapter == adapter_id_from_luid(amd));
+      assert(probes == (stable_amd ? 0 : 1) + (warm ? 0 : 1));
+      if (!stable_amd && !warm) assert(probed_output == "virtual-output");
+    } else {
+      assert(!video_worker && !state.pending_virtual_display_adapter_hint && probes <= 1);
+      if (scenario == "shutdown") assert(reads <= (remaining == 0ms ? 1 : 2));
+    }
+    assert(mail::adapter_waits <= (remaining == 0ms ? 0 : 1));
+    assert(mail::adapter_clock.time_since_epoch() <= budget);
+    config::publication_lease = 1;
+    mail::process_shutdown_event()->reset();
+  }
+}
+
 static void check_initial_owner_shutdown() {
   hybrid_setup(false);
   create_virtual_display = true;
@@ -1519,6 +1569,61 @@ static void check_input_probe_publication(int chroma) {
   chosen_encoder = &verified_encoder;
 }
 
+static void check_published_input_restart(std::string_view scenario) {
+  using namespace video;
+  hybrid_setup(false);
+  webrtc_capture_active = true;
+  const auto lease = set_pending_virtual_display_adapter_hint(nvidia, true);
+  encoder_t encoder;
+  chosen_encoder = &encoder;
+  const auto original = adapter_id_from_luid(nvidia);
+  const auto published = adapter_id_from_luid({123458, 0});
+  const LUID restarted {123459, 0};
+  const auto current = adapter_id_from_luid(restarted);
+  cache_capabilities(build_probe_cache_key(), original);
+  confirm_capture_adapter({.required_capture_adapter = original, .capture_adapter_hint_lease = lease},
+                          {published}, original, false, true);
+  replacement_supported = true;
+
+  auto input = std::make_shared<rtsp_stream::launch_session_t>();
+  input->role = remote_session::role_e::input;
+  assert(rtsp_stream::launch_session_raise(input));
+  video::config_t delayed {};
+  assert(bind_announced_input(input.get(), delayed) && delayed.required_capture_adapter == published);
+  capture_config_t demand {.required_capture_adapter = published,
+                           .required_capture_adapter_pnp_id = "replacement-pnp",
+                           .capture_adapter_hint_lease = lease};
+  auto expected = published;
+  if (scenario == "restart") {
+    platf::configured.luid = restarted;
+    confirm_capture_adapter(demand, {current}, std::nullopt, true);
+    expected = current;
+  } else if (scenario == "boundary") {
+    platf::configured.luid = nvidia;
+    confirm_capture_adapter(demand, {current, "foreign-pnp"}, std::nullopt, true);
+    ++*demand.capture_adapter_hint_lease;
+    platf::configured.luid = restarted;
+    confirm_capture_adapter(demand, {current}, std::nullopt, true);
+    // Returning from a different physical panel detaches the panel snapshot.
+    const auto panel = adapter_id_from_luid({123460, 0});
+    confirm_capture_adapter({.required_capture_adapter = published, .capture_adapter_hint_lease = lease},
+                            {panel}, published);
+    video::config_t panel_input {};
+    assert(bind_announced_input(input.get(), panel_input) && panel_input.required_capture_adapter == panel);
+    confirm_capture_adapter({.required_capture_adapter = published, .capture_adapter_hint_lease = lease},
+                            {published}, std::nullopt, true);
+    assert(make_black_display(panel_input)->capture_adapter_id() == panel);
+  }
+  encoder.bits.reset();
+  assert(make_black_display(delayed)->capture_adapter_id() == expected &&
+         "An admitted Input producer follows its validated published renderer across a restart");
+  assert(delayed.private_capture_encoder == &encoder && session_codec_flags(encoder, delayed).all());
+  video::config_t fresh {};
+  assert(bind_announced_input(input.get(), fresh) && fresh.required_capture_adapter == expected);
+  replacement_supported = false;
+  assert(!bind_announced_input(input.get(), fresh) && "A replacement still requires per-format validation");
+}
+
 static void check_confirmed_input(std::string_view scenario) {
   using namespace video;
   hybrid_setup(false);
@@ -1770,6 +1875,14 @@ int main(int argc, char **argv) {
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
   else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
   else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); check_owner_at_deadline(); }
+  else if (name == "amf-deadline") check_amf_at_deadline("moves");
+  else if (name == "amf-deadline-control") check_amf_at_deadline("control");
+  else if (name == "amf-deadline-boundary") {
+    for (const auto scenario : {"stable-nvidia", "shutdown", "superseded", "configured"}) check_amf_at_deadline(scenario);
+  }
+  else if (name == "published-input-restart") check_published_input_restart("restart");
+  else if (name == "published-input-restart-control") check_published_input_restart("control");
+  else if (name == "published-input-restart-boundary") check_published_input_restart("boundary");
   else if (name == "owner-budget") check_initial_owner_budget(true);
   else if (name == "owner-budget-control") check_initial_owner_budget(false);
   else if (name == "preferred-incompatible") check_preferred_codec_owner("handoff");
@@ -1829,6 +1942,24 @@ def run_fixture(temp, selected_case, compiler, sanitize):
 
 
 class EncoderProbeLookupTest(unittest.TestCase):
+    def test_amf_at_deadline(self):
+        run_cases('amf-deadline')
+
+    def test_amf_at_deadline_control(self):
+        run_cases('amf-deadline-control')
+
+    def test_amf_at_deadline_boundary(self):
+        run_cases('amf-deadline-boundary')
+
+    def test_delayed_published_input_after_restart(self):
+        run_cases('published-input-restart')
+
+    def test_published_input_restart_control(self):
+        run_cases('published-input-restart-control')
+
+    def test_published_input_restart_boundary(self):
+        run_cases('published-input-restart-boundary')
+
     def test_materialized_owner(self):
         run_cases('materialized-owner')
 

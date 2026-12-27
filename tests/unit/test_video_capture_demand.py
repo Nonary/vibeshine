@@ -109,6 +109,8 @@ def fixture(root):
         'bool capture_adapter_handoff_pending(', 'static bool capture_adapter_matches_pnp_id(',
         'void confirm_capture_adapter(')).replace(
             '> lease)', '> lease = std::nullopt)', 1)
+    renderer_state = '\n'.join(block(video, marker) for marker in (
+        'bool matches_published_replacement(', 'void refresh_renderer(', 'void restore_published_adapter('))
     rtsp_admission = block((root / 'src/rtsp.cpp').read_text(), 'bool launch_session_raise(')
     webrtc_source = (root / 'src/webrtc_stream.cpp').read_text()
     recovery_callback = block(webrtc_source, 'recovery_params.on_recovery_success = ')
@@ -630,8 +632,8 @@ struct {
   std::mutex mutex;
   std::optional<LUID> pending_virtual_display_adapter_hint;
   std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter, recovery_origin;
-  std::optional<platf::adapter_id_t> published_replacement, pending_return_adapter;
-  ''' + block(video, 'void refresh_renderer(') + block(video, 'void restore_published_adapter(') + r'''
+  std::optional<platf::adapter_id_t> published_replacement, published_replacement_demand, pending_return_adapter;
+  ''' + renderer_state + r'''
   std::shared_ptr<const std::function<bool()>> pending_return;
   std::shared_ptr<platf::adapter_id_t> verified_renderer, recovered_renderer;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
@@ -1156,7 +1158,88 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     probe_cache.recovery_origin.reset();
     probe_cache.original_probe_adapter.reset();
     probe_cache.published_replacement.reset();
+    probe_cache.published_replacement_demand.reset();
     if (restarted) platf::configured_adapters.erase("renderer-pnp");
+    compatible_adapters.clear();
+  }
+}
+
+void check_published_replacement_restart(std::string_view scenario) {
+  const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
+  const bool panel = scenario.starts_with("panel");
+  const bool restart = scenario != "panel-control";
+  for (const bool native : {false, true}) {
+    run_t run(true);
+    if (native) run.capture_encoder = &nvenc;
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    auto &owners = platf::output_owners;
+    owners["requested-output"] = 4;
+    owners["panel"] = 2;
+    if (restart) platf::persistent_ids = {{2, "replacement-pnp"}};
+    platf::configured_adapters["replacement-pnp"] = 2;
+    compatible_adapters = {2, 3, 5, 6};
+    probe_cache.verified_adapter = probe_cache.original_probe_adapter = gpu(4);
+    auto client = run.add(60, 0, 4, capture_source_e::active_output, true, "", native ? 0 : 2);
+    run.start();
+    owners["requested-output"] = 2;
+    run.recreate();
+    check(run.disp && run.disp->adapter == 2 && probe_cache.recovered_adapter == gpu(2),
+          "A compatible published replacement has private format validation pending");
+    if (restart) {
+      owners["requested-output"] = 5;
+      platf::configured_adapters["replacement-pnp"] = 5;
+      run.recreate();
+      check(run.disp && run.disp->adapter == 5 && probe_cache.recovered_adapter == gpu(5),
+            "The first verified persistent restart keeps the replacement usable");
+      check(run.capture_ctxs.front().config.required_capture_adapter == gpu(2) &&
+              probe_cache.published_replacement == gpu(5),
+            "The worker retains its original demand across the persistent restart");
+    }
+    if (panel) {
+      owners["panel"] = restart ? 5 : 2;
+      platf::persistent_ids.clear();  // Panel lookup loses the GPU's PnP name.
+      run.switch_display_event->raise(1);
+      run.tick();
+      check(run.disp && platf::opened_output == "panel", "Switch to the independent panel");
+      owners["panel"] = 3;
+      run.recreate();
+      check(run.disp && run.disp->adapter == 3 && probe_cache.recovered_adapter == gpu(3),
+            "The same panel migrates to a compatible third GPU");
+      owners.erase("panel");
+      display_device::active_devices.erase("panel-device");
+      if (scenario == "panel-boundary") {
+        platf::before_matching_native_open = [] { ++config::g_runtime_output_override_lease; };
+      }
+      run.recreate();
+      const auto reopened = restart ? 5 : 2;
+      check(run.disp && platf::opened_output == "requested-output" && run.disp->adapter == reopened,
+            "The worker reopens the published output after the panel disappears");
+      check(probe_cache.recovered_adapter == gpu(scenario == "panel-boundary" ? 3 : reopened),
+            "Only a current published return retires the panel binding");
+      display_device::active_devices["panel-device"] = "panel";
+      config::g_runtime_output_override_lease = 0;
+    } else if (scenario != "single") {
+      const bool stale = scenario == "stale-lease";
+      if (stale) ++probe_cache.pending_virtual_display_adapter_hint_lease;
+      owners["requested-output"] = 6;
+      platf::configured_adapters["replacement-pnp"] = 6;
+      run.recreate();
+      check(run.disp && run.disp->adapter == 6, "The second verified persistent reopen uses the current LUID");
+      check(probe_cache.recovered_adapter == gpu(stale ? 5 : 6),
+            "The original demand identifies the replacement only under its owning lease");
+      if (stale) --probe_cache.pending_virtual_display_adapter_hint_lease;
+    }
+    check(probe_cache.verified_adapter == gpu(4), "A live replacement does not inherit the completed probe");
+    probe_cache.verified_adapter.reset();
+    probe_cache.original_probe_adapter.reset();
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    probe_cache.published_replacement.reset();
+    probe_cache.published_replacement_demand.reset();
+    probe_cache.pending_return.reset();
+    platf::configured_adapters.erase("replacement-pnp");
+    platf::persistent_ids.clear();
     compatible_adapters.clear();
   }
 }
@@ -1170,6 +1253,7 @@ int main(int argc, char **argv) {
       for (int shortcut = 0; shortcut <= 22; ++shortcut) check_recovered_panel_binding(true, shortcut);
     }
     else if (scenario == "managed-inventory") check_managed_inventory();
+    else if (scenario.starts_with("published-")) check_published_replacement_restart(scenario.substr(10));
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
     else if (scenario == "clone-boundary") check_retained_output(true, "boundary");
     else if (scenario == "inventory-healthy") {
@@ -2678,6 +2762,24 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
 
 
 class VideoCaptureDemandTest(unittest.TestCase):
+    def test_published_replacement_repeated_restart(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-repeated')
+
+    def test_published_replacement_single_restart(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-single')
+
+    def test_published_replacement_stale_lease(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-stale-lease')
+
+    def test_panel_return_to_restarted_replacement(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-panel')
+
+    def test_panel_return_control(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-panel-control')
+
+    def test_panel_return_superseded_publication(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='published-panel-boundary')
+
     def test_retained_clone(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='retained-clone')
 
