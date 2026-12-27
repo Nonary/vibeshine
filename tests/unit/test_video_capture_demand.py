@@ -633,6 +633,7 @@ struct {
   std::optional<LUID> pending_virtual_display_adapter_hint;
   std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter, recovery_origin;
   std::optional<platf::adapter_id_t> published_replacement, published_replacement_demand, pending_return_adapter;
+  std::string published_replacement_pnp_id;
   ''' + renderer_state + r'''
   std::shared_ptr<const std::function<bool()>> pending_return;
   std::shared_ptr<platf::adapter_id_t> verified_renderer, recovered_renderer;
@@ -1394,6 +1395,129 @@ void check_renderer_refresh_after_migration() {
   compatible_adapters.clear();
 }
 
+void check_manual_replacement_restart() {
+  const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
+  run_t run(true);
+  run.capture_encoder = &nvenc;
+  config::output_override = "virtual-device";
+  run.display_names.emplace_back("panel");
+  auto &owners = platf::output_owners;
+  owners["requested-output"] = 4;
+  owners["panel"] = 3;
+  platf::persistent_ids[4] = "original-pnp";
+  platf::configured_adapters["original-pnp"] = 4;
+  platf::persistent_ids[2] = "replacement-pnp";
+  platf::configured_adapters["replacement-pnp"] = 2;
+  compatible_adapters = {2, 3, 5};
+  probe_cache.verified_adapter = probe_cache.original_probe_adapter = gpu(4);
+  run.add(60, 0, 4, capture_source_e::active_output, true, "original-pnp", 0);
+  run.start();
+  run.switch_display_event->raise(1);
+  run.recreate();
+  owners["requested-output"] = 2;
+  run.switch_display_event->raise(0);
+  run.recreate();
+  check(run.disp && run.disp->adapter == 2 && probe_cache.recovered_adapter == gpu(2),
+        "Manual migration admits the published replacement");
+  probe_cache.recovered_renderer = std::make_shared<platf::adapter_id_t>(gpu(2));
+  const auto admitted = probe_cache.recovered_renderer;
+  run.switch_display_event->raise(1);
+  run.recreate();
+  platf::persistent_ids[5] = "replacement-pnp";
+  platf::configured_adapters["replacement-pnp"] = 5;
+  owners["requested-output"] = 5;
+  run.switch_display_event->raise(0);
+  run.recreate();
+  check(run.disp && run.disp->adapter == 5 && probe_cache.recovered_adapter == gpu(5),
+        "Manual return opens the same persistent replacement after restart");
+  check(*admitted == gpu(5) && probe_cache.recovered_renderer == admitted,
+        "An admitted replacement follows only its own verified restart");
+  check(probe_cache.verified_adapter == gpu(4), "The original GPU retains its probe identity");
+}
+
+void check_replacement_demand_alias() {
+  const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
+  run_t run(true);
+  run.capture_encoder = &nvenc;
+  config::output_override = "virtual-device";
+  run.display_names.emplace_back("panel");
+  auto &owners = platf::output_owners;
+  owners["requested-output"] = 4;
+  owners["panel"] = 3;
+  platf::persistent_ids[2] = "earlier-pnp";
+  platf::configured_adapters["earlier-pnp"] = 2;
+  platf::persistent_ids[6] = "current-pnp";
+  platf::configured_adapters["current-pnp"] = 6;
+  compatible_adapters = {2, 3, 5, 6};
+  probe_cache.verified_adapter = probe_cache.original_probe_adapter = gpu(4);
+  run.add(60, 0, 4, capture_source_e::active_output, true, "", 0);
+  run.start();
+  owners["requested-output"] = 2;
+  run.recreate();
+  check(run.disp && run.disp->adapter == 2, "Direct recovery opens the earlier replacement");
+  run.switch_display_event->raise(1);
+  run.recreate();
+  owners["requested-output"] = 6;
+  run.switch_display_event->raise(0);
+  run.recreate();
+  check(run.disp && run.disp->adapter == 6 && probe_cache.recovered_adapter == gpu(6),
+        "Manual return admits a distinct replacement");
+  probe_cache.recovered_renderer = std::make_shared<platf::adapter_id_t>(gpu(6));
+  const auto admitted = probe_cache.recovered_renderer;
+  run.switch_display_event->raise(1);
+  run.recreate();
+  platf::persistent_ids[5] = "earlier-pnp";
+  platf::configured_adapters["earlier-pnp"] = 5;
+  owners["requested-output"] = 5;
+  run.switch_display_event->raise(0);
+  run.recreate();
+  check(run.disp && run.disp->adapter == 5 && probe_cache.recovered_adapter == gpu(5),
+        "The earlier replacement becomes the fresh binding after verified return");
+  check(*admitted == gpu(6), "The distinct GPU's admitted renderer stays on its own LUID");
+}
+
+void check_fresh_recovery_cycle(std::string_view cycle) {
+  const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
+  run_t run(true);
+  run.capture_encoder = &nvenc;
+  config::output_override = "virtual-device";
+  run.display_names.emplace_back("panel");
+  auto &owners = platf::output_owners;
+  owners["requested-output"] = 4;
+  owners["panel"] = 3;
+  compatible_adapters = {2, 3, 5, 6};
+  probe_cache.verified_adapter = probe_cache.original_probe_adapter = gpu(4);
+  run.add(60, 0, 4, capture_source_e::active_output, true, "", 0);
+  run.start();
+  owners["requested-output"] = 2;
+  run.recreate();
+  check(run.disp && run.disp->adapter == 2 && probe_cache.recovered_adapter == gpu(2),
+        "Direct recovery establishes the retained capture demand");
+  const auto manual_return = [&](int adapter) {
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel", "An unrelated panel does not publish recovery");
+    owners["requested-output"] = adapter;
+    run.switch_display_event->raise(0);
+    run.recreate();
+    check(run.disp && run.disp->adapter == adapter && platf::opened_output == "requested-output",
+          "The current virtual output is validated before recovery");
+  };
+  if (cycle == "after-current") {
+    manual_return(6);
+    check(probe_cache.recovered_adapter == gpu(6), "A distinct published replacement is current");
+  } else {
+    manual_return(4);
+    check(!probe_cache.recovered_adapter && probe_cache.verified_adapter == gpu(4),
+          "The original GPU resumes the completed probe");
+  }
+  const int destination = cycle == "after-new" ? 5 : 2;
+  manual_return(destination);
+  check(probe_cache.recovered_adapter == gpu(destination),
+        "Fresh Input uses the verified current published renderer");
+  check(probe_cache.verified_adapter == gpu(4), "The completed probe remains on the original GPU");
+}
+
 int main(int argc, char **argv) {
   if (argc == 2) {
     const std::string_view scenario = argv[1];
@@ -1407,6 +1531,11 @@ int main(int argc, char **argv) {
     else if (scenario == "manual-return-migration") check_manual_return_before_recovery();
     else if (scenario == "manual-return-after-recovery") check_manual_return_after_recovery();
     else if (scenario == "renderer-refresh-after-migration") check_renderer_refresh_after_migration();
+    else if (scenario == "manual-replacement-restart") check_manual_replacement_restart();
+    else if (scenario == "replacement-demand-alias") check_replacement_demand_alias();
+    else if (scenario == "fresh-after-current") check_fresh_recovery_cycle("after-current");
+    else if (scenario == "fresh-after-original") check_fresh_recovery_cycle("after-original");
+    else if (scenario == "fresh-after-new") check_fresh_recovery_cycle("after-new");
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
     else if (scenario == "clone-boundary") check_retained_output(true, "boundary");
     else if (scenario == "inventory-healthy") {
@@ -2915,6 +3044,21 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
 
 
 class VideoCaptureDemandTest(unittest.TestCase):
+    def test_manual_replacement_restart(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='manual-replacement-restart')
+
+    def test_replacement_demand_alias(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='replacement-demand-alias')
+
+    def test_fresh_after_current(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='fresh-after-current')
+
+    def test_fresh_after_original(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='fresh-after-original')
+
+    def test_fresh_after_new(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='fresh-after-new')
+
     def test_manual_return_after_recovery(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='manual-return-after-recovery')
 

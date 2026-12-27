@@ -452,6 +452,7 @@ namespace video {
       std::optional<platf::adapter_id_t> published_replacement;
       // The capture demand retains the LUID from the first validated open.
       std::optional<platf::adapter_id_t> published_replacement_demand;
+      std::string published_replacement_pnp_id;
       std::optional<platf::adapter_id_t> pending_return_adapter;
 
       // None of these bindings are reusable across capture leases, even
@@ -459,6 +460,7 @@ namespace video {
       void reset_capture_bindings() {
         published_replacement.reset();
         published_replacement_demand.reset();
+        published_replacement_pnp_id.clear();
         pending_return_adapter.reset();
         recovered_adapter.reset();
         recovered_renderer.reset();
@@ -468,7 +470,7 @@ namespace video {
       }
 
       bool matches_published_replacement(platf::adapter_id_t demand) const {
-        return published_replacement && (published_replacement == demand || published_replacement_demand == demand);
+        return published_replacement == demand || published_replacement_demand == demand;
       }
 
       void refresh_renderer(platf::adapter_id_t previous, platf::adapter_id_t actual) {
@@ -477,7 +479,7 @@ namespace video {
           // demand does not make its private renderer the original GPU's.
           verified_adapter = actual;
           if (verified_renderer) *verified_renderer = actual;
-        } else if (matches_published_replacement(previous)) {
+        } else if (published_replacement == previous) {
           // An admission on this device can update in place. A temporary
           // panel on a different device keeps its own renderer snapshot.
           if (recovered_adapter == published_replacement) {
@@ -494,7 +496,7 @@ namespace video {
           if (target != recovered_adapter) recovered_renderer.reset();
           recovered_adapter = recovery_origin = target;
           published_replacement = target;
-          if (!target) published_replacement_demand.reset();
+          if (!target) published_replacement_pnp_id.clear();
         }
       }
       std::shared_ptr<const std::function<bool()>> pending_return;
@@ -3152,15 +3154,35 @@ namespace video {
       // The producer can retain the original demand through multiple
       // same-device reopens before falling back to explicit validation.
       if (same_device && !replaced) {
-        state.refresh_renderer(*config.required_capture_adapter, *adapter);
+        if (state.published_replacement &&
+            state.matches_published_replacement(*config.required_capture_adapter) &&
+            (state.published_replacement_pnp_id.empty() ?
+               state.published_replacement == config.required_capture_adapter :
+               boost::iequals(state.published_replacement_pnp_id, config.required_capture_adapter_pnp_id))) {
+          state.published_replacement_pnp_id = config.required_capture_adapter_pnp_id;
+          state.refresh_renderer(*state.published_replacement, *adapter);
+        } else {
+          state.refresh_renderer(*config.required_capture_adapter, *adapter);
+        }
       }
       if (returned_to_published_output) {
         state.restore_published_adapter(adapter);
+      } else if (same_device && replaced && state.published_replacement &&
+                 state.matches_published_replacement(*replaced) &&
+                 (state.published_replacement_pnp_id.empty() ? state.published_replacement == replaced :
+                  boost::iequals(state.published_replacement_pnp_id, config.required_capture_adapter_pnp_id))) {
+        // The producer can still demand the first LUID after a second restart.
+        // Use the persistent identity to refresh the admitted replacement.
+        state.published_replacement_pnp_id = config.required_capture_adapter_pnp_id;
+        state.refresh_renderer(*state.published_replacement, *adapter);
+        state.recovery_origin = state.recovered_adapter = adapter;
       } else if (replaced && (state.matches_published_replacement(*replaced) ||
                               state.recovered_adapter == replaced || state.recovery_origin == replaced ||
                               state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
         if (virtual_replacement) {
-          state.published_replacement = state.published_replacement_demand = adapter;
+          state.published_replacement = adapter;
+          if (!state.published_replacement_demand) state.published_replacement_demand = adapter;
+          state.published_replacement_pnp_id = display.verified_capture_adapter_pnp_id;
         }
         state.recovery_origin = adapter;
         state.recovered_renderer.reset();
@@ -3824,6 +3846,17 @@ namespace video {
                                  source_matches_publication(source, output, publication->device_id);
       const bool restarted = manual_return && adapter != producer_config.required_capture_adapter &&
                              capture_adapter_matches_pnp_id(*candidate, producer_config.required_capture_adapter_pnp_id);
+      std::optional<platf::adapter_id_t> previous_published;
+      std::string previous_pnp_id;
+      if (manual_return) {
+        auto &state = encoder_probe_cache_state();
+        std::lock_guard lock {state.mutex};
+        previous_published = state.published_replacement;
+        previous_pnp_id = state.published_replacement_pnp_id;
+      }
+      const bool published_restarted = manual_return && previous_published &&
+                                       previous_published != adapter && !previous_pnp_id.empty() &&
+                                       capture_adapter_matches_pnp_id(*candidate, previous_pnp_id);
       if (manual_return) {
         const auto current = config::runtime_output_publication();
         if (!current || current->lease != publication->lease || current->device_id != publication->device_id) {
@@ -3835,34 +3868,42 @@ namespace video {
         std::lock_guard lock {state.mutex};
         if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease) {
           state.pending_return.reset();
+          const bool restart_of_original = restarted &&
+            (state.verified_adapter == producer_config.required_capture_adapter ||
+             state.original_probe_adapter == producer_config.required_capture_adapter);
+          const bool restart_of_published = published_restarted &&
+            state.published_replacement == previous_published &&
+            state.published_replacement_pnp_id == previous_pnp_id;
+          const bool returning_to_demand = state.published_replacement_demand == producer_config.required_capture_adapter &&
+            adapter != state.verified_adapter && adapter != state.original_probe_adapter &&
+            state.recovered_adapter != adapter;
           if (manual_return && producer_config.capture_adapter_hint_lease &&
               producer_config.required_capture_adapter &&
               producer_config.capture_source == capture_source_e::active_output &&
               producer_config.videoFormat != 3 &&
               capture_encoder->platform_formats->dev_type == platf::mem_type_e::dxgi &&
               config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty() &&
-              adapter != producer_config.required_capture_adapter &&
+              (adapter != producer_config.required_capture_adapter || returning_to_demand) &&
               (state.verified_adapter == producer_config.required_capture_adapter ||
                state.original_probe_adapter == producer_config.required_capture_adapter ||
                state.matches_published_replacement(*producer_config.required_capture_adapter))) {
-            if (restarted && !state.recovered_adapter) {
+            if (restart_of_original) {
               // The native open established the same persistent GPU after a restart.
               state.refresh_renderer(*producer_config.required_capture_adapter, adapter);
-            } else if (!restarted &&
-                       (state.recovered_adapter != adapter || !state.published_replacement)) {
+            } else if (restart_of_published) {
+              state.refresh_renderer(*previous_published, adapter);
+            } else if (state.recovered_adapter != adapter || !state.published_replacement) {
               // This exact published output moved while a panel was selected.
               // It has passed the native and encoder checks above; fresh private
               // formats still need validation on the replacement GPU.
               state.published_replacement = adapter;
               state.published_replacement_demand = producer_config.required_capture_adapter;
+              state.published_replacement_pnp_id = owner.pnp_id;
               state.recovery_origin = state.recovered_adapter = adapter;
               state.recovered_renderer.reset();
             }
           }
           if (manual_return && state.recovered_adapter) {
-            if (restarted && producer_config.required_capture_adapter) {
-              state.refresh_renderer(*producer_config.required_capture_adapter, adapter);
-            }
             state.restore_published_adapter(adapter);
           }
         }
