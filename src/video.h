@@ -18,6 +18,7 @@
 #include <atomic>
 #include <optional>
 #include <functional>
+#include <memory>
 #include <string>
 
 extern "C" {
@@ -85,6 +86,9 @@ namespace video {
     // Keep a verified private producer on its startup encoder through a shared handoff.
     const encoder_t *private_capture_encoder = nullptr;
 #ifdef _WIN32
+    // The producer can confirm a same-device restart between ANNOUNCE
+    // and the video ping. Access the identity under the probe cache lock.
+    std::shared_ptr<const platf::adapter_id_t> private_renderer {};
     // The underlying encoder objects are shared across probes. Freeze only
     // the negotiated codec, including a possible native AMF rollback.
     unsigned long private_codec_flags = 0;

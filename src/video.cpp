@@ -442,6 +442,8 @@ namespace video {
       advertised_encoder_capabilities_t advertised_capabilities;
       std::optional<platf::adapter_id_t> verified_adapter;
       std::optional<platf::adapter_id_t> original_probe_adapter;
+      std::shared_ptr<platf::adapter_id_t> verified_renderer;
+      std::shared_ptr<platf::adapter_id_t> recovered_renderer;
       // A live replacement is proven only for its current stream format.
       std::optional<platf::adapter_id_t> recovered_adapter;
       std::optional<platf::adapter_id_t> recovery_origin;
@@ -888,6 +890,8 @@ namespace video {
       // Demand can keep its original binding through multiple driver resets.
       state.original_probe_adapter = state.verified_adapter;
       state.recovered_adapter.reset();
+      state.recovered_renderer.reset();
+      state.verified_renderer.reset();
       state.recovery_origin.reset();
       state.pending_return.reset();
       if (success) {
@@ -1913,7 +1917,12 @@ namespace video {
   // never open a desktop/WGC/DD capture target. Reuse the synthetic D3D source
   // and feed black frames at the client cadence.
   std::shared_ptr<platf::display_t> make_black_display(const config_t &config) {
-    auto display = std::make_shared<synthetic_vram_display_t>(config, config.required_capture_adapter);
+    auto required = config.required_capture_adapter;
+    if (config.private_renderer) {
+      std::lock_guard lock {encoder_probe_cache_state().mutex};
+      required = *config.private_renderer;
+    }
+    auto display = std::make_shared<synthetic_vram_display_t>(config, required);
     if (!display->valid()) return {};
     display->client_frame_rate = std::max(1, config.framerate);
     return display;
@@ -2954,6 +2963,7 @@ namespace video {
       }
       if (returned) {
         state.recovered_adapter.reset();
+        state.recovered_renderer.reset();
         state.recovery_origin.reset();
         state.pending_return.reset();
       }
@@ -2975,6 +2985,13 @@ namespace video {
       }
     }
     config.required_capture_adapter = state.recovered_adapter ? state.recovered_adapter : state.verified_adapter;
+    // A new probe, unrelated replacement or superseding lease detaches
+    // old admissions. Only same-device confirmation updates their LUID.
+    auto &renderer = state.recovered_adapter ? state.recovered_renderer : state.verified_renderer;
+    if (!renderer || *renderer != *config.required_capture_adapter) {
+      renderer = std::make_shared<platf::adapter_id_t>(*config.required_capture_adapter);
+    }
+    config.private_renderer = renderer;
     config.private_capture_encoder = encoder;
     config.private_codec_flags = encoder->codec_from_config(config).capability_flags().to_ulong();
     config.private_legacy_amf_flags = amdvce_ffmpeg.codec_from_config(config).capability_flags().to_ulong();
@@ -3001,6 +3018,8 @@ namespace video {
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
     state.recovered_adapter.reset();
+    state.recovered_renderer.reset();
+    state.verified_renderer.reset();
     state.recovery_origin.reset();
     state.pending_return.reset();
     state.pending_virtual_display_adapter_hint = adapter_luid;
@@ -3042,6 +3061,8 @@ namespace video {
       return false;
     }
     state.recovered_adapter.reset();
+    state.recovered_renderer.reset();
+    state.verified_renderer.reset();
     state.recovery_origin.reset();
     state.pending_return.reset();
     state.pending_virtual_display_adapter_hint.reset();
@@ -3096,19 +3117,23 @@ namespace video {
       // same-device reopens before falling back to explicit validation.
       if (returned_to_published_output && state.verified_adapter == adapter) {
         state.recovered_adapter.reset();
+        state.recovered_renderer.reset();
         state.recovery_origin.reset();
       } else if (replaced && (state.recovered_adapter == replaced || state.recovery_origin == replaced ||
                               state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
         state.recovery_origin = adapter;
+        state.recovered_renderer.reset();
         state.recovered_adapter = adapter;
       } else if (same_device && state.recovered_adapter &&
                  (state.recovered_adapter == config.required_capture_adapter ||
                   state.recovery_origin == config.required_capture_adapter)) {
         state.recovered_adapter = adapter;
+        if (state.recovered_renderer) *state.recovered_renderer = *adapter;
       } else if (same_device && !state.recovered_adapter &&
                  (state.verified_adapter == config.required_capture_adapter ||
                   state.original_probe_adapter == config.required_capture_adapter)) {
         state.verified_adapter = adapter;
+        if (state.verified_renderer) *state.verified_renderer = *adapter;
       }
       state.pending_virtual_display_adapter_hint = LUID {adapter->low_part, adapter->high_part};
       state.capture_adapter_handoff_pending = config.deferred_virtual_capture;
@@ -3775,6 +3800,7 @@ namespace video {
           state.pending_return.reset();
           if (manual_return && state.verified_adapter == adapter && state.recovered_adapter) {
             state.recovered_adapter.reset();
+            state.recovered_renderer.reset();
             state.recovery_origin.reset();
           }
         }
@@ -4542,7 +4568,9 @@ namespace video {
                 {
                   std::lock_guard lock {state.mutex};
                   returning_to_verified_adapter = state.recovered_adapter && state.verified_adapter &&
-                    state.verified_adapter == producer_config.required_capture_adapter &&
+                    producer_config.required_capture_adapter &&
+                    (state.verified_adapter == producer_config.required_capture_adapter ||
+                     state.original_probe_adapter == producer_config.required_capture_adapter) &&
                     producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease;
                 }
                 if (returning_to_verified_adapter) {
@@ -4550,8 +4578,7 @@ namespace video {
                   if (return_publication) {
                     const auto &output = display_names[display_p];
                     return_source = display_device::active_display_source_for_display_name(output);
-                    if (return_source && (!corroborate_source(output, return_source, true) ||
-                                          !source_matches_publication(return_source, output, return_publication->device_id))) {
+                    if (return_source && !corroborate_source(output, return_source, true)) {
                       return_source.reset();
                       return_publication.reset();
                     }
@@ -4643,22 +4670,17 @@ namespace video {
                 // but never replace conflicting evidence from before it.
                 if (return_publication && !return_source) {
                   return_source = display_device::active_display_source_for_display_name(output);
-                  if (return_source && (!corroborate_source(output, return_source, true) ||
-                                        !source_matches_publication(return_source, output, return_publication->device_id))) {
+                  if (return_source && !corroborate_source(output, return_source, true)) {
                     return_publication.reset();
                   }
                 }
                 const auto confirm_return = [output, return_source, return_publication, source_matches_publication, corroborate_source] {
-                  // If CCD was unavailable on both sides of the open, require
-                  // two matching snapshots under the original publication.
-                  auto expected = return_source;
-                  if (!expected) {
-                    expected = display_device::active_display_source_for_display_name(output);
-                    if (!expected || !corroborate_source(output, expected)) {
-                      return false;
-                    }
-                  }
-                  if (!return_publication || !source_matches_publication(expected, output, return_publication->device_id) ||
+                  // Repeated incomplete CCD snapshots can agree. Until the
+                  // published member is verified, allow missing members to
+                  // return on the same source, then require an exact match.
+                  auto expected = return_source ? return_source : display_device::active_display_source_for_display_name(output);
+                  if (!return_publication || !expected || !corroborate_source(output, expected) ||
+                      !source_matches_publication(expected, output, return_publication->device_id) ||
                       display_device::active_display_source_for_display_name(output, &expected->device_ids) != expected) {
                     return false;
                   }

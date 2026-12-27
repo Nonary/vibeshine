@@ -631,6 +631,7 @@ struct {
   std::optional<LUID> pending_virtual_display_adapter_hint;
   std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter, recovery_origin;
   std::shared_ptr<const std::function<bool()>> pending_return;
+  std::shared_ptr<platf::adapter_id_t> verified_renderer, recovered_renderer;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
   bool capture_adapter_handoff_pending = true;
 } probe_cache;
@@ -1057,8 +1058,23 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     probe_cache.recovered_adapter.reset();
     probe_cache.recovery_origin.reset();
     compatible_adapters = {amd, new_amd};
-    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    const bool restarted = shortcut == 16 && associated;
+    const int original = restarted ? 4 : nvidia;
+    probe_cache.original_probe_adapter = platf::adapter_id_t {0, static_cast<std::uint32_t>(original)};
+    if (restarted) {
+      compatible_adapters.insert(nvidia);
+      owners["requested-output"] = original;
+      probe_cache.verified_adapter = probe_cache.original_probe_adapter;
+      platf::configured_adapters["renderer-pnp"] = original;
+    }
+    auto client = run.add(60, 0, original, capture_source_e::active_output, true, restarted ? "renderer-pnp" : "");
     run.start();
+    if (restarted) {
+      owners["requested-output"] = nvidia;
+      platf::configured_adapters["renderer-pnp"] = nvidia;
+      run.recreate();
+      check(probe_cache.verified_adapter == platf::adapter_id_t {0, nvidia}, "Persistent renderer confirmed after restart");
+    }
     run.switch_display_event->raise(1);
     run.tick();
     check(run.disp && platf::opened_output == "panel" && !probe_cache.recovered_adapter,
@@ -1071,13 +1087,18 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
           "A recovered panel replaces only the corresponding private Input binding");
     if (returns_to_published_output && associated) {
-      if (shortcut == 8 || shortcut == 9) {
+      if (restarted) {
+        check(probe_cache.verified_adapter != probe_cache.original_probe_adapter, "New LUID differs from original demand");
+      } else if (shortcut == 8 || shortcut == 9) {
         display_device::empty_reverse_lookups = shortcut == 8 ? 4 : 8;
       } else if (shortcut >= 6) {
         if (shortcut >= 10) display_device::empty_reverse_lookups = 2;
         display_device::active_devices["clone-target"] = "requested-output";
         display_device::omitted_ccd_path = shortcut % 2 == 0 ? "virtual-device" : "clone-target";
-        display_device::ccd_omissions = 1;
+        display_device::ccd_omissions = shortcut >= 14 ? 2 : 1;
+        if (shortcut == 12 || shortcut == 13) {
+          display_device::after_ccd_snapshot = [] { display_device::empty_reverse_lookups = 2; };
+        }
       } else if (shortcut >= 4) {
         platf::before_matching_native_open = [shortcut] { display_device::empty_reverse_lookups = shortcut == 4 ? 2 : 4; };
       } else if (shortcut == 3) {
@@ -1107,6 +1128,8 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     }
     probe_cache.recovered_adapter.reset();
     probe_cache.recovery_origin.reset();
+    probe_cache.original_probe_adapter.reset();
+    if (restarted) platf::configured_adapters.erase("renderer-pnp");
     compatible_adapters.clear();
   }
 }
@@ -1117,7 +1140,7 @@ int main(int argc, char **argv) {
     if (scenario == "retained-clone") check_retained_output(true);
     else if (scenario == "retained-panel") check_retained_output(false);
     else if (scenario == "retained-return") {
-      for (int shortcut : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) check_recovered_panel_binding(true, shortcut);
+      for (int shortcut = 0; shortcut <= 16; ++shortcut) check_recovered_panel_binding(true, shortcut);
     }
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");

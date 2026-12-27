@@ -440,6 +440,7 @@ struct config_t {
   int framerate = 60;
   std::optional<platf::adapter_id_t> required_capture_adapter {};
   const encoder_t *private_capture_encoder = nullptr;
+  std::shared_ptr<const platf::adapter_id_t> private_renderer {};
   unsigned long private_codec_flags = 0, private_legacy_amf_flags = 0;
 };
 ''' + definition('encoder_t::codec_flags_t session_codec_flags(', source) + r'''
@@ -1102,6 +1103,23 @@ static void check_initial_owner_budget(bool boundary) {
 
 static void check_owner_at_deadline() {
   using namespace video;
+  for (bool warm : {false, true}) for (int misses : {1, 2}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    config::video.encoder = "amdvce_ffmpeg";
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {amd, "virtual-output"};
+    mail::display_apply_elapsed = display_helper_integration::kStreamStartApplyVerificationTimeout;
+    if (warm) cache_gpu(amd);
+    int reads = 0;
+    platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
+      if (++reads <= misses) return {};
+      return {amd};
+    };
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(capture_adapter == adapter_id_from_luid(amd) && probes == (warm ? 0 : 1));
+    assert(mail::adapter_waits == 0);
+  }
   for (bool warm : {false, true}) for (auto remaining : {0ms, 75ms, 500ms, 525ms, 550ms, 551ms}) {
     hybrid_setup(false);
     create_virtual_display = true;
@@ -1527,6 +1545,8 @@ static void check_confirmed_input(std::string_view scenario) {
     const capture_config_t prior {.required_capture_adapter = new_target.required_adapter,
                                   .required_capture_adapter_pnp_id = "nvidia-pnp",
                                   .capture_adapter_hint_lease = lease};
+    video::config_t delayed {};
+    assert(bind_announced_input(input.get(), delayed));
     const platf::display_t reopened {replacement, "nvidia-pnp"};
     platf::configured.luid = amd;
     confirm_capture_adapter(prior, reopened);
@@ -1538,6 +1558,8 @@ static void check_confirmed_input(std::string_view scenario) {
       platf::renderer_misses = 2;
       confirm_capture_adapter(prior, reopened);
       platf::configured.luid = LUID {123456, 0};
+      assert(make_black_display(delayed)->capture_adapter_id() == replacement);
+      assert(delayed.private_capture_encoder == &new_encoder);
       video::config_t fresh {};
       assert(bind_announced_input(input.get(), fresh) && fresh.private_capture_encoder == &new_encoder);
       assert(fresh.required_capture_adapter == replacement && make_black_display(fresh)->capture_adapter_id() == replacement);
@@ -1547,6 +1569,7 @@ static void check_confirmed_input(std::string_view scenario) {
       platf::renderer_misses = 2;
       confirm_capture_adapter(stale, reopened);
       assert(state.verified_adapter == new_target.required_adapter && "A stale lease must not transfer the binding");
+      assert(make_black_display(delayed)->capture_adapter_id() == new_target.required_adapter);
     }
   }
 
@@ -1629,6 +1652,8 @@ static void check_confirmed_input(std::string_view scenario) {
       confirm_capture_adapter(rebased, {observed});
       video::config_t after_restart {};
       assert(bind_announced_input(input.get(), after_restart) && after_restart.required_capture_adapter == observed);
+      assert(make_black_display(next)->capture_adapter_id() == observed);
+      assert(make_black_display(announced)->capture_adapter_id() == second);
     }
     chosen_encoder = &amdvce_ffmpeg;
     native_amf_probe_retry_allowed = true;

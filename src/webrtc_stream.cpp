@@ -258,8 +258,10 @@ namespace webrtc_stream {
         }
         if (owner) {
           BOOST_LOG(info) << "WebRTC: validating the virtual output's current capture adapter.";
-          return owner;
         }
+        // Empty means unconfirmed. The caller still has to materialize
+        // the exact output even when APPLY used the entire wait budget.
+        return owner;
       }
       return preferred;
     }
@@ -3613,10 +3615,14 @@ namespace webrtc_stream {
         if (preferred_virtual_adapter && !deferred_virtual_capture) {
           const auto &device_id = launch_session->virtual_display_device_id;
           auto selected = select_virtual_capture_adapter(device_id, preferred_virtual_adapter, display_startup_deadline);
+          const bool unconfirmed = !selected;
+          if (unconfirmed) {
+            selected = preferred_virtual_adapter;
+          }
           // Materialize a provisional fallback against the exact published
           // virtual output before committing the lookup key and capture demand.
           if (automatic_adapter && !device_id.empty() &&
-              !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid) &&
+              (unconfirmed || !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid)) &&
               config::runtime_output_name_override() == device_id) {
             const auto shutdown = mail::process_shutdown_event();
             const auto provisional = selected;
