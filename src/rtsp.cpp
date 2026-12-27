@@ -2566,8 +2566,8 @@ namespace rtsp_stream {
                    !video::bind_verified_input_encoder(config.monitor, pending_launch->input_h264_only)) {
           startup_status = 400;
           startup_error = config.monitor.chromaSamplingType == 1 ?
-                            "H.264 4:4:4 is unavailable on the verified Remote Input encoder" :
-                            "A verified H.264 encoder is unavailable for Remote Input";
+                            "The requested 4:4:4 format is unavailable on the verified Remote Input encoder" :
+                            "A verified encoder is unavailable for the requested Remote Input format";
 #endif
         } else {
           // A second ANNOUNCE may still refer to the same HTTP launch. Claim

@@ -3621,11 +3621,7 @@ namespace webrtc_stream {
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);
-          const auto hdr_override = config::video.dd.hdr_request_override;
-          using hdr_override_e = config::video_t::dd_t::hdr_request_override_e;
-          const bool hevc_hdr = options.codec == "hevc"sv && hdr_override != hdr_override_e::force_off &&
-                                (options.hdr.value_or(false) || hdr_override == hdr_override_e::force_on);
-          const bool wait_for_codec_owner = options.codec == "av1"sv || hevc_hdr;
+          const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv;
           for (int recheck = 0; capability_error; ++recheck) {
             if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_start_deadline) {
               break;

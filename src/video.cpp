@@ -441,6 +441,7 @@ namespace video {
       bool av1_hdr_supported = false;
       advertised_encoder_capabilities_t advertised_capabilities;
       std::optional<platf::adapter_id_t> verified_adapter;
+      std::optional<platf::adapter_id_t> original_probe_adapter;
 #ifdef _WIN32
       std::optional<LUID> pending_virtual_display_adapter_hint;
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
@@ -880,6 +881,8 @@ namespace video {
       auto &state = encoder_probe_cache_state();
       std::lock_guard<std::mutex> lock(state.mutex);
       state.verified_adapter = success && key.adapter_identity_resolved ? verified_adapter : std::nullopt;
+      // Demand can keep its original binding through multiple driver resets.
+      state.original_probe_adapter = state.verified_adapter;
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -2878,11 +2881,9 @@ namespace video {
   bool bind_verified_input_encoder(config_t &config, bool handoff_restricted) {
     auto &state = encoder_probe_cache_state();
     if (!handoff_restricted) {
-      // Ordinary Input keeps its full format offer. Bind SDR H.264 when a
-      // WebRTC producer owns an adapter lease, including after confirmation.
-      if (config.videoFormat != 0 || config.dynamicRange != 0 ||
-          (config.chromaSamplingType != 0 && config.chromaSamplingType != 1) ||
-          !webrtc_stream::has_capture_active()) {
+      // Ordinary Input keeps its full offer. Bind the negotiated hardware
+      // format to the producer's verified GPU while its lease is active.
+      if (config.videoFormat == 3 || !webrtc_stream::has_capture_active()) {
         return true;
       }
       std::lock_guard lock {state.mutex};
@@ -2904,10 +2905,18 @@ namespace video {
     const auto key = build_probe_cache_key(&target);
     std::lock_guard lock {state.mutex};
     const encoder_t *encoder = chosen_encoder;
-    if (!encoder || !state.valid || !state.cache_key || !state.verified_adapter ||
+    const auto &caps = state.advertised_capabilities;
+    const int required_mode = config.dynamicRange ? 3 : 2;
+    if (config.videoFormat < 0 || config.videoFormat > 2 ||
+        (handoff_restricted && config.videoFormat != 0) ||
+        (config.videoFormat == 0 && config.dynamicRange != 0) ||
+        (config.videoFormat == 1 && caps.hevc_mode < required_mode) ||
+        (config.videoFormat == 2 && caps.av1_mode < required_mode) ||
+        (config.chromaSamplingType != 0 && config.chromaSamplingType != 1) ||
+        !encoder || !state.valid || !state.cache_key || !state.verified_adapter ||
         key.encoder_configuration != state.cache_key->encoder_configuration ||
         (configured && (!configured_adapter || adapter_id_from_luid(*configured_adapter.luid) != state.verified_adapter)) ||
-        (config.chromaSamplingType == 1 && !state.advertised_capabilities.yuv444_for_codec[0])) {
+        (config.chromaSamplingType == 1 && !caps.yuv444_for_codec[config.videoFormat])) {
       return false;
     }
     config.required_capture_adapter = state.verified_adapter;
@@ -2990,9 +2999,21 @@ namespace video {
     if (!adapter) {
       return;
     }
+    // A driver restart changes the LUID. Only carry a completed probe
+    // across a native reopen of the same persistent device.
+    bool same_device = false;
+    if (config.required_capture_adapter && config.required_capture_adapter != adapter &&
+        !config.required_capture_adapter_pnp_id.empty()) {
+      const auto renderer = platf::resolve_adapter({}, config.required_capture_adapter_pnp_id);
+      same_device = renderer && adapter_id_from_luid(*renderer.luid) == adapter;
+    }
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
+      if (same_device && (state.verified_adapter == config.required_capture_adapter ||
+                          state.original_probe_adapter == config.required_capture_adapter)) {
+        state.verified_adapter = adapter;
+      }
       state.pending_virtual_display_adapter_hint = LUID {adapter->low_part, adapter->high_part};
       state.capture_adapter_handoff_pending = config.deferred_virtual_capture;
     }
@@ -3419,7 +3440,7 @@ namespace video {
       });
     };
 
-    const auto source_matches_publication = [&]( 
+    const auto source_matches_publication = [&](
       const std::optional<display_device::active_display_source_t> &source,
       const std::string &output,
       const std::string &published
@@ -3430,7 +3451,11 @@ namespace video {
 
     const auto is_independent_source = [](const display_device::active_display_source_t &source) {
       return std::all_of(source.device_ids.begin(), source.device_ids.end(), [](const auto &member) {
-        return VDISPLAY::is_any_managed_virtual_display_output(member) == false;
+        auto managed = VDISPLAY::is_any_managed_virtual_display_output(member);
+        if (!managed) {
+          managed = VDISPLAY::is_any_managed_virtual_display_output(member);
+        }
+        return managed == false;
       });
     };
 
@@ -3518,7 +3543,7 @@ namespace video {
     };
 
     // Startup and reinitialization both reach this path with no live producer.
-    const auto try_hardware_display_switch = [&]( 
+    const auto try_hardware_display_switch = [&](
       const std::string &output,
       const std::optional<std::string> &expected_device_id = std::nullopt
     ) -> bool {
@@ -4410,17 +4435,18 @@ namespace video {
                   wrong_output = !matches_device_id(display_device::active_device_id_for_display_name(output), *device_id);
                 } else if (switched_source) {
                   wrong_output = !source_is_current(output, *switched_source);
-                  if (!wrong_output && disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid)) {
-                    // The native factory can reopen the same persistent GPU
-                    // with a new LUID after a driver restart.
-                    if (!switched_adapter.pnp_id.empty()) {
-                      const auto renderer = platf::resolve_adapter({}, switched_adapter.pnp_id);
-                      if (renderer && disp->capture_adapter_id() == adapter_id_from_luid(*renderer.luid)) {
-                        reopened_renderer = renderer.luid;
-                      }
+                }
+                if (!wrong_output && !required_reopen && switched_source &&
+                    disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid)) {
+                  // Both a single panel and a clone can reopen on the same
+                  // persistent renderer under a new LUID after a restart.
+                  if (!switched_adapter.pnp_id.empty()) {
+                    const auto renderer = platf::resolve_adapter({}, switched_adapter.pnp_id);
+                    if (renderer && disp->capture_adapter_id() == adapter_id_from_luid(*renderer.luid)) {
+                      reopened_renderer = renderer.luid;
                     }
-                    wrong_output = !reopened_renderer;
                   }
+                  wrong_output = !reopened_renderer;
                 }
                 if (wrong_output || (startup_source && !startup_open_is_current(output, startup_source, startup_device))) {
                   disp.reset();
@@ -4442,6 +4468,9 @@ namespace video {
                 // The lock-screen panel borrows a capture adapter until the virtual output is published.
                 if (!opened_deferred_recovery_fallback && !validate_opened_adapter()) {
                   return;
+                }
+                if (reopened_renderer) {
+                  producer_config.required_capture_adapter = adapter_id_from_luid(*reopened_renderer);
                 }
 #endif
                 break;

@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
 cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed',
-         'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444', 'confirmed-input', 'startup-av1', 'startup-main10',
+         'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444', 'confirmed-input', 'startup-hevc', 'startup-av1', 'startup-main10',
          'input-offer', 'input-stale', 'startup-ready', 'startup-expired')
 parser.add_argument('--case', choices=cases)
 root = Path(__file__).resolve().parents[2]
@@ -213,7 +213,7 @@ using encoder_probe_adapter_hint_lease_t = std::uint64_t;
 namespace {
 void log_probe_cache_miss(const probe_cache_key_t &) {}
 static int probes;
-static bool fail_probe;
+static bool fail_probe, amd_without_hevc;
 static std::optional<platf::adapter_id_t> probed_adapter;
 static std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns;
 ''' + definition('void update_probe_cache(', body_after='\n    ) {') + r'''
@@ -221,7 +221,7 @@ void cache_capabilities(const probe_cache_key_t &key, std::optional<platf::adapt
   const auto capabilities = config::video.encoder == "software" ? advertised_encoder_capabilities_t {} :
                             key.adapter_identity == "luid=0:93224" ?
                             advertised_encoder_capabilities_t {3, 3, 2, {true}} :
-                            advertised_encoder_capabilities_t {2, 0, 0, {}};
+                            advertised_encoder_capabilities_t {amd_without_hevc ? 1 : 2, 0, 0, {}};
 ''' + ('  update_probe_cache(key, true, false, false, false, false, false, capabilities, adapter);'
        if 'state.verified_adapter' in source else
        '  update_probe_cache(key, true, false, false, false, false, false, capabilities);') + r'''
@@ -1273,11 +1273,39 @@ static void check_confirmed_input(std::string_view scenario) {
     const auto black = make_black_display(announced);
     assert(black && black->capture_adapter_id() == new_target.required_adapter);
     assert(!probes);
+    const LUID restarted {123456, 0};
+    const auto replacement = adapter_id_from_luid(restarted);
+    const capture_config_t prior {.required_capture_adapter = new_target.required_adapter,
+                                  .required_capture_adapter_pnp_id = "nvidia-pnp",
+                                  .capture_adapter_hint_lease = lease};
+    platf::configured.luid = amd;
+    confirm_capture_adapter(prior, {replacement});
+    assert(state.verified_adapter == new_target.required_adapter);
+    platf::configured.luid = restarted;
+    confirm_capture_adapter(prior, {replacement});
+    video::config_t fresh {};
+    assert(bind_announced_input(input.get(), fresh));
+    assert(fresh.private_capture_encoder == &new_encoder && fresh.required_capture_adapter == replacement);
+    platf::configured.luid = LUID {123457, 0};
+    const auto second = adapter_id_from_luid(*platf::configured.luid);
+    confirm_capture_adapter(prior, {second});
+    assert(state.verified_adapter == second);
   }
   if (scenario == "offer") {
-    video::config_t advanced {.videoFormat = 2};
-    assert(accepts_handoff_video_format(*input, advanced) && bind_announced_input(input.get(), advanced));
-    assert(!advanced.private_capture_encoder);
+    for (const int codec : {1, 2}) {
+      for (const int depth : {0, 1}) {
+        video::config_t advanced {.videoFormat = codec, .dynamicRange = depth};
+        assert(accepts_handoff_video_format(*input, advanced) && bind_announced_input(input.get(), advanced));
+        assert(advanced.private_capture_encoder == &new_encoder && advanced.required_capture_adapter == new_target.required_adapter);
+      }
+      video::config_t chroma {.videoFormat = codec, .chromaSamplingType = 1};
+      assert(!bind_announced_input(input.get(), chroma));
+      state.advertised_capabilities.yuv444_for_codec[codec] = true;
+      assert(bind_announced_input(input.get(), chroma) && chroma.private_capture_encoder == &new_encoder);
+      (codec == 1 ? state.advertised_capabilities.hevc_mode : state.advertised_capabilities.av1_mode) = 2;
+      video::config_t main10 {.videoFormat = codec, .dynamicRange = 1};
+      assert(!bind_announced_input(input.get(), main10));
+    }
   }
   video::config_t stale {};
   if (scenario == "stale") {
@@ -1361,6 +1389,10 @@ int main(int argc, char **argv) {
   else if (name == "input-offer") check_confirmed_input("offer");
   else if (name == "input-stale") check_confirmed_input("stale");
   else if (name == "startup-av1") check_startup_codec_deadline({"av1", false}, 31, "all");
+  else if (name == "startup-hevc") {
+    video::amd_without_hevc = true;
+    check_startup_codec_deadline({"hevc", false}, 14, "all");
+  }
   else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
   else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
@@ -1416,6 +1448,9 @@ class EncoderProbeLookupTest(unittest.TestCase):
 
     def test_startup_av1(self):
         run_cases('startup-av1')
+
+    def test_startup_hevc(self):
+        run_cases('startup-hevc')
 
     def test_startup_main10(self):
         run_cases('startup-main10')

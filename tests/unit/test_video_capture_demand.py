@@ -623,6 +623,7 @@ using encoder_probe_adapter_hint_lease_t = unsigned;
 struct {
   std::mutex mutex;
   std::optional<LUID> pending_virtual_display_adapter_hint;
+  std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
   bool capture_adapter_handoff_pending = true;
 } probe_cache;
@@ -916,8 +917,8 @@ struct run_t {
 };
 void check_retained_output(bool clone, std::string_view scenario = {}) {
   constexpr int primary = 2, renderer = 4, replacement_renderer = 5;
-  for (const std::string_view mode : {"healthy", "transient", "missing", "changed", "wrong-native"}) {
-    if (!clone && mode == "wrong-native") continue;
+  for (const std::string_view mode : {"healthy", "transient", "missing", "changed", "wrong-native", "restart"}) {
+    const bool restart = mode == "restart" || (clone && mode == "transient");
     if (scenario == "healthy" && mode != "healthy") continue;
     if (scenario == "boundary" && (mode == "healthy" || mode == "transient")) continue;
     run_t run(true);
@@ -949,7 +950,7 @@ void check_retained_output(bool clone, std::string_view scenario = {}) {
 
     if (mode == "wrong-native") {
       platf::next_native_adapter = replacement_renderer;
-    } else if (clone && mode != "healthy") {
+    } else if (restart || (clone && mode != "healthy")) {
       platf::output_owners["panel"] = replacement_renderer;
       platf::persistent_ids = {{replacement_renderer, mode == "missing" ? "foreign-pnp" : "renderer-pnp"}};
       if (mode != "missing") platf::configured_adapters["renderer-pnp"] = replacement_renderer;
@@ -966,15 +967,16 @@ void check_retained_output(bool clone, std::string_view scenario = {}) {
     }
 
     run.recreate(4);
-    const bool keeps_panel = mode == "healthy" || mode == "transient";
-    const int expected = keeps_panel ? (clone && mode == "transient" ? replacement_renderer : renderer) : primary;
+    const bool keeps_panel = restart || mode == "healthy" || mode == "transient";
+    const int expected = keeps_panel ? (restart ? replacement_renderer : renderer) : primary;
     const bool correct_output = clone && mode == "missing" ? !run.disp :
       run.disp && run.disp->adapter == expected && platf::opened_output == (keeps_panel ? "panel" : "requested-output");
     check(correct_output,
           "Retain only the verified exact output through " + std::string(mode));
-    if (clone && mode == "transient") {
+    if (restart) {
       check(run.switched_adapter.luid && run.switched_adapter.luid->LowPart == replacement_renderer,
             "Commit the verified replacement renderer for the next reopen");
+      platf::configured_adapters.erase("renderer-pnp");
       run.recreate();
       check(run.disp && run.disp->adapter == replacement_renderer, "The refreshed renderer is reusable");
     }
@@ -1491,7 +1493,7 @@ int main(int argc, char **argv) {
   }
 
   for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "changed-source", "unpublished",
-                                         "unpublished-same-gpu",
+                                         "unpublished-same-gpu", "inventory-once", "inventory-unavailable",
                                          "permanent", "permanent-changed"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
@@ -1519,11 +1521,16 @@ int main(int argc, char **argv) {
     run.switch_display_event->raise(1);
     platf::native_attempts.clear();
     validated_adapter = 0;
+    auto &inventory = platf::display_helper::Coordinator::instance();
+    // Each classification consults both managed-display drivers.
+    inventory.unavailable_inventories = outcome == "inventory-once" ? 1 : outcome == "inventory-unavailable" ? 4 : 0;
     run.recreate();
-    const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent";
+    inventory.unavailable_inventories = 0;
+    const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent" || outcome == "inventory-once";
+    const bool rejected_before_open = unpublished || outcome == "inventory-unavailable";
     const auto expected_output = opens ? "panel" : "requested-output";
-    check(platf::native_attempts["panel"] == (unpublished ? 0 : 1) &&
-          validated_adapter == (owner != nvidia && !unpublished ? owner : 0) &&
+    check(platf::native_attempts["panel"] == (rejected_before_open ? 0 : 1) &&
+          validated_adapter == (owner != nvidia && !rejected_before_open ? owner : 0) &&
           run.disp && platf::opened_output == expected_output && run.disp->adapter == (opens ? owner : nvidia),
           "ManualSwitchToIndependentIndirectDisplay opens only a stable compatible source on either GPU");
     run.recreate();
