@@ -450,7 +450,9 @@ namespace video {
       // Keep the virtual output's validated replacement separate from
       // a temporary panel. Private sessions must still validate their format.
       std::optional<platf::adapter_id_t> published_replacement;
-      // The capture demand retains the LUID from the first validated open.
+      // Track the worker demand separately from the published renderer.
+      // Direct recovery rewrites the demand. Manual switches retain it.
+      // This is evidence for a verified virtual return, never a device ID.
       std::optional<platf::adapter_id_t> published_replacement_demand;
       std::string published_replacement_pnp_id;
       std::optional<platf::adapter_id_t> pending_return_adapter;
@@ -3135,7 +3137,8 @@ namespace video {
 
   void confirm_capture_adapter(const config_t &config, const platf::display_t &display,
                                std::optional<platf::adapter_id_t> replaced = std::nullopt,
-                               bool returned_to_published_output = false, bool virtual_replacement = false) {
+                               bool returned_to_published_output = false, bool virtual_replacement = false,
+                               const std::string &published_pnp_id = "") {
     if (!config.capture_adapter_hint_lease) {
       return;
     }
@@ -3166,6 +3169,15 @@ namespace video {
         }
       }
       if (returned_to_published_output) {
+        // The published source and lease were checked by the worker. If the
+        // retained producer returned instead of the intervening renderer,
+        // establish a fresh binding without redirecting its admitted clients.
+        if (config.required_capture_adapter && state.published_replacement_demand == config.required_capture_adapter &&
+            (same_device || adapter == config.required_capture_adapter) &&
+            adapter != state.verified_adapter && adapter != state.published_replacement) {
+          state.published_replacement = adapter;
+          state.published_replacement_pnp_id = config.required_capture_adapter_pnp_id;
+        }
         state.restore_published_adapter(adapter);
       } else if (same_device && replaced && state.published_replacement &&
                  state.matches_published_replacement(*replaced) &&
@@ -3176,13 +3188,16 @@ namespace video {
         state.published_replacement_pnp_id = config.required_capture_adapter_pnp_id;
         state.refresh_renderer(*state.published_replacement, *adapter);
         state.recovery_origin = state.recovered_adapter = adapter;
-      } else if (replaced && (state.matches_published_replacement(*replaced) ||
+      } else if (replaced && ((virtual_replacement && state.matches_published_replacement(*replaced)) ||
+                              state.published_replacement == replaced ||
                               state.recovered_adapter == replaced || state.recovery_origin == replaced ||
                               state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
         if (virtual_replacement) {
+          // The retry has deliberately cleared the previous PnP constraint.
+          // Use the owner whose LUID the validated native open matched.
           state.published_replacement = adapter;
-          if (!state.published_replacement_demand) state.published_replacement_demand = adapter;
-          state.published_replacement_pnp_id = display.verified_capture_adapter_pnp_id;
+          state.published_replacement_pnp_id = published_pnp_id.empty() ?
+            display.verified_capture_adapter_pnp_id : published_pnp_id;
         }
         state.recovery_origin = adapter;
         state.recovered_renderer.reset();
@@ -3192,6 +3207,12 @@ namespace video {
                   state.recovery_origin == config.required_capture_adapter)) {
         state.recovered_adapter = adapter;
         if (state.recovered_renderer) *state.recovered_renderer = *adapter;
+      }
+      if (virtual_replacement && state.published_replacement == adapter) {
+        // Match the producer configuration installed by recover_virtual_adapter,
+        // including successive direct replacements and driver restarts.
+        state.published_replacement_demand = adapter;
+        state.restore_published_adapter(adapter);
       }
       state.pending_virtual_display_adapter_hint = LUID {adapter->low_part, adapter->high_part};
       state.capture_adapter_handoff_pending = config.deferred_virtual_capture;
@@ -4044,7 +4065,7 @@ namespace video {
         return;
       }
 
-      confirm_capture_adapter(producer_config, *candidate, producer_config.required_capture_adapter, false, true);
+      confirm_capture_adapter(producer_config, *candidate, producer_config.required_capture_adapter, false, true, owner.pnp_id);
       auto &config = capture_ctxs.front().config;
       config.required_capture_adapter = producer_config.required_capture_adapter = adapter;
       config.required_capture_adapter_pnp_id = producer_config.required_capture_adapter_pnp_id = owner.pnp_id;

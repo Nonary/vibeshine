@@ -1435,7 +1435,7 @@ void check_manual_replacement_restart() {
   check(probe_cache.verified_adapter == gpu(4), "The original GPU retains its probe identity");
 }
 
-void check_replacement_demand_alias() {
+void check_replacement_demand_alias(std::string_view transition = "") {
   const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
   run_t run(true);
   run.capture_encoder = &nvenc;
@@ -1455,6 +1455,33 @@ void check_replacement_demand_alias() {
   owners["requested-output"] = 2;
   run.recreate();
   check(run.disp && run.disp->adapter == 2, "Direct recovery opens the earlier replacement");
+  if (transition == "direct-restart" || transition == "direct-again") {
+    const bool again = transition == "direct-again";
+    if (again) {
+      owners["requested-output"] = 6;
+      run.recreate();
+      check(run.disp && run.disp->adapter == 6, "Second direct migration succeeds");
+    }
+    const auto id = again ? "current-pnp" : "earlier-pnp";
+    probe_cache.recovered_renderer = std::make_shared<platf::adapter_id_t>(gpu(again ? 6 : 2));
+    const auto snapshot = probe_cache.recovered_renderer;
+    compatible_adapters.insert(7);
+    for (int destination : {5, 7}) {
+      if (!again) {
+        run.switch_display_event->raise(1);
+        run.recreate();
+      }
+      platf::persistent_ids[destination] = id;
+      platf::configured_adapters[id] = destination;
+      owners["requested-output"] = destination;
+      if (!again) run.switch_display_event->raise(0);
+      run.recreate();
+      check(run.disp && run.disp->adapter == destination && probe_cache.recovered_adapter == gpu(destination),
+            "Fresh binding follows the live direct replacement");
+      check(*snapshot == gpu(destination), "A same-device restart updates the admitted Input snapshot");
+    }
+    return;
+  }
   run.switch_display_event->raise(1);
   run.recreate();
   owners["requested-output"] = 6;
@@ -1469,7 +1496,12 @@ void check_replacement_demand_alias() {
   platf::persistent_ids[5] = "earlier-pnp";
   platf::configured_adapters["earlier-pnp"] = 5;
   owners["requested-output"] = 5;
-  run.switch_display_event->raise(0);
+  if (transition == "panel-gone") {
+    owners.erase("panel");
+    display_device::active_devices.erase("panel-device");
+  } else {
+    run.switch_display_event->raise(0);
+  }
   run.recreate();
   check(run.disp && run.disp->adapter == 5 && probe_cache.recovered_adapter == gpu(5),
         "The earlier replacement becomes the fresh binding after verified return");
@@ -1511,6 +1543,18 @@ void check_fresh_recovery_cycle(std::string_view cycle) {
     check(!probe_cache.recovered_adapter && probe_cache.verified_adapter == gpu(4),
           "The original GPU resumes the completed probe");
   }
+  if (cycle == "independent") {
+    owners["panel"] = 2;
+    run.switch_display_event->raise(1);
+    run.recreate();
+    compatible_adapters.insert(7);
+    owners["panel"] = 7;
+    run.recreate();
+    check(run.disp && run.disp->adapter == 7 && platf::opened_output == "panel", "Panel migrates independently");
+    check(!probe_cache.recovered_adapter && probe_cache.verified_adapter == gpu(4),
+          "The previous demand cannot give a panel authority over private Input");
+    return;
+  }
   const int destination = cycle == "after-new" ? 5 : 2;
   manual_return(destination);
   check(probe_cache.recovered_adapter == gpu(destination),
@@ -1532,6 +1576,9 @@ int main(int argc, char **argv) {
     else if (scenario == "manual-return-after-recovery") check_manual_return_after_recovery();
     else if (scenario == "renderer-refresh-after-migration") check_renderer_refresh_after_migration();
     else if (scenario == "manual-replacement-restart") check_manual_replacement_restart();
+    else if (scenario == "independent") check_fresh_recovery_cycle(scenario);
+    else if (scenario == "direct-again" || scenario == "direct-restart" || scenario == "panel-gone")
+      check_replacement_demand_alias(scenario);
     else if (scenario == "replacement-demand-alias") check_replacement_demand_alias();
     else if (scenario == "fresh-after-current") check_fresh_recovery_cycle("after-current");
     else if (scenario == "fresh-after-original") check_fresh_recovery_cycle("after-original");
@@ -3046,6 +3093,11 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
 class VideoCaptureDemandTest(unittest.TestCase):
     def test_manual_replacement_restart(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='manual-replacement-restart')
+
+    def test_repeated_transitions(self):
+        for transition in ("direct-restart", "direct-again", "panel-gone", "independent"):
+            with self.subTest(transition=transition):
+                run_fixture(Path(__file__).resolve().parents[2], scenario=transition)
 
     def test_replacement_demand_alias(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='replacement-demand-alias')

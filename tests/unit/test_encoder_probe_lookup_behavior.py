@@ -1747,7 +1747,8 @@ static void check_published_input_restart(std::string_view scenario) {
     confirm_capture_adapter(demand, {current}, std::nullopt, true);
     const auto other = adapter_id_from_luid({123460, 0});
     confirm_capture_adapter(demand, {other}, published, false, true);
-    assert(state.published_replacement == other && state.published_replacement_demand == published);
+    // Direct migration replaces the worker demand as well as the live output.
+    assert(state.published_replacement == other && state.published_replacement_demand == other);
     assert(make_black_display(delayed)->capture_adapter_id() == current);
     video::config_t fresh {};
     assert(bind_announced_input(input.get(), fresh) && fresh.required_capture_adapter == other);
