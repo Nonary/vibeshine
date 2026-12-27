@@ -532,6 +532,9 @@ namespace video {
   // with its WGC/DXGI adapter before a successful probe can remain cached.
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(encoder_probe_adapter_hint_lease_t lease);
   bool clear_pending_virtual_display_adapter_hint(encoder_probe_adapter_hint_lease_t lease);
+
+  // Use the target already materialized by virtual-display startup.
+  int probe_encoders_on_adapter(const std::string &output, const platf::adapter_id_t &adapter);
 #endif
 
   void capture(

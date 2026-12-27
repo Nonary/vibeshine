@@ -920,6 +920,11 @@ namespace platf {
       return std::nullopt;
     }
 
+#ifdef _WIN32
+    // Set by native capture when it opens the exact GPU resolved by PnP ID.
+    std::string verified_capture_adapter_pnp_id;
+#endif
+
     virtual ~display_t() = default;
 
     // Offsets for when streaming a specific monitor. By default, they are 0.

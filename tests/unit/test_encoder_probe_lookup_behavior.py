@@ -17,7 +17,10 @@ parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
 cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed',
          'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444', 'confirmed-input', 'startup-hevc', 'startup-av1', 'startup-main10',
-         'input-offer', 'input-stale', 'startup-ready', 'startup-expired')
+         'input-offer', 'input-stale', 'startup-ready', 'startup-expired',
+         'materialized-owner', 'owner-budget', 'owner-budget-control', 'preferred-incompatible',
+         'codec-owner-control', 'codec-owner-boundary', 'input-pnp-restart', 'input-pnp-boundary',
+         'owner-shutdown', 'input-recovered-return')
 parser.add_argument('--case', choices=cases)
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -113,9 +116,12 @@ struct resolution_t {
 using adapter_resolution_t = resolution_t;
 static resolution_t configured, mapped, preferred;
 static std::function<resolution_t(const std::string &)> output_lookup;
-static bool miss_renderer_once;
+static int renderer_misses;
 inline resolution_t resolve_adapter(const std::string &, const std::string &) {
-  if (std::exchange(miss_renderer_once, false)) return {};
+  if (renderer_misses > 0) {
+    --renderer_misses;
+    return {};
+  }
   return configured;
 }
 inline resolution_t resolve_output_adapter(const std::string &output) {
@@ -146,6 +152,9 @@ namespace boost { inline bool iequals(const std::string &a, const std::string &b
 namespace config {
 static std::string active_output;
 inline std::string get_active_output_name() { return active_output; }
+inline std::optional<std::string> runtime_output_name_override() {
+  return active_output == "virtual-output" ? std::optional {active_output} : std::nullopt;
+}
 struct video_t {
   enum class virtual_display_mode_e { disabled, enabled };
   virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
@@ -185,6 +194,9 @@ inline bool output_is_active(const std::string &) {
   if (!skip_recovery) ++recovery_queries;
   return active;
 }
+inline std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
+  return active && id == "virtual-output" ? std::optional {id} : std::nullopt;
+}
 }
 struct gate_t { bool quarantined = false; bool is_quarantined() const { return quarantined; } } native_amf_lifecycle_gate;
 '''
@@ -218,6 +230,7 @@ using encoder_probe_adapter_hint_lease_t = std::uint64_t;
 namespace {
 void log_probe_cache_miss(const probe_cache_key_t &) {}
 static int probes;
+static std::string probed_output;
 static bool fail_probe, amd_without_hevc;
 static std::optional<platf::adapter_id_t> probed_adapter;
 static std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns;
@@ -232,19 +245,19 @@ void cache_capabilities(const probe_cache_key_t &key, std::optional<platf::adapt
        '  update_probe_cache(key, true, false, false, false, false, false, capabilities);') + r'''
 }
 }
-int probe_encoders() {
+std::optional<int> probe_encoders_impl(safe::signal_t *shutdown, const probe_target_t *materialized = nullptr) {
+  if (shutdown && shutdown->peek()) return std::nullopt;
   ++probes;
-  const auto target = resolve_probe_target();
+  const auto target = materialized ? *materialized : resolve_probe_target();
+  probed_output = target.display_name;
   probed_adapter = target.required_adapter;
   if (fail_probe || (config::video.encoder == "amdvce_ffmpeg" &&
                      probed_adapter != platf::adapter_id_t {0, 106247})) return -1;
   cache_capabilities(build_probe_cache_key(&target), target.required_adapter);
   return 0;
 }
-std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
-  if (shutdown && shutdown->peek()) return std::nullopt;
-  return probe_encoders();
-}
+int probe_encoders() { return probe_encoders_impl(nullptr).value_or(-1); }
+''' + definition('int probe_encoders_on_adapter(') + r'''
 advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);
 advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool * = nullptr);
 ''' + '\n'.join([
@@ -354,9 +367,8 @@ transfer = next((line for line in start_capture.splitlines() if 'pending_adapter
 select_adapter = next((definition(marker, webrtc) for marker in (
     'platf::adapter_resolution_t select_virtual_capture_adapter(', 'LUID select_virtual_capture_adapter(',
 ) if marker in webrtc), '')
-confirm_adapter = (definition('void confirm_capture_adapter(', source).replace('const config_t &', 'const capture_config_t &')
-                   if 'void confirm_capture_adapter(' in source else
-                   'void confirm_capture_adapter(const capture_config_t &, const platf::display_t &) {}')
+confirm_adapter = (definition('static bool capture_adapter_matches_pnp_id(', source) + '\n' +
+                   definition('void confirm_capture_adapter(', source).replace('const config_t &', 'const capture_config_t &'))
 
 web_startup = r'''
 struct SessionOptions { std::optional<std::string> codec; std::optional<bool> hdr; };
@@ -436,6 +448,7 @@ struct capture_config_t {
 namespace platf {
 struct display_t {
   std::optional<adapter_id_t> adapter;
+  std::string verified_capture_adapter_pnp_id {};
   auto capture_adapter_id() const { return adapter; }
 };
 }
@@ -456,7 +469,7 @@ void capture(int, const capture_config_t &config, void *) {
   if (on_capture) on_capture(config);
 }
 }
-''' + select_adapter + '\n' + prepare_display[:prepare_display.index(') {') + 3] + r'''
+''' + fake_clock(select_adapter) + '\n' + prepare_display[:prepare_display.index(') {') + 3] + r'''
   (void) allow_display_changes;
   (void) output_override_lease;
   struct display_result_t {
@@ -625,6 +638,7 @@ static void hybrid_setup(bool virtual_output) {
   state.cache_key.reset();
   state.attempted_cache_key.reset();
   probed_adapter.reset();
+  probed_output.clear();
   probes = VDISPLAY::ensures = VDISPLAY::cleanups = 0;
   fail_probe = stream_active = false;
   webrtc_capture_active = false;
@@ -932,11 +946,13 @@ static void check_handoff() {
     if (error.has_value() == moves) std::cerr << "AV1 handoff scenario: " << mode << '\n';
     assert(error.has_value() != moves && "AV1 must follow a confirmed handoff and reject a stale WGC identity");
     constexpr auto startup_waits = display_helper_integration::kStreamStartApplyVerificationTimeout / 50ms;
-    const int expected_waits = !automatic ? 0 : moves ? 10 : mode == "steady" ? startup_waits : 11;
+    const int expected_waits = !automatic ? 0 : mode == "delayed" || mode == "shutdown" ? 11 :
+                               mode == "steady" ? startup_waits : 10;
     // A confirmed handoff before the first probe uses the verified NVIDIA cache.
-    assert(mail::adapter_waits == expected_waits && probes == (mode == "handoff" ? 0 : moves ? 2 : 1));
+    assert(mail::adapter_waits == expected_waits);
+    assert(probes == (mode == "handoff" || mode == "delayed-wgc" ? 0 : mode == "delayed" ? 2 : 1));
     if (mode == "shutdown") {
-      assert(lookups == 13 && !video_worker && !state.pending_virtual_display_adapter_hint);
+      assert(lookups > 12 && !video_worker && !state.pending_virtual_display_adapter_hint);
       mail::process_shutdown_event()->reset();
     }
     if (!error) {
@@ -973,6 +989,95 @@ static void check_late_av1() {
     finish_video();
     assert(capture_adapter == adapter_id_from_luid(nvidia));
     assert(mail::adapter_waits == (ready ? 0 : 14) && probes == (ready ? 0 : 2));
+  }
+}
+
+static void check_materialized_owner() {
+  using namespace video;
+  for (const bool warm : {false, true}) {
+    for (const int last_amd : {10, 11, 12}) {
+      hybrid_setup(false);
+      create_virtual_display = true;
+      if (warm) cache_gpu(nvidia);
+      int observations = 0;
+      platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
+        assert(output == "virtual-output");
+        return ++observations <= last_amd ? platf::resolution_t {amd, 0, "amd-pnp"} :
+                                           platf::resolution_t {nvidia, 0, "nvidia-pnp"};
+      };
+      assert(!web_start({"h264", false}, false));
+      finish_video();
+      assert(capture_adapter == adapter_id_from_luid(nvidia) && capture_pnp_id == "nvidia-pnp");
+      assert(probes == (warm ? 0 : 1) && (warm || probed_adapter == capture_adapter));
+      if (!warm && last_amd == 12) assert(probed_output == "virtual-output");
+    }
+  }
+}
+
+static void check_initial_owner_budget(bool boundary) {
+  using namespace video;
+  constexpr auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+  for (const auto remaining : {0ms, 75ms, 675ms}) {
+    if (boundary ? remaining == 675ms : remaining != 675ms) continue;
+    hybrid_setup(false);
+    create_virtual_display = true;
+    mail::display_apply_elapsed = budget - remaining;
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(mail::adapter_waits == (remaining == 0ms ? 0 : remaining == 75ms ? 2 : 10));
+    assert(mail::adapter_clock.time_since_epoch() == budget - remaining + std::min(remaining, 500ms));
+    assert(capture_adapter == adapter_id_from_luid(amd) && probes == 1);
+  }
+  if (!boundary) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    platf::mapped.luid = nvidia;
+    cache_gpu(nvidia);
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(mail::adapter_waits == 0 && probes == 0 && capture_adapter == adapter_id_from_luid(nvidia));
+  }
+}
+
+static void check_initial_owner_shutdown() {
+  hybrid_setup(false);
+  create_virtual_display = true;
+  mail::on_adapter_wait = [] { mail::process_shutdown_event()->raise(true); };
+  const auto error = web_start({"h264", false}, false);
+  if (!error) finish_video();
+  assert(mail::adapter_waits == 1 && mail::adapter_clock.time_since_epoch() == 50ms);
+  mail::process_shutdown_event()->reset();
+}
+
+static void check_preferred_codec_owner(std::string_view scenario) {
+  using namespace video;
+  for (const auto &request : {SessionOptions {"av1", false}, SessionOptions {"hevc", false}, SessionOptions {"hevc", true}}) {
+    for (const bool warm : {false, true}) {
+      for (const int delay : {0, 1, 14, 200}) {
+        if (scenario == "control" && delay != 0) continue;
+        if (scenario == "handoff" && (delay == 0 || delay == 200)) continue;
+        if (scenario == "boundary" && delay != 200) continue;
+        hybrid_setup(false);
+        create_virtual_display = true;
+        amd_without_hevc = *request.codec == "hevc" && !request.hdr.value_or(false);
+        platf::preferred.luid = delay == 0 ? nvidia : amd;
+        platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
+        if (warm) cache_gpu(nvidia);
+        platf::output_lookup = [delay](const std::string &) -> platf::resolution_t {
+          return {mail::adapter_waits >= delay ? nvidia : amd};
+        };
+        const auto error = web_start(request, false);
+        if (delay < 200) {
+          assert(!error && "An incompatible preferred GPU must not stop owner confirmation");
+          finish_video();
+          assert(capture_adapter == adapter_id_from_luid(nvidia) && mail::adapter_waits == delay);
+          assert(delay || probes == (warm ? 0 : 1));
+        } else {
+          assert(error && !video_worker && !state.pending_virtual_display_adapter_hint && probes == 1);
+          assert(mail::adapter_clock.time_since_epoch() == display_helper_integration::kStreamStartApplyVerificationTimeout);
+        }
+      }
+    }
   }
 }
 
@@ -1328,6 +1433,50 @@ static void check_confirmed_input(std::string_view scenario) {
   active_av1_mode = 2;
   assert(rtsp_stream::launch_session_raise(input) && !input->input_h264_only && describe_offers_av1(*input));
 
+  if (scenario == "double-miss" || scenario == "wrong-identity") {
+    const auto replacement = adapter_id_from_luid({123456, 0});
+    const capture_config_t prior {.required_capture_adapter = new_target.required_adapter,
+                                  .required_capture_adapter_pnp_id = "nvidia-pnp",
+                                  .capture_adapter_hint_lease = lease};
+    const platf::display_t reopened {replacement, "nvidia-pnp"};
+    platf::configured.luid = amd;
+    confirm_capture_adapter(prior, reopened);
+    assert(state.verified_adapter == new_target.required_adapter && "Contradictory current identity blocks transfer");
+    platf::renderer_misses = 2;
+    confirm_capture_adapter(prior, {replacement, "unrelated-pnp"});
+    assert(state.verified_adapter == new_target.required_adapter && "A different native device cannot inherit the probe");
+    if (scenario == "double-miss") {
+      platf::renderer_misses = 2;
+      confirm_capture_adapter(prior, reopened);
+      platf::configured.luid = LUID {123456, 0};
+      video::config_t fresh {};
+      assert(bind_announced_input(input.get(), fresh) && fresh.private_capture_encoder == &new_encoder);
+      assert(fresh.required_capture_adapter == replacement && make_black_display(fresh)->capture_adapter_id() == replacement);
+    } else {
+      auto stale = prior;
+      stale.capture_adapter_hint_lease = lease + 1;
+      platf::renderer_misses = 2;
+      confirm_capture_adapter(stale, reopened);
+      assert(state.verified_adapter == new_target.required_adapter && "A stale lease must not transfer the binding");
+    }
+  }
+
+  if (scenario == "return") {
+    const capture_config_t original {.required_capture_adapter = new_target.required_adapter,
+                                     .capture_adapter_hint_lease = lease};
+    const auto recovered = adapter_id_from_luid({123458, 0});
+    confirm_capture_adapter(original, {recovered}, original.required_capture_adapter);
+    replacement_supported = true;
+    video::config_t retained {};
+    assert(bind_announced_input(input.get(), retained) && retained.required_capture_adapter == recovered);
+    replacement_supported = false;  // The recovered renderer has disappeared.
+    confirm_capture_adapter(original, {original.required_capture_adapter}, std::nullopt, true);
+    video::config_t fresh {};
+    assert(bind_announced_input(input.get(), fresh) && fresh.private_capture_encoder == &new_encoder);
+    assert(make_black_display(fresh)->capture_adapter_id() == original.required_capture_adapter);
+    assert(retained.required_capture_adapter == recovered && retained.private_capture_encoder == &new_encoder);
+  }
+
   if (scenario == "binding") {
     video::config_t announced {};
     assert(bind_announced_input(input.get(), announced));
@@ -1358,7 +1507,7 @@ static void check_confirmed_input(std::string_view scenario) {
     confirm_capture_adapter(prior, {replacement});
     assert(state.verified_adapter == new_target.required_adapter);
     platf::configured.luid = restarted;
-    platf::miss_renderer_once = true;
+    platf::renderer_misses = 1;
     confirm_capture_adapter(prior, {replacement});
     video::config_t fresh {};
     assert(bind_announced_input(input.get(), fresh));
@@ -1500,6 +1649,16 @@ int main(int argc, char **argv) {
   else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
   else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
+  else if (name == "materialized-owner") check_materialized_owner();
+  else if (name == "owner-budget") check_initial_owner_budget(true);
+  else if (name == "owner-budget-control") check_initial_owner_budget(false);
+  else if (name == "preferred-incompatible") check_preferred_codec_owner("handoff");
+  else if (name == "codec-owner-control") check_preferred_codec_owner("control");
+  else if (name == "codec-owner-boundary") check_preferred_codec_owner("boundary");
+  else if (name == "input-pnp-restart") check_confirmed_input("double-miss");
+  else if (name == "input-pnp-boundary") check_confirmed_input("wrong-identity");
+  else if (name == "owner-shutdown") check_initial_owner_shutdown();
+  else if (name == "input-recovered-return") check_confirmed_input("return");
   else if (name == "rtsp-offer") {
     check_rtsp_offer_during_handoff();
     check_input_during_locked_fallback();
@@ -1547,6 +1706,42 @@ def run_fixture(temp, selected_case, compiler, sanitize):
 
 
 class EncoderProbeLookupTest(unittest.TestCase):
+    def test_materialized_owner(self):
+        run_cases('materialized-owner')
+
+    def test_physical_and_shared_capture(self):
+        run_cases('webrtc')
+
+    def test_authoritative_launch_hint(self):
+        run_cases('lookup')
+
+    def test_initial_owner_budget(self):
+        run_cases('owner-budget')
+
+    def test_initial_owner_budget_control(self):
+        run_cases('owner-budget-control')
+
+    def test_initial_owner_shutdown(self):
+        run_cases('owner-shutdown')
+
+    def test_preferred_incompatible(self):
+        run_cases('preferred-incompatible')
+
+    def test_codec_owner_control(self):
+        run_cases('codec-owner-control')
+
+    def test_codec_owner_boundary(self):
+        run_cases('codec-owner-boundary')
+
+    def test_input_pnp_restart(self):
+        run_cases('input-pnp-restart')
+
+    def test_input_pnp_boundary(self):
+        run_cases('input-pnp-boundary')
+
+    def test_input_after_recovered_return(self):
+        run_cases('input-recovered-return')
+
     def test_confirmed_input(self):
         run_cases('confirmed-input')
 

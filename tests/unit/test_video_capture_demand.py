@@ -106,7 +106,8 @@ def fixture(root):
     observe_frame = block(video, 'void observe_recovery_capture_frame(').replace(
         'return device.m_device_id; }', 'return device.m_device_id; }, recovery_time')
     handoff = '\n'.join(block(video, marker) for marker in (
-        'bool capture_adapter_handoff_pending(', 'void confirm_capture_adapter(')).replace(
+        'bool capture_adapter_handoff_pending(', 'static bool capture_adapter_matches_pnp_id(',
+        'void confirm_capture_adapter(')).replace(
             '> lease)', '> lease = std::nullopt)', 1)
     rtsp_admission = block((root / 'src/rtsp.cpp').read_text(), 'bool launch_session_raise(')
     webrtc_source = (root / 'src/webrtc_stream.cpp').read_text()
@@ -371,6 +372,7 @@ struct display_t {
   int adapter = 0;
   int width = 1920, height = 1080;
   std::uint64_t recovery_capture_instance = 0;
+  std::string verified_capture_adapter_pnp_id;
   bool stable_images;
   bool is_hdr() const { return true; }
   auto alloc_img() const { return std::make_shared<img_t>(); }
@@ -410,7 +412,7 @@ namespace dxgi { using display_base_t = display_t; }
   opened_output = display_name;
   auto display = std::make_shared<display_t>(config);
   display->adapter = std::exchange(next_native_adapter, std::nullopt).value_or(owner->second);
-  return display;
+  return confirm_native_adapter(std::move(display));
 }
 }
 namespace display_device {
@@ -1040,11 +1042,56 @@ void check_managed_inventory(std::string_view scenario = {}) {
   }
 }
 
+void check_recovered_panel_binding(bool returns_to_published_output) {
+  constexpr int amd = 1, nvidia = 2, new_amd = 3;
+  auto &owners = platf::output_owners;
+  for (const bool associated : {true, false}) {
+    run_t run(true);
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = nvidia;
+    owners["panel"] = associated ? nvidia : amd;
+    platf::persistent_ids.clear();
+    probe_cache.verified_adapter = platf::adapter_id_t {0, nvidia};
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    compatible_adapters = {amd, new_amd};
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel" && !probe_cache.recovered_adapter,
+          "A manual panel switch alone does not rebind private Input");
+    owners["panel"] = new_amd;
+    validated_adapter = 0;
+    run.recreate();
+    check(run.disp && run.disp->adapter == new_amd && validated_adapter == new_amd,
+          "The same independent panel reopens on a validated renderer without a persistent ID");
+    check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
+          "A recovered panel replaces only the corresponding private Input binding");
+    if (returns_to_published_output && associated) {
+      display_device::active_devices.erase("panel-device");
+      owners.erase("panel");
+      run.recreate();
+      check(run.disp && platf::opened_output == "requested-output" && run.disp->adapter == nvidia,
+            "Removing the recovered panel returns capture to the published output");
+      check(probe_cache.verified_adapter == platf::adapter_id_t {0, nvidia} &&
+              !probe_cache.recovered_adapter && !probe_cache.recovery_origin,
+            "Confirmed return to the verified renderer retires the private recovery binding");
+      display_device::active_devices["panel-device"] = "panel";
+    }
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    compatible_adapters.clear();
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 2) {
     const std::string_view scenario = argv[1];
     if (scenario == "retained-clone") check_retained_output(true);
     else if (scenario == "retained-panel") check_retained_output(false);
+    else if (scenario == "retained-return") check_recovered_panel_binding(true);
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
     else if (scenario == "clone-boundary") check_retained_output(true, "boundary");
@@ -1950,33 +1997,7 @@ int main(int argc, char **argv) {
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
   }
-  for (const bool associated : {true, false}) {
-    run_t run(true);
-    run.display_names.emplace_back("panel");
-    owners["requested-output"] = nvidia;
-    owners["panel"] = associated ? nvidia : amd;
-    platf::persistent_ids.clear();
-    probe_cache.verified_adapter = platf::adapter_id_t {0, nvidia};
-    probe_cache.recovered_adapter.reset();
-    probe_cache.recovery_origin.reset();
-    compatible_adapters = {amd, new_amd};
-    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
-    run.start();
-    run.switch_display_event->raise(1);
-    run.tick();
-    check(run.disp && platf::opened_output == "panel" && !probe_cache.recovered_adapter,
-          "A manual panel switch alone does not rebind private Input");
-    owners["panel"] = new_amd;
-    validated_adapter = 0;
-    run.recreate();
-    check(run.disp && run.disp->adapter == new_amd && validated_adapter == new_amd,
-          "The same independent panel reopens on a validated renderer without a persistent ID");
-    check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
-          "A recovered panel replaces only the corresponding private Input binding");
-    probe_cache.recovered_adapter.reset();
-    probe_cache.recovery_origin.reset();
-    compatible_adapters.clear();
-  }
+  check_recovered_panel_binding(false);
   for (const std::string_view mode : {"panel", "stable", "changed", "subset-before",
                                       "subset-after", "subset-final", "subset-retained", "subset-persistent"}) {
     const bool cloned = mode != "panel";
@@ -2585,6 +2606,9 @@ class VideoCaptureDemandTest(unittest.TestCase):
 
     def test_retained_panel(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='retained-panel')
+
+    def test_retained_panel_return(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='retained-return')
 
     def test_managed_inventory(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='managed-inventory')

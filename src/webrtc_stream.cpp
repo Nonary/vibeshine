@@ -202,7 +202,8 @@ namespace webrtc_stream {
 #ifdef _WIN32
     platf::adapter_resolution_t select_virtual_capture_adapter(
       const std::string &device_id,
-      const platf::adapter_resolution_t &preferred
+      const platf::adapter_resolution_t &preferred,
+      std::chrono::steady_clock::time_point deadline
     ) {
       if (device_id.empty()) {
         return preferred;
@@ -225,19 +226,25 @@ namespace webrtc_stream {
         if (poll + 1 == max_polls) {
           break;
         }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) {
+          break;
+        }
+        const auto wait = std::min(poll_interval, remaining);
         if (shutdown) {
-          if (shutdown->view(poll_interval)) {
+          if (shutdown->view(wait)) {
             break;
           }
         } else {
-          std::this_thread::sleep_for(poll_interval);
+          std::this_thread::sleep_for(wait);
         }
       }
 
       if (config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
         // The last nonpreferred sample is provisional. Take a fresh
         // observation before publishing a lease or consulting the cache.
-        if (!(shutdown && shutdown->peek())) {
+        if (!(shutdown && shutdown->peek()) && std::chrono::steady_clock::now() < deadline) {
           owner = lookup_owner();
         }
         if (owner) {
@@ -3586,13 +3593,34 @@ namespace webrtc_stream {
             (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
           }
         };
+        std::string materialized_probe_output;
         if (preferred_virtual_adapter && !deferred_virtual_capture) {
-          select_capture_adapter(select_virtual_capture_adapter(
-            launch_session->virtual_display_device_id,
-            preferred_virtual_adapter
-          ));
+          const auto &device_id = launch_session->virtual_display_device_id;
+          auto selected = select_virtual_capture_adapter(device_id, preferred_virtual_adapter, display_startup_deadline);
+          // Materialize a provisional fallback against the exact published
+          // virtual output before committing the lookup key and capture demand.
+          if (automatic_adapter && !device_id.empty() &&
+              !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid) &&
+              config::runtime_output_name_override() == device_id) {
+            if (auto output = display_device::active_display_name_for_device_id(device_id)) {
+              auto owner = platf::resolve_output_adapter(*output);
+              if (owner && display_device::active_display_name_for_device_id(device_id) == output &&
+                  config::runtime_output_name_override() == device_id) {
+                if (owner.pnp_id.empty()) {
+                  if (platf::adapter_luid_equal(*owner.luid, *selected.luid)) {
+                    owner.pnp_id = selected.pnp_id;
+                  } else if (platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid)) {
+                    owner.pnp_id = preferred_virtual_adapter.pnp_id;
+                  }
+                }
+                selected = std::move(owner);
+                materialized_probe_output = std::move(*output);
+              }
+            }
+          }
+          select_capture_adapter(selected);
         }
-        const auto validate_selected_adapter = [&]() -> std::optional<std::string> {
+        const auto validate_selected_adapter = [&](const std::string &probe_output = {}) -> std::optional<std::string> {
           if (video::has_successful_encoder_probe()) {
             BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
             return validate_requested_video_capabilities(options);
@@ -3611,12 +3639,14 @@ namespace webrtc_stream {
             }
           }
 
-          if (video::probe_encoders()) {
+          const auto probe_result = probe_output.empty() ? video::probe_encoders() :
+                                      video::probe_encoders_on_adapter(probe_output, *required_capture_adapter);
+          if (probe_result) {
             return std::string {"Failed to initialize a video encoder on the selected adapter."};
           }
           return validate_requested_video_capabilities(options);
         };
-        auto capability_error = validate_selected_adapter();
+        auto capability_error = validate_selected_adapter(materialized_probe_output);
         if (capability_error && automatic_adapter && pending_adapter_hint &&
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
@@ -3641,14 +3671,12 @@ namespace webrtc_stream {
             // A different owner can be visible while the render preference is
             // taking effect. Require a fresh owner observation even if WGC
             // has previously captured this output on the preferred adapter.
-            // The preferred renderer can itself be incompatible with an
-            // explicit encoder. Continue looking for a compatible owner.
+            // The preferred renderer can lack the requested codec or encoder.
             if (!capability_error || !preferred_virtual_adapter ||
-                (preferred_confirmed && config::video.encoder.empty()) ||
-                (!wait_for_codec_owner && recheck == 3)) {
+                (!wait_for_codec_owner && (preferred_confirmed || recheck == 3))) {
               break;
             }
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
               display_startup_deadline - std::chrono::steady_clock::now());
             if (remaining <= std::chrono::milliseconds::zero()) {
               break;

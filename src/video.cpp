@@ -3034,8 +3034,29 @@ namespace video {
     return true;
   }
 
+  static bool capture_adapter_matches_pnp_id(const platf::display_t &display, const std::string &pnp_id) {
+    if (pnp_id.empty()) {
+      return false;
+    }
+    const auto inconclusive = [](const auto &renderer) {
+      return renderer.status == platf::adapter_resolution_status_e::unknown ||
+             renderer.status == platf::adapter_resolution_status_e::not_found;
+    };
+    auto renderer = platf::resolve_adapter({}, pnp_id);
+    if (!renderer && inconclusive(renderer)) {
+      renderer = platf::resolve_adapter({}, pnp_id);
+    }
+    if (renderer) {
+      return display.capture_adapter_id() == adapter_id_from_luid(*renderer.luid);
+    }
+    // The native open already resolved this PnP ID and checked the actual
+    // renderer. Keep that evidence through a temporary inventory outage.
+    return inconclusive(renderer) && boost::iequals(display.verified_capture_adapter_pnp_id, pnp_id);
+  }
+
   void confirm_capture_adapter(const config_t &config, const platf::display_t &display,
-                               std::optional<platf::adapter_id_t> replaced = std::nullopt) {
+                               std::optional<platf::adapter_id_t> replaced = std::nullopt,
+                               bool returned_to_published_output = false) {
     if (!config.capture_adapter_hint_lease) {
       return;
     }
@@ -3045,23 +3066,18 @@ namespace video {
     }
     // A driver restart changes the LUID. Only carry a completed probe
     // across a native reopen of the same persistent device.
-    bool same_device = false;
-    if (config.required_capture_adapter && config.required_capture_adapter != adapter &&
-        !config.required_capture_adapter_pnp_id.empty()) {
-      auto renderer = platf::resolve_adapter({}, config.required_capture_adapter_pnp_id);
-      if (renderer.status == platf::adapter_resolution_status_e::unknown ||
-          renderer.status == platf::adapter_resolution_status_e::not_found) {
-        renderer = platf::resolve_adapter({}, config.required_capture_adapter_pnp_id);
-      }
-      same_device = renderer && adapter_id_from_luid(*renderer.luid) == adapter;
-    }
+    const bool same_device = config.required_capture_adapter && config.required_capture_adapter != adapter &&
+                             capture_adapter_matches_pnp_id(display, config.required_capture_adapter_pnp_id);
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
       // The producer can retain the original demand through multiple
       // same-device reopens before falling back to explicit validation.
-      if (replaced && (state.recovered_adapter == replaced || state.recovery_origin == replaced ||
-                       state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
+      if (returned_to_published_output && state.verified_adapter == adapter) {
+        state.recovered_adapter.reset();
+        state.recovery_origin.reset();
+      } else if (replaced && (state.recovered_adapter == replaced || state.recovery_origin == replaced ||
+                              state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
         state.recovery_origin = adapter;
         state.recovered_adapter = adapter;
       } else if (same_device && state.recovered_adapter &&
@@ -3794,7 +3810,8 @@ namespace video {
              published_capture_source(output, *device_id) == source;
     };
 
-    const auto validate_opened_adapter = [&](std::optional<platf::adapter_id_t> replaced = std::nullopt) {
+    const auto validate_opened_adapter = [&](std::optional<platf::adapter_id_t> replaced = std::nullopt,
+                                             bool returned_to_published_output = false) {
       if (rebound_startup_adapter) {
         if (!switched_source && !validate_capture_encoder(disp, true)) {
           BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
@@ -3804,7 +3821,7 @@ namespace video {
         producer_config.deferred_virtual_capture = false;
         rebound_startup_adapter = false;
       }
-      confirm_capture_adapter(producer_config, *disp, replaced);
+      confirm_capture_adapter(producer_config, *disp, replaced, returned_to_published_output);
       return true;
     };
 
@@ -4464,6 +4481,24 @@ namespace video {
                 producer_config.required_capture_adapter = adapter_id_from_luid(*switched_adapter.luid);
                 producer_config.required_capture_adapter_pnp_id = switched_adapter.pnp_id;
               }
+              std::optional<config::runtime_output_recovery_t> return_publication;
+              std::optional<display_device::active_display_source_t> return_source;
+              if (!disp && (!switched_source || required_reopen)) {
+                auto &state = encoder_probe_cache_state();
+                bool returning_to_verified_adapter;
+                {
+                  std::lock_guard lock {state.mutex};
+                  returning_to_verified_adapter = state.recovered_adapter && state.verified_adapter &&
+                    state.verified_adapter == producer_config.required_capture_adapter &&
+                    producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease;
+                }
+                if (returning_to_verified_adapter) {
+                  return_publication = config::runtime_output_publication();
+                  if (return_publication) {
+                    return_source = published_capture_source(display_names[display_p], return_publication->device_id);
+                  }
+                }
+              }
 #endif
               if (!disp) {
                 // reset_display() will sleep between retries
@@ -4520,15 +4555,9 @@ namespace video {
                     disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid)) {
                   // Both a single panel and a clone can reopen on the same
                   // persistent renderer under a new LUID after a restart.
-                  if (!switched_adapter.pnp_id.empty()) {
-                    auto renderer = platf::resolve_adapter({}, switched_adapter.pnp_id);
-                    if (renderer.status == platf::adapter_resolution_status_e::unknown ||
-                        renderer.status == platf::adapter_resolution_status_e::not_found) {
-                      renderer = platf::resolve_adapter({}, switched_adapter.pnp_id);
-                    }
-                    if (renderer && disp->capture_adapter_id() == adapter_id_from_luid(*renderer.luid)) {
-                      reopened_renderer = renderer.luid;
-                    }
+                  if (const auto actual = disp->capture_adapter_id();
+                      actual && capture_adapter_matches_pnp_id(*disp, switched_adapter.pnp_id)) {
+                    reopened_renderer = LUID {actual->low_part, actual->high_part};
                   }
                   wrong_output = !reopened_renderer;
                 }
@@ -4549,8 +4578,14 @@ namespace video {
                   clear_manual_display_switch();
                   using_deferred_recovery_fallback = false;
                 }
+                bool returned_to_published_output = false;
+                if (return_source && source_is_current(output, *return_source)) {
+                  const auto current = config::runtime_output_publication();
+                  returned_to_published_output = current && current->lease == return_publication->lease;
+                }
                 // The lock-screen panel borrows a capture adapter until the virtual output is published.
-                if (!opened_deferred_recovery_fallback && !validate_opened_adapter(replaced_panel_adapter)) {
+                if (!opened_deferred_recovery_fallback &&
+                    !validate_opened_adapter(replaced_panel_adapter, returned_to_published_output)) {
                   return;
                 }
                 if (reopened_renderer) {
@@ -8899,6 +8934,17 @@ namespace video {
   int probe_encoders() {
     return probe_encoders_impl(nullptr).value_or(-1);
   }
+
+#ifdef _WIN32
+  int probe_encoders_on_adapter(const std::string &output, const platf::adapter_id_t &adapter) {
+    const probe_target_t target {
+      .display_name = output,
+      .required_adapter = adapter,
+      .adapter_identity = {adapter_cache_identity(adapter), "published-virtual-display-owner", true},
+    };
+    return probe_encoders_impl(nullptr, &target).value_or(-1);
+  }
+#endif
 
   // Linux only declaration
   typedef int (*vaapi_init_avcodec_hardware_input_buffer_fn)(platf::avcodec_encode_device_t *encode_device, AVBufferRef **hw_device_buf);

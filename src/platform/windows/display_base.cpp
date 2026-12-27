@@ -1625,6 +1625,7 @@ namespace platf {
     const std::optional<adapter_id_t> &required_adapter
   ) {
     std::optional<LUID> required_adapter_luid;
+    std::string verified_pnp_id;
     if (required_adapter) {
       required_adapter_luid = LUID {
         .LowPart = required_adapter->low_part,
@@ -1645,6 +1646,7 @@ namespace platf {
         const auto adapter = resolve_adapter({}, config.required_capture_adapter_pnp_id);
         if (adapter) {
           required_adapter_luid = adapter.luid;
+          verified_pnp_id = config.required_capture_adapter_pnp_id;
         } else {
           if (!config::video.adapter_pnp_id.empty() || adapter.status != adapter_resolution_status_e::unknown) {
             return nullptr;
@@ -1666,6 +1668,13 @@ namespace platf {
       }
     }
 
+    const auto confirm_native_adapter = [&](std::shared_ptr<display_t> display) {
+      if (display && !verified_pnp_id.empty() &&
+          display->capture_adapter_id() == adapter_id_t {required_adapter_luid->HighPart, required_adapter_luid->LowPart}) {
+        display->verified_capture_adapter_pnp_id = std::move(verified_pnp_id);
+      }
+      return display;
+    };
     const auto &capture_mode = config::video.capture;
     const bool user_requested_ddx = capture_mode == "ddx";
     const bool default_to_wgc = dxgi::should_use_wgc_default();
@@ -1689,7 +1698,7 @@ namespace platf {
         if (frame_push_display->init(config, display_name, required_adapter_luid) == 0) {
           frame_push_selection = frame_push::policy::select(true, true, true, true, true);
           BOOST_LOG(info) << "capture=idd-push initialized the live frame-push session.";
-          return frame_push_display;
+          return confirm_native_adapter(std::move(frame_push_display));
         }
       }
 #else
@@ -1709,25 +1718,25 @@ namespace platf {
       if (prefer_wgc_backend) {
         auto disp = dxgi::display_wgc_ipc_vram_t::create(config, display_name, required_adapter_luid);
         if (disp || wgc_requested || frame_push_wgc_fallback) {
-          return disp;
+          return confirm_native_adapter(std::move(disp));
         }
       }
 
       auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
       if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+        return confirm_native_adapter(std::move(disp));
       }
     } else if (hwdevice_type == mem_type_e::system) {
       if (prefer_wgc_backend) {
         auto disp = dxgi::display_wgc_ipc_ram_t::create(config, display_name, required_adapter_luid);
         if (disp || wgc_requested || frame_push_wgc_fallback) {
-          return disp;
+          return confirm_native_adapter(std::move(disp));
         }
       }
 
       auto disp = std::make_shared<dxgi::display_ddup_ram_t>();
       if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+        return confirm_native_adapter(std::move(disp));
       }
     }
 
