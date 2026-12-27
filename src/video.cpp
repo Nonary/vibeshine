@@ -4512,7 +4512,12 @@ namespace video {
                 if (returning_to_verified_adapter) {
                   return_publication = config::runtime_output_publication();
                   if (return_publication) {
-                    return_source = published_capture_source(display_names[display_p], return_publication->device_id);
+                    const auto &output = display_names[display_p];
+                    return_source = display_device::active_display_source_for_display_name(output);
+                    if (return_source && !source_matches_publication(return_source, output, return_publication->device_id)) {
+                      return_source.reset();
+                      return_publication.reset();
+                    }
                   }
                 }
               }
@@ -4596,9 +4601,16 @@ namespace video {
                   using_deferred_recovery_fallback = false;
                 }
                 bool returned_to_published_output = false;
+                // CCD can recover while the native output is opening.
+                // Corroborate a missing pre-open snapshot after the open,
+                // but never replace conflicting evidence from before it.
+                if (return_publication && !return_source) {
+                  return_source = published_capture_source(output, return_publication->device_id);
+                }
                 if (return_source && source_is_current(output, *return_source)) {
                   const auto current = config::runtime_output_publication();
-                  returned_to_published_output = current && current->lease == return_publication->lease;
+                  returned_to_published_output = current && current->lease == return_publication->lease &&
+                                                 current->device_id == return_publication->device_id;
                 }
                 // The lock-screen panel borrows a capture adapter until the virtual output is published.
                 if (!opened_deferred_recovery_fallback &&

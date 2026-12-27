@@ -55,6 +55,7 @@ prefix = r'''
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <vector>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -194,9 +195,14 @@ inline bool output_is_active(const std::string &) {
   if (!skip_recovery) ++recovery_queries;
   return active;
 }
-inline int name_queries, inconclusive_name;
+inline int name_queries, inconclusive_name, missing_snapshots;
+struct source_t { std::vector<std::string> device_ids; };
+inline std::optional<source_t> active_display_source_for_display_name(const std::string &name) {
+  if (missing_snapshots == 200 && name_queries < 6) return source_t {{"another-device"}};
+  return source_t {{name}};
+}
 inline std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
-  if (++name_queries == inconclusive_name) return std::nullopt;
+  if (++name_queries == inconclusive_name || name_queries <= missing_snapshots) return std::nullopt;
   return active && id == "virtual-output" ? std::optional {id} : std::nullopt;
 }
 }
@@ -1003,9 +1009,10 @@ static void check_late_av1() {
 static void check_materialized_owner() {
   using namespace video;
   for (const bool warm : {false, true}) {
-    for (const int last_amd : {10, 11, 12}) for (int outage : {0, 1, 2}) {
+    for (const int last_amd : {10, 11, 12}) for (int outage : {0, 1, 2, 3, 200}) {
       display_device::name_queries = 0;
       display_device::inconclusive_name = outage;
+      display_device::missing_snapshots = outage > 2 ? outage : 0;
       hybrid_setup(false);
       create_virtual_display = true;
       if (warm) cache_gpu(nvidia);
@@ -1025,6 +1032,7 @@ static void check_materialized_owner() {
 }
 
 static void check_superseded_mapping() {
+  display_device::missing_snapshots = 0;
   using namespace video;
   hybrid_setup(false);
   create_virtual_display = true;
@@ -1052,6 +1060,12 @@ static void check_disabled_request() {
     (av1 ? state.advertised_capabilities.av1_mode : state.advertised_capabilities.hevc_mode) = 1;
     const auto error = web_start({av1 ? "av1" : "hevc", false}, false);
     assert(error && !video_worker && mail::adapter_waits == 0 && probes == 0);
+    (av1 ? config::video.av1_mode : config::video.hevc_mode) = 2;
+    cache_gpu(nvidia);
+    (av1 ? state.advertised_capabilities.av1_mode : state.advertised_capabilities.hevc_mode) = 2;
+    assert(web_start({av1 ? "av1" : "hevc", true}, false) && !video_worker && !mail::adapter_waits && !probes);
+    assert(!web_start({av1 ? "av1" : "hevc", false}, false));
+    finish_video();
   }
 }
 

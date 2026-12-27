@@ -3610,23 +3610,64 @@ namespace webrtc_stream {
               !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid) &&
               config::runtime_output_name_override() == device_id) {
             const auto shutdown = mail::process_shutdown_event();
-            for (int attempt = 0; attempt < 3; ++attempt) {
+            const auto provisional = selected;
+            const auto published_name = [&]() -> std::optional<std::string> {
+              if (auto exact = display_device::active_display_name_for_device_id(device_id); exact && !exact->empty()) {
+                return exact;
+              }
+              // A CCD snapshot can be unavailable while the ordinary
+              // probe's active display mapping is already usable.
+              auto mapped = display_device::map_output_name(device_id);
+              if (!mapped.empty() && display_device::output_is_active(mapped)) {
+                // map_output_name also accepts friendly names. Confirm
+                // the exact published UUID through reverse membership.
+                if (const auto source = display_device::active_display_source_for_display_name(mapped)) {
+                  for (const auto &member : source->device_ids) {
+                    if (boost::iequals(member, device_id)) {
+                      return mapped;
+                    }
+                  }
+                }
+              }
+              return std::nullopt;
+            };
+            for (int attempt = 0; ; ++attempt) {
               if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_startup_deadline) {
                 break;
               }
+              if (attempt) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  display_startup_deadline - std::chrono::steady_clock::now());
+                const auto wait = std::min(std::chrono::milliseconds {50}, remaining);
+                if (wait <= std::chrono::milliseconds::zero() || (shutdown && shutdown->view(wait))) {
+                  break;
+                }
+                if (!shutdown) {
+                  std::this_thread::sleep_for(wait);
+                }
+                if (std::chrono::steady_clock::now() >= display_startup_deadline) {
+                  break;
+                }
+              }
+              // Do not make the provisional fallback authoritative if
+              // both inventories remain inconclusive. In that case keep
+              // the requested renderer as the probe expectation.
+              if (!attempt) {
+                selected = preferred_virtual_adapter;
+              }
               // Re-read the whole mapping after a transient CCD or DXGI
               // failure. Never pair a previous owner with a reassigned name.
-              auto output = display_device::active_display_name_for_device_id(device_id);
-              if (!output || output->empty()) {
+              auto output = published_name();
+              if (!output) {
                 continue;
               }
               auto owner = platf::resolve_output_adapter(*output);
-              if (!owner || display_device::active_display_name_for_device_id(device_id) != output) {
+              if (!owner || published_name() != output) {
                 continue;
               }
               if (owner.pnp_id.empty()) {
-                if (platf::adapter_luid_equal(*owner.luid, *selected.luid)) {
-                  owner.pnp_id = selected.pnp_id;
+                if (platf::adapter_luid_equal(*owner.luid, *provisional.luid)) {
+                  owner.pnp_id = provisional.pnp_id;
                 } else if (platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid)) {
                   owner.pnp_id = preferred_virtual_adapter.pnp_id;
                 }
@@ -3670,7 +3711,12 @@ namespace webrtc_stream {
           return validate_requested_video_capabilities(options);
         };
         auto capability_error = validate_selected_adapter(materialized_probe_output);
-        if (capability_error && automatic_adapter && pending_adapter_hint &&
+        const auto hdr_policy = config::video.dd.hdr_request_override;
+        const bool hdr_requested = hdr_policy == config::video_t::dd_t::hdr_request_override_e::force_on ||
+          (hdr_policy != config::video_t::dd_t::hdr_request_override_e::force_off && options.hdr.value_or(false));
+        const bool hdr_allowed = (options.codec == "hevc"sv && config::video.hevc_mode != 2) ||
+                                 (options.codec == "av1"sv && config::video.av1_mode != 2);
+        if (capability_error && (!hdr_requested || hdr_allowed) && automatic_adapter && pending_adapter_hint &&
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);

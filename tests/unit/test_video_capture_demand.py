@@ -1070,7 +1070,9 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
           "A recovered panel replaces only the corresponding private Input binding");
     if (returns_to_published_output && associated) {
-      if (shortcut) {
+      if (shortcut == 3) {
+        display_device::empty_reverse_lookups = 2;
+      } else if (shortcut) {
         compatible_adapters.insert(nvidia);
         run.switch_display_event->raise(0);
         if (shortcut == 2) run.tick();
@@ -1097,7 +1099,7 @@ int main(int argc, char **argv) {
     if (scenario == "retained-clone") check_retained_output(true);
     else if (scenario == "retained-panel") check_retained_output(false);
     else if (scenario == "retained-return") {
-      for (int shortcut : {0, 1, 2}) check_recovered_panel_binding(true, shortcut);
+      for (int shortcut : {0, 1, 2, 3}) check_recovered_panel_binding(true, shortcut);
     }
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
