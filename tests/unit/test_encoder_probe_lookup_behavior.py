@@ -1102,10 +1102,10 @@ static void check_initial_owner_budget(bool boundary) {
 
 static void check_owner_at_deadline() {
   using namespace video;
-  for (bool warm : {false, true}) for (auto remaining : {0ms, 75ms, 525ms}) {
+  for (bool warm : {false, true}) for (auto remaining : {0ms, 75ms, 500ms, 525ms, 550ms, 551ms}) {
     hybrid_setup(false);
     create_virtual_display = true;
-    const bool explicit_amf = remaining == 525ms;
+    const bool explicit_amf = remaining >= 500ms;
     mail::display_apply_elapsed = display_helper_integration::kStreamStartApplyVerificationTimeout - remaining;
     if (explicit_amf) {
       config::video.encoder = "amdvce_ffmpeg";
@@ -1116,7 +1116,9 @@ static void check_owner_at_deadline() {
     int reads = 0;
     platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
       ++reads;
-      if (explicit_amf && reads == 13) return {};
+      if (remaining == 500ms && reads == 11) return {};
+      if (remaining == 551ms && reads == 13) return {};
+      if ((remaining == 525ms || remaining == 550ms) && reads >= 11 && reads <= 13) return {};
       return {explicit_amf || reads <= (remaining == 0ms ? 1 : 3) ? amd : nvidia};
     };
     assert(!web_start({"h264", false}, false));

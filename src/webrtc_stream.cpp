@@ -219,9 +219,13 @@ namespace webrtc_stream {
       };
       platf::adapter_resolution_t owner;
       for (int poll = 0; poll < max_polls; ++poll) {
-        owner = lookup_owner();
-        if (owner && platf::adapter_luid_equal(*owner.luid, *preferred.luid)) {
-          return owner.pnp_id.empty() ? preferred : owner;
+        // A missing sample is not a handoff. Keep any positive evidence
+        // provisional until the caller rechecks the exact publication.
+        if (auto sample = lookup_owner()) {
+          if (platf::adapter_luid_equal(*sample.luid, *preferred.luid)) {
+            return sample.pnp_id.empty() ? preferred : sample;
+          }
+          owner = std::move(sample);
         }
         if (poll + 1 == max_polls) {
           break;
@@ -244,8 +248,13 @@ namespace webrtc_stream {
       if (config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
         // The last nonpreferred sample is provisional. Take a fresh
         // observation before publishing a lease or consulting the cache.
-        if (!(shutdown && shutdown->peek()) && std::chrono::steady_clock::now() < deadline) {
-          owner = lookup_owner();
+        if (shutdown && shutdown->peek()) {
+          return preferred;
+        }
+        if (std::chrono::steady_clock::now() < deadline) {
+          if (auto sample = lookup_owner()) {
+            owner = std::move(sample);
+          }
         }
         if (owner) {
           BOOST_LOG(info) << "WebRTC: validating the virtual output's current capture adapter.";

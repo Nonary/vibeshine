@@ -3542,7 +3542,7 @@ namespace video {
       });
     };
 
-    const auto source_matches_publication = [&](
+    const auto source_matches_publication = [source_has_device](
       const std::optional<display_device::active_display_source_t> &source,
       const std::string &output,
       const std::string &published
@@ -3644,7 +3644,7 @@ namespace video {
       });
     };
 
-    const auto corroborate_source = [&](const std::string &output, std::optional<display_device::active_display_source_t> &source,
+    const auto corroborate_source = [source_is_current](const std::string &output, std::optional<display_device::active_display_source_t> &source,
                                         bool verify_after_open = false) {
       // With no saved membership, corroborate new selections. Only accept
       // an enlarged snapshot if it has the same source and contains every
@@ -4642,11 +4642,24 @@ namespace video {
                 // Corroborate a missing pre-open snapshot after the open,
                 // but never replace conflicting evidence from before it.
                 if (return_publication && !return_source) {
-                  return_source = published_capture_source(output, return_publication->device_id);
+                  return_source = display_device::active_display_source_for_display_name(output);
+                  if (return_source && (!corroborate_source(output, return_source, true) ||
+                                        !source_matches_publication(return_source, output, return_publication->device_id))) {
+                    return_publication.reset();
+                  }
                 }
-                const auto confirm_return = [output, return_source, return_publication] {
-                  if (!return_source || !return_publication ||
-                      display_device::active_display_source_for_display_name(output, &return_source->device_ids) != return_source) {
+                const auto confirm_return = [output, return_source, return_publication, source_matches_publication, corroborate_source] {
+                  // If CCD was unavailable on both sides of the open, require
+                  // two matching snapshots under the original publication.
+                  auto expected = return_source;
+                  if (!expected) {
+                    expected = display_device::active_display_source_for_display_name(output);
+                    if (!expected || !corroborate_source(output, expected)) {
+                      return false;
+                    }
+                  }
+                  if (!return_publication || !source_matches_publication(expected, output, return_publication->device_id) ||
+                      display_device::active_display_source_for_display_name(output, &expected->device_ids) != expected) {
                     return false;
                   }
                   const auto current = config::runtime_output_publication();
@@ -4656,7 +4669,7 @@ namespace video {
                 // A complete CCD query can be transiently unavailable.
                 // Keep a deferred check for a later Input ANNOUNCE if
                 // neither immediate observation can confirm the return.
-                if (return_source) {
+                if (return_publication) {
                   for (int attempt = 0; attempt < 2 && !returned_to_published_output; ++attempt) {
                     returned_to_published_output = confirm_return();
                   }
@@ -4666,7 +4679,7 @@ namespace video {
                     !validate_opened_adapter(replaced_panel_adapter, returned_to_published_output)) {
                   return;
                 }
-                if (!opened_deferred_recovery_fallback && return_source && !returned_to_published_output) {
+                if (!opened_deferred_recovery_fallback && return_publication && !returned_to_published_output) {
                   auto &state = encoder_probe_cache_state();
                   std::lock_guard lock {state.mutex};
                   if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease &&
