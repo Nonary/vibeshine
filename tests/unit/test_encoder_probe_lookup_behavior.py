@@ -1055,6 +1055,12 @@ static void check_disabled_request() {
     hybrid_setup(false);
     create_virtual_display = true;
     platf::mapped.luid = nvidia;
+    config::video.encoder = "software";
+    cache_gpu(nvidia);
+    assert(web_start({av1 ? "av1" : "hevc", false}, false) && !video_worker && !mail::adapter_waits && !probes);
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    config::video.encoder.clear();
     (av1 ? config::video.av1_mode : config::video.hevc_mode) = 1;
     cache_gpu(nvidia);
     (av1 ? state.advertised_capabilities.av1_mode : state.advertised_capabilities.hevc_mode) = 1;
@@ -1091,6 +1097,32 @@ static void check_initial_owner_budget(bool boundary) {
     assert(!web_start({"h264", false}, false));
     finish_video();
     assert(mail::adapter_waits == 0 && probes == 0 && capture_adapter == adapter_id_from_luid(nvidia));
+  }
+}
+
+static void check_owner_at_deadline() {
+  using namespace video;
+  for (bool warm : {false, true}) for (auto remaining : {0ms, 75ms, 525ms}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    const bool explicit_amf = remaining == 525ms;
+    mail::display_apply_elapsed = display_helper_integration::kStreamStartApplyVerificationTimeout - remaining;
+    if (explicit_amf) {
+      config::video.encoder = "amdvce_ffmpeg";
+      platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {amd, "virtual-output"};
+    }
+    const auto expected = explicit_amf ? amd : nvidia;
+    if (warm) cache_gpu(expected);
+    int reads = 0;
+    platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
+      ++reads;
+      if (explicit_amf && reads == 13) return {};
+      return {explicit_amf || reads <= (remaining == 0ms ? 1 : 3) ? amd : nvidia};
+    };
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(capture_adapter == adapter_id_from_luid(expected) && probes == (warm ? 0 : 1));
+    assert(mail::adapter_clock.time_since_epoch() <= display_helper_integration::kStreamStartApplyVerificationTimeout);
   }
 }
 
@@ -1516,7 +1548,7 @@ static void check_confirmed_input(std::string_view scenario) {
     }
   }
 
-  if (scenario == "return") {
+  if (scenario == "return" || scenario == "deferred-return") {
     const capture_config_t original {.required_capture_adapter = new_target.required_adapter,
                                      .capture_adapter_hint_lease = lease};
     const auto recovered = adapter_id_from_luid({123458, 0});
@@ -1525,8 +1557,14 @@ static void check_confirmed_input(std::string_view scenario) {
     video::config_t retained {};
     assert(bind_announced_input(input.get(), retained) && retained.required_capture_adapter == recovered);
     replacement_supported = false;  // The recovered renderer has disappeared.
-    confirm_capture_adapter(original, {original.required_capture_adapter}, std::nullopt, true);
     video::config_t fresh {};
+    if (scenario == "return") {
+      confirm_capture_adapter(original, {original.required_capture_adapter}, std::nullopt, true);
+    } else {
+      state.pending_return = std::make_shared<const std::function<bool()>>([] { return false; });
+      assert(!bind_announced_input(input.get(), fresh));
+      state.pending_return = std::make_shared<const std::function<bool()>>([] { return true; });
+    }
     assert(bind_announced_input(input.get(), fresh) && fresh.private_capture_encoder == &new_encoder);
     assert(make_black_display(fresh)->capture_adapter_id() == original.required_capture_adapter);
     assert(retained.required_capture_adapter == recovered && retained.private_capture_encoder == &new_encoder);
@@ -1704,7 +1742,7 @@ int main(int argc, char **argv) {
   else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
   else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
-  else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); }
+  else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); check_owner_at_deadline(); }
   else if (name == "owner-budget") check_initial_owner_budget(true);
   else if (name == "owner-budget-control") check_initial_owner_budget(false);
   else if (name == "preferred-incompatible") check_preferred_codec_owner("handoff");
@@ -1713,7 +1751,10 @@ int main(int argc, char **argv) {
   else if (name == "input-pnp-restart") check_confirmed_input("double-miss");
   else if (name == "input-pnp-boundary") check_confirmed_input("wrong-identity");
   else if (name == "owner-shutdown") check_initial_owner_shutdown();
-  else if (name == "input-recovered-return") check_confirmed_input("return");
+  else if (name == "input-recovered-return") {
+    check_confirmed_input("return");
+    check_confirmed_input("deferred-return");
+  }
   else if (name == "rtsp-offer") {
     check_rtsp_offer_during_handoff();
     check_input_during_locked_fallback();

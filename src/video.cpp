@@ -445,6 +445,7 @@ namespace video {
       // A live replacement is proven only for its current stream format.
       std::optional<platf::adapter_id_t> recovered_adapter;
       std::optional<platf::adapter_id_t> recovery_origin;
+      std::shared_ptr<const std::function<bool()>> pending_return;
 #ifdef _WIN32
       std::optional<LUID> pending_virtual_display_adapter_hint;
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
@@ -888,6 +889,7 @@ namespace video {
       state.original_probe_adapter = state.verified_adapter;
       state.recovered_adapter.reset();
       state.recovery_origin.reset();
+      state.pending_return.reset();
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -2940,6 +2942,22 @@ namespace video {
     // Freeze the effective implementation, including an eligible
     // automatic AMF retry, before testing the private producer.
     encoder = &capture_consumer_encoder(*encoder, false);
+    if (state.recovered_adapter && state.pending_return) {
+      // Inventory may have recovered since the native open. Query it
+      // outside the cache lock and discard superseded confirmations.
+      const auto check = state.pending_return;
+      lock.unlock();
+      const bool returned = (*check)();
+      lock.lock();
+      if (check != state.pending_return) {
+        return false;
+      }
+      if (returned) {
+        state.recovered_adapter.reset();
+        state.recovery_origin.reset();
+        state.pending_return.reset();
+      }
+    }
     if (state.recovered_adapter) {
       // A compatible live reopen is not a full probe. Test the private
       // producer on its exact replacement without advertising new modes.
@@ -2984,6 +3002,7 @@ namespace video {
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
     state.recovered_adapter.reset();
     state.recovery_origin.reset();
+    state.pending_return.reset();
     state.pending_virtual_display_adapter_hint = adapter_luid;
     state.pending_virtual_display_adapter_hint_lease = lease;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3024,6 +3043,7 @@ namespace video {
     }
     state.recovered_adapter.reset();
     state.recovery_origin.reset();
+    state.pending_return.reset();
     state.pending_virtual_display_adapter_hint.reset();
     state.pending_virtual_display_adapter_hint_lease = 0;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3071,6 +3091,7 @@ namespace video {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
+      state.pending_return.reset();
       // The producer can retain the original demand through multiple
       // same-device reopens before falling back to explicit validation.
       if (returned_to_published_output && state.verified_adapter == adapter) {
@@ -3623,6 +3644,28 @@ namespace video {
       });
     };
 
+    const auto corroborate_source = [&](const std::string &output, std::optional<display_device::active_display_source_t> &source,
+                                        bool verify_after_open = false) {
+      // With no saved membership, corroborate new selections. Only accept
+      // an enlarged snapshot if it has the same source and contains every
+      // initial member. A subsequent comparison uses the complete set.
+      const auto next = display_device::active_display_source_for_display_name(output);
+      if (!next) {
+        // A return must still match this source after native open.
+        return verify_after_open;
+      }
+      if (source->adapter_high_part != next->adapter_high_part ||
+          source->adapter_low_part != next->adapter_low_part || source->source_id != next->source_id) {
+        return false;
+      }
+      if (std::ranges::includes(next->device_ids, source->device_ids)) {
+        source = next;
+      } else if (!std::ranges::includes(source->device_ids, next->device_ids) || !source_is_current(output, *source)) {
+        return false;
+      }
+      return true;
+    };
+
     // Startup and reinitialization both reach this path with no live producer.
     const auto try_hardware_display_switch = [&](
       const std::string &output,
@@ -3642,20 +3685,8 @@ namespace video {
         if (source != deferred_source) {
           return false;
         }
-      } else if (!expected_device_id) {
-        // With no saved membership, corroborate new selections. Only accept
-        // an enlarged snapshot if it has the same source and contains every
-        // initial member. A subsequent comparison uses the complete set.
-        const auto next = display_device::active_display_source_for_display_name(output);
-        if (!next || source->adapter_high_part != next->adapter_high_part ||
-            source->adapter_low_part != next->adapter_low_part || source->source_id != next->source_id) {
-          return false;
-        }
-        if (std::ranges::includes(next->device_ids, source->device_ids)) {
-          source = next;
-        } else if (!std::ranges::includes(source->device_ids, next->device_ids) || !source_is_current(output, *source)) {
-          return false;
-        }
+      } else if (!expected_device_id && !corroborate_source(output, source)) {
+        return false;
       }
       auto owner = platf::resolve_output_adapter(output);
       if (owner.status == platf::adapter_resolution_status_e::unknown ||
@@ -3729,18 +3760,23 @@ namespace video {
       // A pending shortcut can complete the return before the ordinary
       // reopen path runs. Retire only a recovery of this probe, on its
       // original verified renderer and still-published display source.
-      if (!expected_device_id && !expected_source && publication &&
-          source_matches_publication(source, output, publication->device_id)) {
+      const bool manual_return = !expected_device_id && !expected_source && publication &&
+                                 source_matches_publication(source, output, publication->device_id);
+      if (manual_return) {
         const auto current = config::runtime_output_publication();
         if (!current || current->lease != publication->lease || current->device_id != publication->device_id) {
           return false;
         }
+      }
+      {
         auto &state = encoder_probe_cache_state();
         std::lock_guard lock {state.mutex};
-        if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease &&
-            state.verified_adapter == adapter && state.recovered_adapter) {
-          state.recovered_adapter.reset();
-          state.recovery_origin.reset();
+        if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease) {
+          state.pending_return.reset();
+          if (manual_return && state.verified_adapter == adapter && state.recovered_adapter) {
+            state.recovered_adapter.reset();
+            state.recovery_origin.reset();
+          }
         }
       }
       switched_source = std::move(source);
@@ -4514,7 +4550,8 @@ namespace video {
                   if (return_publication) {
                     const auto &output = display_names[display_p];
                     return_source = display_device::active_display_source_for_display_name(output);
-                    if (return_source && !source_matches_publication(return_source, output, return_publication->device_id)) {
+                    if (return_source && (!corroborate_source(output, return_source, true) ||
+                                          !source_matches_publication(return_source, output, return_publication->device_id))) {
                       return_source.reset();
                       return_publication.reset();
                     }
@@ -4607,15 +4644,35 @@ namespace video {
                 if (return_publication && !return_source) {
                   return_source = published_capture_source(output, return_publication->device_id);
                 }
-                if (return_source && source_is_current(output, *return_source)) {
+                const auto confirm_return = [output, return_source, return_publication] {
+                  if (!return_source || !return_publication ||
+                      display_device::active_display_source_for_display_name(output, &return_source->device_ids) != return_source) {
+                    return false;
+                  }
                   const auto current = config::runtime_output_publication();
-                  returned_to_published_output = current && current->lease == return_publication->lease &&
-                                                 current->device_id == return_publication->device_id;
+                  return current && current->lease == return_publication->lease &&
+                         current->device_id == return_publication->device_id;
+                };
+                // A complete CCD query can be transiently unavailable.
+                // Keep a deferred check for a later Input ANNOUNCE if
+                // neither immediate observation can confirm the return.
+                if (return_source) {
+                  for (int attempt = 0; attempt < 2 && !returned_to_published_output; ++attempt) {
+                    returned_to_published_output = confirm_return();
+                  }
                 }
                 // The lock-screen panel borrows a capture adapter until the virtual output is published.
                 if (!opened_deferred_recovery_fallback &&
                     !validate_opened_adapter(replaced_panel_adapter, returned_to_published_output)) {
                   return;
+                }
+                if (!opened_deferred_recovery_fallback && return_source && !returned_to_published_output) {
+                  auto &state = encoder_probe_cache_state();
+                  std::lock_guard lock {state.mutex};
+                  if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease &&
+                      state.recovered_adapter && state.verified_adapter && state.verified_adapter == disp->capture_adapter_id()) {
+                    state.pending_return = std::make_shared<const std::function<bool()>>(confirm_return);
+                  }
                 }
                 if (reopened_renderer) {
                   producer_config.required_capture_adapter = adapter_id_from_luid(*reopened_renderer);

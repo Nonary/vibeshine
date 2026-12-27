@@ -3632,10 +3632,13 @@ namespace webrtc_stream {
               return std::nullopt;
             };
             for (int attempt = 0; ; ++attempt) {
-              if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_startup_deadline) {
+              // Materialization replaces the ordinary probe lookup. It
+              // must still sample the current owner when APPLY has spent
+              // the wait budget. Retry a missing response once immediately.
+              if (shutdown && shutdown->peek()) {
                 break;
               }
-              if (attempt) {
+              if (attempt > 1) {
                 const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                   display_startup_deadline - std::chrono::steady_clock::now());
                 const auto wait = std::min(std::chrono::milliseconds {50}, remaining);
@@ -3644,9 +3647,6 @@ namespace webrtc_stream {
                 }
                 if (!shutdown) {
                   std::this_thread::sleep_for(wait);
-                }
-                if (std::chrono::steady_clock::now() >= display_startup_deadline) {
-                  break;
                 }
               }
               // Do not make the provisional fallback authoritative if
@@ -3716,7 +3716,13 @@ namespace webrtc_stream {
           (hdr_policy != config::video_t::dd_t::hdr_request_override_e::force_off && options.hdr.value_or(false));
         const bool hdr_allowed = (options.codec == "hevc"sv && config::video.hevc_mode != 2) ||
                                  (options.codec == "av1"sv && config::video.av1_mode != 2);
-        if (capability_error && (!hdr_requested || hdr_allowed) && automatic_adapter && pending_adapter_hint &&
+        // Automatic codec probing on the software encoder is H.264 only.
+        // Explicitly enabled software codecs still need normal validation.
+        const bool automatic_software_codec = config::video.encoder == "software" &&
+          ((options.codec == "av1"sv && config::video.av1_mode == 0) ||
+           (options.codec == "hevc"sv && config::video.hevc_mode == 0));
+        if (capability_error && !automatic_software_codec && (!hdr_requested || hdr_allowed) &&
+            automatic_adapter && pending_adapter_hint &&
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);

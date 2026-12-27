@@ -80,7 +80,7 @@ def fixture(root):
                for name in ('clear_manual_display_switch', 'matches_device_id', 'source_has_device', 'source_matches_publication',
                             'is_independent_source', 'source_is_current', 'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
                             'recovery_is_published', 'take_display_recovery_request',
-                            'validate_capture_encoder', 'try_hardware_display_switch', 'published_capture_source', 'startup_capture_source',
+                            'validate_capture_encoder', 'corroborate_source', 'try_hardware_display_switch', 'published_capture_source', 'startup_capture_source',
                             'revalidate_startup_adapter', 'startup_open_is_current', 'validate_opened_adapter',
                             'recover_virtual_adapter', 'open_deferred_recovery_fallback', 'apply_pending_display_switch')
                if f'const auto {name} = ' in capture}
@@ -630,6 +630,7 @@ struct {
   std::mutex mutex;
   std::optional<LUID> pending_virtual_display_adapter_hint;
   std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter, recovery_origin;
+  std::shared_ptr<const std::function<bool()>> pending_return;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
   bool capture_adapter_handoff_pending = true;
 } probe_cache;
@@ -1070,7 +1071,13 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
     check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
           "A recovered panel replaces only the corresponding private Input binding");
     if (returns_to_published_output && associated) {
-      if (shortcut == 3) {
+      if (shortcut >= 6) {
+        display_device::active_devices["clone-target"] = "requested-output";
+        display_device::omitted_ccd_path = shortcut == 6 ? "virtual-device" : "clone-target";
+        display_device::ccd_omissions = 1;
+      } else if (shortcut >= 4) {
+        platf::before_matching_native_open = [shortcut] { display_device::empty_reverse_lookups = shortcut == 4 ? 2 : 4; };
+      } else if (shortcut == 3) {
         display_device::empty_reverse_lookups = 2;
       } else if (shortcut) {
         compatible_adapters.insert(nvidia);
@@ -1082,9 +1089,17 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
       run.recreate();
       check(run.disp && platf::opened_output == "requested-output" && run.disp->adapter == nvidia,
             "Removing the recovered panel returns capture to the published output");
-      check(probe_cache.verified_adapter == platf::adapter_id_t {0, nvidia} &&
-              !probe_cache.recovered_adapter && !probe_cache.recovery_origin,
-            "Confirmed return to the verified renderer retires the private recovery binding");
+      if (shortcut == 5) {
+        check(probe_cache.pending_return && probe_cache.recovered_adapter && (*probe_cache.pending_return)(),
+              "When CCD recovers, fresh input can verify the same source and lease");
+        probe_cache.pending_return.reset();
+      } else {
+        check(probe_cache.verified_adapter == platf::adapter_id_t {0, nvidia} &&
+                !probe_cache.recovered_adapter && !probe_cache.recovery_origin,
+              "Confirmed return to the verified renderer retires the private recovery binding");
+      }
+      display_device::active_devices.erase("clone-target");
+      display_device::omitted_ccd_path = {};
       display_device::active_devices["panel-device"] = "panel";
     }
     probe_cache.recovered_adapter.reset();
@@ -1099,7 +1114,7 @@ int main(int argc, char **argv) {
     if (scenario == "retained-clone") check_retained_output(true);
     else if (scenario == "retained-panel") check_retained_output(false);
     else if (scenario == "retained-return") {
-      for (int shortcut : {0, 1, 2, 3}) check_recovered_panel_binding(true, shortcut);
+      for (int shortcut : {0, 1, 2, 3, 4, 5, 6, 7}) check_recovered_panel_binding(true, shortcut);
     }
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
