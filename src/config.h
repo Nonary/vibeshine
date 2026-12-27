@@ -593,11 +593,13 @@ namespace config {
 #ifdef _WIN32
   bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease);
   bool runtime_output_matches_deferred_source(const std::string &output_name, const display_device::active_display_source_t &source);
+  std::optional<display_device::active_display_source_t> runtime_output_deferred_source(const std::string &output_name);
 
   struct runtime_output_recovery_t {
     runtime_output_override_lease_t lease;
     std::string device_id;
   };
+  std::optional<runtime_output_recovery_t> runtime_output_publication();
   void request_runtime_output_recovery(runtime_output_override_lease_t lease);
   std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease();
   std::optional<runtime_output_recovery_t> published_runtime_output_recovery();

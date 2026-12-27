@@ -3617,7 +3617,10 @@ namespace webrtc_stream {
             !launch_session->virtual_display_device_id.empty()) {
           const auto shutdown = mail::process_shutdown_event();
           constexpr auto recheck_interval = std::chrono::milliseconds(50);
-          constexpr int max_rechecks = 4;
+          // AV1 may be unavailable on the temporary owner. Give its render
+          // adapter up to one second to become observable before rejecting it.
+          constexpr auto av1_recheck_budget = std::chrono::seconds(1);
+          const int max_rechecks = options.codec == "av1"sv ? av1_recheck_budget / recheck_interval + 1 : 4;
           for (int recheck = 0; capability_error && recheck < max_rechecks; ++recheck) {
             if (shutdown && shutdown->peek()) {
               break;

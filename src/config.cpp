@@ -3243,6 +3243,19 @@ namespace config {
     return g_runtime_output_name_override == output_name && g_deferred_virtual_output_source == source;
   }
 
+  std::optional<display_device::active_display_source_t> runtime_output_deferred_source(const std::string &output_name) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_runtime_output_name_override == output_name ? g_deferred_virtual_output_source : std::nullopt;
+  }
+
+  std::optional<runtime_output_recovery_t> runtime_output_publication() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_runtime_output_name_override) {
+      return runtime_output_recovery_t {g_runtime_output_override_lease, *g_runtime_output_name_override};
+    }
+    return std::nullopt;
+  }
+
   void request_runtime_output_recovery(runtime_output_override_lease_t lease) {
     std::unique_lock lock(g_output_override_mutex);
     if (lease && (lease == g_runtime_output_override_lease || lease == g_deferred_virtual_output_override_lease)) {

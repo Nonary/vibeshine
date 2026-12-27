@@ -2562,10 +2562,11 @@ namespace rtsp_stream {
             nvhttp::end_remote_monitor_transport(client_uuid, pending_launch->role_generation, "Remote Monitor transport is incompatible");
           }
 #ifdef _WIN32
-        } else if (pending_launch->input_h264_only && config.monitor.chromaSamplingType == 1 &&
-                   !video::bind_verified_input_yuv444(config.monitor)) {
+        } else if (pending_launch->input_h264_only && !video::bind_verified_input_encoder(config.monitor)) {
           startup_status = 400;
-          startup_error = "H.264 4:4:4 is unavailable on the verified Remote Input encoder";
+          startup_error = config.monitor.chromaSamplingType == 1 ?
+                            "H.264 4:4:4 is unavailable on the verified Remote Input encoder" :
+                            "A verified H.264 encoder is unavailable for Remote Input";
 #endif
         } else {
           // A second ANNOUNCE may still refer to the same HTTP launch. Claim

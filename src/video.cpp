@@ -440,6 +440,7 @@ namespace video {
       bool av1_passed = false;
       bool av1_hdr_supported = false;
       advertised_encoder_capabilities_t advertised_capabilities;
+      std::optional<platf::adapter_id_t> verified_adapter;
 #ifdef _WIN32
       std::optional<LUID> pending_virtual_display_adapter_hint;
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
@@ -873,10 +874,12 @@ namespace video {
       const bool hevc_hdr_supported,
       const bool av1_passed,
       const bool av1_hdr_supported,
-      const advertised_encoder_capabilities_t &advertised_capabilities = {}
+      const advertised_encoder_capabilities_t &advertised_capabilities = {},
+      const std::optional<platf::adapter_id_t> &verified_adapter = std::nullopt
     ) {
       auto &state = encoder_probe_cache_state();
       std::lock_guard<std::mutex> lock(state.mutex);
+      state.verified_adapter = success && key.adapter_identity_resolved ? verified_adapter : std::nullopt;
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -2872,20 +2875,29 @@ namespace video {
   }
 
 #ifdef _WIN32
-  bool bind_verified_input_yuv444(config_t &config) {
-    // Read the encoder and its verified capabilities as one probe result.
+  bool bind_verified_input_encoder(config_t &config) {
+    // A private black producer can use the completed probe as soon as it is
+    // published. Shared capture still waits for native display confirmation.
     std::unique_lock probe_lock {encoder_probe_mutex, std::try_to_lock};
     if (!probe_lock.owns_lock()) {
       return false;
     }
-    const auto shutdown = mail::process_shutdown_event();
-    const auto target = resolve_probe_target(false, shutdown.get());
-    const auto status = encoder_probe_status_for_key(build_probe_cache_key(&target));
+    const bool configured = !config::video.adapter_name.empty() || !config::video.adapter_pnp_id.empty();
+    const auto configured_adapter = configured ?
+                                      platf::resolve_adapter(config::video.adapter_name, config::video.adapter_pnp_id) :
+                                      platf::adapter_resolution_t {};
+    const probe_target_t target {};
+    const auto key = build_probe_cache_key(&target);
+    auto &state = encoder_probe_cache_state();
+    std::lock_guard lock {state.mutex};
     const encoder_t *encoder = chosen_encoder;
-    if (!target.required_adapter || !encoder || !status.advertised_capabilities.yuv444_for_codec[0]) {
+    if (!encoder || !state.valid || !state.cache_key || !state.verified_adapter ||
+        key.encoder_configuration != state.cache_key->encoder_configuration ||
+        (configured && (!configured_adapter || adapter_id_from_luid(*configured_adapter.luid) != state.verified_adapter)) ||
+        (config.chromaSamplingType == 1 && !state.advertised_capabilities.yuv444_for_codec[0])) {
       return false;
     }
-    config.required_capture_adapter = target.required_adapter;
+    config.required_capture_adapter = state.verified_adapter;
     config.private_capture_encoder = encoder;
     return true;
   }
@@ -3409,6 +3421,10 @@ namespace video {
       });
     };
 
+    const auto source_is_current = [](const std::string &output, const display_device::active_display_source_t &source) {
+      return display_device::active_display_source_for_display_name(output, &source.device_ids) == source;
+    };
+
     const auto capture_source_for_device = [&](const std::string &output, const std::string &device_id) {
       auto source = display_device::active_display_source_for_display_name(output);
       if (!source_has_device(source, device_id)) {
@@ -3420,6 +3436,15 @@ namespace video {
     const auto resolve_capture_device = [&](
       const std::string &device_id
     ) -> std::optional<std::pair<int, display_device::active_display_source_t>> {
+      // A deferred clone is published by its GDI source name, with its
+      // complete CCD identity retained separately from the virtual member ID.
+      if (auto source = config::runtime_output_deferred_source(device_id)) {
+        if (auto index = video::policy::resolve_display_output(device_id, display_names);
+            index && source_is_current(display_names[*index], *source)) {
+          return std::pair {*index, std::move(*source)};
+        }
+        return std::nullopt;
+      }
       const auto output = display_device::active_display_name_for_device_id(device_id);
       const auto index = output ? video::policy::resolve_display_output(*output, display_names) : std::nullopt;
       if (index) {
@@ -3439,7 +3464,7 @@ namespace video {
 
     const auto recovery_is_published = [&]() {
       if (required_reopen->lease) {
-        const auto recovery = config::published_runtime_output_recovery();
+        const auto recovery = config::runtime_output_publication();
         return recovery && recovery->lease == required_reopen->lease;
       }
       return matches_device_id(config::runtime_output_name_override(), required_reopen->device_id);
@@ -3484,10 +3509,33 @@ namespace video {
       const std::string &output,
       const std::optional<std::string> &expected_device_id = std::nullopt
     ) -> bool {
-      auto source = display_device::active_display_source_for_display_name(output);
+      const auto publication = config::runtime_output_publication();
+      const auto deferred_source = publication && boost::iequals(output, publication->device_id) ?
+                                     config::runtime_output_deferred_source(publication->device_id) : std::nullopt;
+      auto source = display_device::active_display_source_for_display_name(
+        output, deferred_source ? &deferred_source->device_ids : nullptr);
       if (!source || (expected_device_id && (source->device_ids.size() != 1 ||
                                             !boost::iequals(*source->device_ids.begin(), *expected_device_id)))) {
         return false;
+      }
+      if (deferred_source) {
+        if (source != deferred_source) {
+          return false;
+        }
+      } else if (!expected_device_id) {
+        // With no saved membership, corroborate new selections. Only accept
+        // an enlarged snapshot if it has the same source and contains every
+        // initial member. A subsequent comparison uses the complete set.
+        const auto next = display_device::active_display_source_for_display_name(output);
+        if (!next || source->adapter_high_part != next->adapter_high_part ||
+            source->adapter_low_part != next->adapter_low_part || source->source_id != next->source_id) {
+          return false;
+        }
+        if (std::ranges::includes(next->device_ids, source->device_ids)) {
+          source = next;
+        } else if (!std::ranges::includes(source->device_ids, next->device_ids) || !source_is_current(output, *source)) {
+          return false;
+        }
       }
       auto owner = platf::resolve_output_adapter(output);
       if (owner.status == platf::adapter_resolution_status_e::unknown ||
@@ -3535,10 +3583,16 @@ namespace video {
         BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
         return false;
       }
-      if (display_device::active_display_source_for_display_name(output) != source ||
+      if (!source_is_current(output, *source) ||
           (indirect_publication && (config::runtime_output_name_override() != indirect_publication ||
                                     !source_matches_publication(source, output, *indirect_publication)))) {
         return false;
+      }
+      if (indirect_publication || deferred_source) {
+        const auto current_publication = config::runtime_output_publication();
+        if (!publication || !current_publication || publication->lease != current_publication->lease) {
+          return false;
+        }
       }
       if (owner.pnp_id.empty()) {
         // A monitor change can keep the same verified GPU even when its PnP lookup fails.
@@ -4254,7 +4308,7 @@ namespace video {
                       output && matches_device_id(display_device::active_device_id_for_display_name(*output), *device_id)) {
                     switched_index = video::policy::resolve_display_output(*output, display_names);
                   }
-                } else if (display_device::active_display_source_for_display_name(switched_output) == switched_source) {
+                } else if (source_is_current(switched_output, *switched_source)) {
                   switched_index = video::policy::resolve_display_output(switched_output, display_names);
                 }
                 if (!switched_index) {
@@ -4306,15 +4360,15 @@ namespace video {
               if (!disp && !producer_config.deferred_virtual_capture) {
                 if (switched_index &&
                     config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
-                  const auto published = config::runtime_output_name_override();
+                  const auto published = config::runtime_output_publication();
                   const auto device_id = switched_device_id();
-                  if (published && !source_has_device(switched_source, *published) &&
-                      resolve_capture_device(*published) &&
+                  if (published && !source_matches_publication(switched_source, switched_output, published->device_id) &&
+                      resolve_capture_device(published->device_id) &&
                       (!device_id || !switched_adapter.pnp_id.empty() ||
                        !try_hardware_display_switch(display_names[display_p], device_id))) {
                     // The panel could not reopen with its saved binding. Resume
                     // the published device using the original capture demand.
-                    required_reopen = config::runtime_output_recovery_t {0, *published};
+                    required_reopen = published;
                     clear_manual_display_switch();
                     continue;
                   }
@@ -4329,12 +4383,12 @@ namespace video {
                 const auto &output = display_names[display_p];
                 bool wrong_output = false;
                 if (required_reopen) {
-                  wrong_output = display_device::active_display_source_for_display_name(output) != recovery_target->second ||
+                  wrong_output = !source_is_current(output, recovery_target->second) ||
                                  !recovery_is_published();
                 } else if (const auto device_id = switched_device_id()) {
                   wrong_output = !matches_device_id(display_device::active_device_id_for_display_name(output), *device_id);
                 } else if (switched_source) {
-                  wrong_output = display_device::active_display_source_for_display_name(output) != switched_source ||
+                  wrong_output = !source_is_current(output, *switched_source) ||
                                  disp->capture_adapter_id() != adapter_id_from_luid(*switched_adapter.luid);
                 }
                 if (wrong_output || (startup_source && !startup_open_is_current(output, startup_source, startup_device))) {
@@ -8679,7 +8733,8 @@ namespace video {
       hevc_hdr_supported,
       av1_passed,
       av1_hdr_supported,
-      successful_capabilities
+      successful_capabilities,
+      successful_probe_adapter
     );
 
     // Publish the new encoder only after the probe has fully succeeded,

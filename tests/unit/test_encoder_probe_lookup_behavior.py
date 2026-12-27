@@ -14,7 +14,8 @@ import tempfile
 parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='g++')
 parser.add_argument('--sanitize', action='store_true')
-cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed', 'deferred', 'rtsp-offer')
+cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 'active', 'binding', 'observed',
+         'deferred', 'rtsp-offer', 'late-av1', 'input-420', 'input-444')
 parser.add_argument('--case', choices=cases)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
@@ -25,11 +26,13 @@ video_header = (root / 'src/video.h').read_text()
 webrtc = (root / 'src/webrtc_stream.cpp').read_text()
 rtsp = (root / 'src/rtsp.cpp').read_text()
 config_source = (root / 'src/config.cpp').read_text()
+input_binding_condition = rtsp.split('} else if (pending_launch->input_h264_only', 1)[1].split(') {', 1)[0]
+input_binding_condition = 'pending_launch->input_h264_only' + input_binding_condition.replace('config.monitor', 'config')
 
 
-def definition(marker, source=source):
+def definition(marker, source=source, body_after=None):
     start = source.index(marker)
-    brace = source.index('{', start)
+    brace = source.index('{', start if body_after is None else source.index(body_after, start))
     depth = 1
     end = brace + 1
     while depth:
@@ -203,13 +206,15 @@ static int probes;
 static bool fail_probe;
 static std::optional<platf::adapter_id_t> probed_adapter;
 static std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns;
-void cache_capabilities(probe_cache_key_t key) {
-  state.valid = true;
-  state.cache_key = std::move(key);
-  state.advertised_capabilities = config::video.encoder == "software" ? advertised_encoder_capabilities_t {} :
-                                  state.cache_key->adapter_identity == "luid=0:93224" ?
-                                  advertised_encoder_capabilities_t {3, 3, 2, {true}} :
-                                  advertised_encoder_capabilities_t {2, 0, 0, {}};
+''' + definition('void update_probe_cache(', body_after='\n    ) {') + r'''
+void cache_capabilities(const probe_cache_key_t &key, std::optional<platf::adapter_id_t> adapter) {
+  const auto capabilities = config::video.encoder == "software" ? advertised_encoder_capabilities_t {} :
+                            key.adapter_identity == "luid=0:93224" ?
+                            advertised_encoder_capabilities_t {3, 3, 2, {true}} :
+                            advertised_encoder_capabilities_t {2, 0, 0, {}};
+''' + ('  update_probe_cache(key, true, false, false, false, false, false, capabilities, adapter);'
+       if 'state.verified_adapter' in source else
+       '  update_probe_cache(key, true, false, false, false, false, false, capabilities);') + r'''
 }
 }
 int probe_encoders() {
@@ -218,7 +223,7 @@ int probe_encoders() {
   probed_adapter = target.required_adapter;
   if (fail_probe || (config::video.encoder == "amdvce_ffmpeg" &&
                      probed_adapter != platf::adapter_id_t {0, 106247})) return -1;
-  cache_capabilities(build_probe_cache_key(&target));
+  cache_capabilities(build_probe_cache_key(&target), target.required_adapter);
   return 0;
 }
 std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
@@ -384,9 +389,8 @@ struct config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter {};
   const encoder_t *private_capture_encoder = nullptr;
 };
-''' + (definition('bool bind_verified_input_yuv444(', source)
-       if 'bool bind_verified_input_yuv444(' in source else
-       'bool bind_verified_input_yuv444(config_t &) { return false; }') + r'''
+''' + (definition('bool bind_verified_input_encoder(', source) if 'bool bind_verified_input_encoder(' in source else
+       definition('bool bind_verified_input_yuv444(', source)) + r'''
 struct capture_config_t {
   std::optional<platf::adapter_id_t> required_capture_adapter;
   std::string required_capture_adapter_pnp_id;
@@ -604,7 +608,7 @@ static void hybrid_setup(bool virtual_output) {
 
 static void cache_gpu(const LUID &luid) {
   const auto lease = video::set_pending_virtual_display_adapter_hint(luid);
-  video::cache_capabilities(build_probe_cache_key());
+  video::cache_capabilities(build_probe_cache_key(), adapter_id_from_luid(luid));
   assert(video::clear_pending_virtual_display_adapter_hint(lease));
 }
 
@@ -888,7 +892,7 @@ static void check_handoff() {
     const auto error = web_start({"av1", false}, false);
     if (error.has_value() == moves) std::cerr << "AV1 handoff scenario: " << mode << '\n';
     assert(error.has_value() != moves && "AV1 must follow a confirmed handoff and reject a stale WGC identity");
-    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? 13 : 11;
+    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? 30 : 11;
     assert(mail::adapter_waits == expected_waits && probes == (moves ? 2 : 1));
     if (mode == "shutdown") {
       assert(lookups == 12 && !video_worker && !state.pending_virtual_display_adapter_hint);
@@ -900,6 +904,23 @@ static void check_handoff() {
     }
   }
   std::cout << "13 virtual capture handoff scenarios passed\n";
+}
+
+static void check_late_av1() {
+  using namespace video;
+  for (const bool ready : {true, false}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
+    cache_gpu(nvidia);
+    platf::output_lookup = [ready](const std::string &) -> platf::resolution_t {
+      return {ready || mail::adapter_waits >= 14 ? nvidia : amd};
+    };
+    assert(!web_start({"av1", false}, false) && "The late, freshly observed NVIDIA owner supports AV1");
+    finish_video();
+    assert(capture_adapter == adapter_id_from_luid(nvidia));
+    assert(mail::adapter_waits == (ready ? 0 : 14) && probes == (ready ? 0 : 2));
+  }
 }
 
 static void check_amf_final_lookup() {
@@ -1109,6 +1130,63 @@ static void check_rtsp_offer_during_handoff() {
   assert(can_describe());
 }
 
+''' + r'''
+static bool bind_announced_input(const rtsp_stream::launch_session_t *pending_launch, video::config_t &config) {
+  // Use the actual Windows ANNOUNCE admission condition.
+  return !(''' + input_binding_condition + r''');
+}
+
+static void check_input_probe_publication(int chroma) {
+  using namespace video;
+  hybrid_setup(false);
+  const auto old_lease = set_pending_virtual_display_adapter_hint(amd, true);
+  auto input = std::make_shared<rtsp_stream::launch_session_t>();
+  input->role = remote_session::role_e::input;
+  assert(rtsp_stream::launch_session_raise(input) && input->input_h264_only);
+  encoder_t old_encoder, new_encoder;
+  const auto check_binding = [&](const LUID &luid, const encoder_t *encoder) {
+    video::config_t announced {.chromaSamplingType = chroma};
+    assert(accepts_handoff_video_format(*input, announced) && bind_announced_input(input.get(), announced));
+    assert(announced.private_capture_encoder == encoder);
+    const auto black = make_black_display(announced);
+    assert(black && black->capture_adapter_id() == adapter_id_from_luid(luid));
+  };
+  chosen_encoder = &old_encoder;
+  cache_capabilities(build_probe_cache_key(), adapter_id_from_luid(amd));
+  if (chroma == 1) state.advertised_capabilities.yuv444_for_codec[0] = true;
+  check_binding(amd, &old_encoder);
+
+  const probe_target_t new_target {
+    .required_adapter = adapter_id_from_luid(nvidia),
+    .adapter_identity = {luid_cache_identity(nvidia), "native-probe", true},
+  };
+  chosen_encoder = &new_encoder;
+  cache_capabilities(build_probe_cache_key(&new_target), new_target.required_adapter);
+  check_binding(nvidia, &new_encoder);
+  assert(!rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>()));
+
+  confirm_capture_adapter({.capture_adapter_hint_lease = old_lease}, {new_target.required_adapter});
+  check_binding(nvidia, &new_encoder);
+  assert(rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>()));
+  assert(!probes);
+
+  video::config_t unverified {.chromaSamplingType = chroma};
+  if (chroma == 1) {
+    state.advertised_capabilities.yuv444_for_codec[0] = false;
+    assert(!bind_announced_input(input.get(), unverified));
+    state.advertised_capabilities.yuv444_for_codec[0] = true;
+  }
+  config::video.av1_mode = 2;
+  assert(!bind_announced_input(input.get(), unverified) && !unverified.private_capture_encoder);
+  config::video.av1_mode = 0;
+  config::video.adapter_pnp_id = "selected-pnp";
+  platf::configured.luid = nvidia;
+  check_binding(nvidia, &new_encoder);
+  platf::configured.luid = amd;
+  assert(!bind_announced_input(input.get(), unverified) && !unverified.private_capture_encoder);
+  chosen_encoder = &verified_encoder;
+}
+
 static void check_input_during_locked_fallback() {
   hybrid_setup(false);
   create_virtual_display = defer_virtual_display = true;
@@ -1141,7 +1219,7 @@ static void check_input_during_locked_fallback() {
       assert(accepts_handoff_video_format(*input, announced) &&
              "Advertised H.264 4:4:4 remains negotiable for Remote Input");
       if (client_supports_444) {
-        assert(video::bind_verified_input_yuv444(announced));
+        assert(bind_announced_input(input.get(), announced));
         assert(announced.required_capture_adapter == adapter_id_from_luid(nvidia));
         assert(announced.private_capture_encoder == &video::verified_encoder && !video::probes);
         const auto black = video::make_black_display(announced);
@@ -1150,7 +1228,7 @@ static void check_input_during_locked_fallback() {
     }
     config::video.av1_mode = 2;  // The prior cache belongs to a different configuration.
     video::config_t unverified {.chromaSamplingType = 1};
-    assert(!video::bind_verified_input_yuv444(unverified));
+    assert(!bind_announced_input(input.get(), unverified));
     config::video.av1_mode = 0;
     assert(!rtsp_stream::launch_session_raise(std::make_shared<rtsp_stream::launch_session_t>()));
   };
@@ -1174,6 +1252,9 @@ int main(int argc, char **argv) {
   else if (name == "binding") check_persistent_binding();
   else if (name == "observed") check_observed_binding();
   else if (name == "deferred") check_deferred_panel();
+  else if (name == "late-av1") check_late_av1();
+  else if (name == "input-420") check_input_probe_publication(0);
+  else if (name == "input-444") check_input_probe_publication(1);
   else if (name == "rtsp-offer") {
     check_rtsp_offer_during_handoff();
     check_input_during_locked_fallback();

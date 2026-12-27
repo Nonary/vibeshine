@@ -77,7 +77,7 @@ def fixture(root):
     retry = block(capture[retry_loop:], loop).replace(loop, 'for (int attempt = 0; attempt < reinit_attempts; ++attempt)', 1)
     helpers = {name: block(capture, f'const auto {name} = ') + ';'
                for name in ('clear_manual_display_switch', 'matches_device_id', 'source_has_device', 'source_matches_publication',
-                            'is_independent_source', 'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
+                            'is_independent_source', 'source_is_current', 'capture_source_for_device', 'resolve_capture_device', 'switched_device_id',
                             'recovery_is_published', 'take_display_recovery_request',
                             'validate_capture_encoder', 'try_hardware_display_switch', 'published_capture_source', 'startup_capture_source',
                             'revalidate_startup_adapter', 'startup_open_is_current', 'validate_opened_adapter',
@@ -137,6 +137,8 @@ def fixture(root):
     publish_override = '\n'.join(block(config_source, marker) for marker in (
         'bool is_virtual_output_override(', 'std::uint64_t set_runtime_output_name_override_impl(',
         'bool runtime_output_override_is_deferred(', 'bool runtime_output_matches_deferred_source(',
+        'std::optional<display_device::active_display_source_t> runtime_output_deferred_source(',
+        'std::optional<runtime_output_recovery_t> runtime_output_publication(',
         'void request_runtime_output_recovery(', 'std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease(',
         'std::optional<runtime_output_recovery_t> published_runtime_output_recovery(') if marker in config_source)
     driver_test = ''
@@ -1157,13 +1159,15 @@ int main() {
                                             "absent-once", "absent-twice", "subset-once", "subset-twice", "subset-reassigned",
                                             "owner-moved", "owner-incompatible", "owner-explicit", "owner-recycled",
                                             "owner-changed-during", "owner-republished-during",
-                                            "return-stable", "return-changed-before", "return-changed-during",
-                                            "return-republished-during"}) {
+                                            "return-stable", "return-subset-before", "return-subset-after",
+                                            "return-changed-before", "return-changed-during", "return-republished-during",
+                                            "panel-fails", "panel-healthy", "panel-fails-changed", "panel-fails-republished"}) {
       run_t run(true);
       const std::string gdi = R"(\\.\DISPLAY12)";
       const auto label = std::string(sunshine ? "Sunshine " : "SudoVDA ") + std::string(topology);
       const bool owner_change = topology.starts_with("owner-");
       const bool manual_return = topology.starts_with("return-");
+      const bool panel_reopen = topology.starts_with("panel-");
       const auto &uuid = display_device::virtual_uuid;
       display_device::active_devices[uuid] = gdi;
       display_device::active_devices["clone-target"] = gdi;
@@ -1212,7 +1216,7 @@ int main() {
       platf::native_attempts.clear();
       run.recreate(5);
       const bool opens = topology == "stable" || topology == "classification-outage" || topology == "missing-id" ||
-                         topology == "absent-once" || topology == "subset-once" || owner_change || manual_return;
+                         topology == "absent-once" || topology == "subset-once" || owner_change || manual_return || panel_reopen;
       check(platf::native_attempts[gdi] == (opens || topology == "changed-during" ? 1 : 0) &&
             (opens ? run.disp && run.disp->adapter == nvidia : !run.disp) && admit_rtsp() == opens,
             "DeferredClonedGdiOverride " + label);
@@ -1243,11 +1247,35 @@ int main() {
         config::video.adapter_pnp_id.clear();
         platf::before_matching_native_open = {};
       }
-      if (manual_return) {
+      if (manual_return || panel_reopen) {
         owners["panel"] = nvidia;
         run.switch_display_event->raise(1);
         run.recreate();
         check(run.disp && platf::opened_output == "panel", "Deferred clone switches to the panel " + label);
+      }
+      if (panel_reopen) {
+        if (topology != "panel-healthy") platf::failed_output = "panel";
+        if (topology == "panel-fails-changed") replace_clone();
+        if (topology == "panel-fails-republished") platf::before_matching_native_open = [&] {
+          config::set_runtime_output_name_override_with_lease(gdi);
+        };
+        platf::native_attempts.clear();
+        run.recreate(2);
+        const bool resumes_clone = topology == "panel-fails";
+        check((resumes_clone ? run.disp && platf::opened_output == gdi :
+               topology == "panel-healthy" ? run.disp && platf::opened_output == "panel" : !run.disp) &&
+              platf::native_attempts[gdi] == (resumes_clone || topology == "panel-fails-republished" ? 1 : 0),
+              "Failed panel only resumes a stable published clone " + label);
+        if (resumes_clone) {
+          check(platf::native_attempts["panel"] == 4, "Panel reopen and binding refresh are bounded before clone recovery");
+        }
+        platf::failed_output.clear();
+        platf::before_matching_native_open = {};
+      }
+      if (manual_return) {
+        display_device::omitted_ccd_path = "clone-target";
+        if (topology == "return-subset-before") display_device::ccd_omissions = 1;
+        if (topology == "return-subset-after") platf::before_matching_native_open = [] { display_device::ccd_omissions = 1; };
         if (topology == "return-changed-before") replace_clone();
         if (topology == "return-changed-during") platf::before_matching_native_open = replace_clone;
         if (topology == "return-republished-during") platf::before_matching_native_open = [&] {
@@ -1256,11 +1284,13 @@ int main() {
         platf::native_attempts.clear();
         run.switch_display_event->raise(0);
         run.recreate();
-        const bool returns = topology == "return-stable";
+        const bool returns = topology == "return-stable" || topology.starts_with("return-subset-");
         check(run.disp && run.disp->adapter == nvidia && platf::opened_output == (returns ? gdi : "panel") &&
               platf::native_attempts[gdi] == (topology == "return-changed-before" ? 0 : 1),
               "Manual return to deferred clone " + label);
         platf::before_matching_native_open = {};
+        display_device::omitted_ccd_path = {};
+        display_device::ccd_omissions = 0;
       }
       platf::before_native_open = {};
       config::set_runtime_output_name_override_impl(std::nullopt);
@@ -1753,7 +1783,10 @@ int main() {
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
   }
-  for (const auto [cloned, change_membership] : {std::pair {false, false}, {true, false}, {true, true}}) {
+  for (const std::string_view mode : {"panel", "stable", "changed", "subset-before",
+                                      "subset-after", "subset-final", "subset-retained", "subset-persistent"}) {
+    const bool cloned = mode != "panel";
+    const bool change_membership = mode == "changed";
     run_t run(true);
     run.display_names.emplace_back("panel");
     owners["requested-output"] = owners["panel"] = nvidia;
@@ -1766,17 +1799,27 @@ int main() {
         display_device::active_devices["replacement-target"] = "panel";
       };
     }
+    display_device::omitted_ccd_path = "clone-target";
+    if (mode == "subset-before") display_device::ccd_omissions = 1;
+    if (mode == "subset-after") platf::before_native_open = [] { display_device::ccd_omissions = 1; };
+    if (mode == "subset-final") platf::before_native_open = [] {
+      display_device::after_ccd_snapshot = [] { display_device::ccd_omissions = 1; };
+    };
+    if (mode == "subset-persistent") platf::before_native_open = [] { display_device::ccd_omissions = 2; };
     platf::native_attempts.clear();
     run.switch_display_event->raise(1);
     run.tick();
-    const auto expected = change_membership ? "requested-output" : "panel";
+    const auto expected = change_membership || mode == "subset-persistent" ? "requested-output" : "panel";
     check(run.disp && platf::opened_output == expected && platf::native_attempts["panel"] == 1,
           change_membership ? "ManualSwitchToClonedSource rejects changed membership during open" :
-          cloned ? "ManualSwitchToClonedSource opens the shared source" : "ManualSwitchToClonedSource still opens a unique panel");
+          "ManualSwitchToClonedSource " + std::string(mode));
+    if (mode == "subset-retained") display_device::ccd_omissions = 1;
     run.switch_display_event->raise(-1);
     run.tick();
     check(run.disp && platf::opened_output == expected, "ManualSwitchToClonedSource retains the verified output");
     platf::before_native_open = {};
+    display_device::omitted_ccd_path = {};
+    display_device::ccd_omissions = 0;
     display_device::active_devices.erase("clone-target");
     display_device::active_devices.erase("replacement-target");
   }
