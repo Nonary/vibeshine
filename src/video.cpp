@@ -454,6 +454,19 @@ namespace video {
       std::optional<platf::adapter_id_t> published_replacement_demand;
       std::optional<platf::adapter_id_t> pending_return_adapter;
 
+      // None of these bindings are reusable across capture leases, even
+      // when a subsequent stream can reuse the full encoder probe.
+      void reset_capture_bindings() {
+        published_replacement.reset();
+        published_replacement_demand.reset();
+        pending_return_adapter.reset();
+        recovered_adapter.reset();
+        recovered_renderer.reset();
+        verified_renderer.reset();
+        recovery_origin.reset();
+        pending_return.reset();
+      }
+
       bool matches_published_replacement(platf::adapter_id_t demand) const {
         return published_replacement && (published_replacement == demand || published_replacement_demand == demand);
       }
@@ -924,14 +937,7 @@ namespace video {
       state.verified_adapter = success && key.adapter_identity_resolved ? verified_adapter : std::nullopt;
       // Demand can keep its original binding through multiple driver resets.
       state.original_probe_adapter = state.verified_adapter;
-      state.published_replacement.reset();
-      state.published_replacement_demand.reset();
-      state.pending_return_adapter.reset();
-      state.recovered_adapter.reset();
-      state.recovered_renderer.reset();
-      state.verified_renderer.reset();
-      state.recovery_origin.reset();
-      state.pending_return.reset();
+      state.reset_capture_bindings();
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -3053,12 +3059,7 @@ namespace video {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
-    state.published_replacement_demand.reset();
-    state.recovered_adapter.reset();
-    state.recovered_renderer.reset();
-    state.verified_renderer.reset();
-    state.recovery_origin.reset();
-    state.pending_return.reset();
+    state.reset_capture_bindings();
     state.pending_virtual_display_adapter_hint = adapter_luid;
     state.pending_virtual_display_adapter_hint_lease = lease;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3097,12 +3098,7 @@ namespace video {
     if (lease == 0 || state.pending_virtual_display_adapter_hint_lease != lease) {
       return false;
     }
-    state.published_replacement_demand.reset();
-    state.recovered_adapter.reset();
-    state.recovered_renderer.reset();
-    state.verified_renderer.reset();
-    state.recovery_origin.reset();
-    state.pending_return.reset();
+    state.reset_capture_bindings();
     state.pending_virtual_display_adapter_hint.reset();
     state.pending_virtual_display_adapter_hint_lease = 0;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3158,7 +3154,7 @@ namespace video {
       }
       if (returned_to_published_output) {
         state.restore_published_adapter(adapter);
-      } else if (replaced && (state.published_replacement == replaced ||
+      } else if (replaced && (state.matches_published_replacement(*replaced) ||
                               state.recovered_adapter == replaced || state.recovery_origin == replaced ||
                               state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
         if (virtual_replacement) {

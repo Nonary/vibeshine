@@ -1238,6 +1238,34 @@ static void check_preferred_codec_owner(std::string_view scenario) {
   }
 }
 
+static void check_fractional_codec_deadline() {
+  using namespace video;
+  constexpr auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+  for (const auto &request : {SessionOptions {"av1", false}, SessionOptions {"hevc", false}, SessionOptions {"hevc", true}}) {
+    for (const int delay : {0, 1, 12, 13, 14, 31}) for (bool warm : {false, true}) {
+      hybrid_setup(false);
+      create_virtual_display = true;
+      platf::preferred.luid = amd;
+      amd_without_hevc = *request.codec == "hevc" && !request.hdr.value_or(false);
+      platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {nvidia, "virtual-output"};
+      if (warm) cache_gpu(amd);
+      mail::display_apply_elapsed = budget - delay * 50ms - 1ms;
+      int reads = 0;
+      platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
+        if (++reads == 1) {
+          mail::adapter_clock += 500us;
+          return {amd};
+        }
+        return {mail::adapter_waits >= delay ? nvidia : amd};
+      };
+      assert(!web_start(request, false) && "A positive fraction allows one owner observation without another wait");
+      finish_video();
+      assert(capture_adapter == adapter_id_from_luid(nvidia) && mail::adapter_waits == delay);
+      assert(mail::adapter_clock.time_since_epoch() == budget - 500us);
+    }
+  }
+}
+
 static void check_startup_codec_deadline(const SessionOptions &request, int handoff_wait, std::string_view scenario) {
   for (const auto mode : {"preferred"sv, "handoff"sv, "expired"sv, "spent"sv, "shutdown"sv}) {
     if (scenario == "ready" && mode != "preferred") continue;
@@ -1594,6 +1622,34 @@ static void check_published_input_restart(std::string_view scenario) {
                            .required_capture_adapter_pnp_id = "replacement-pnp",
                            .capture_adapter_hint_lease = lease};
   auto expected = published;
+  if (scenario == "lease" || scenario == "supersede") {
+    if (scenario == "lease") {
+      assert(clear_pending_virtual_display_adapter_hint(lease));
+      assert(!state.published_replacement && !state.published_replacement_demand);
+    }
+    const auto next = set_pending_virtual_display_adapter_hint(nvidia, true);
+    assert(!state.published_replacement && !state.published_replacement_demand);
+    const auto panel = adapter_id_from_luid({123460, 0});
+    confirm_capture_adapter({.required_capture_adapter = published, .capture_adapter_hint_lease = next},
+                            {panel}, published);
+    replacement_supported = false;
+    video::config_t fresh {};
+    assert(bind_announced_input(input.get(), fresh) && fresh.required_capture_adapter == original);
+    return;
+  }
+  if (scenario == "migrate") {
+    platf::configured.luid = restarted;
+    confirm_capture_adapter(demand, {current}, std::nullopt, true);
+    const auto other = adapter_id_from_luid({123460, 0});
+    confirm_capture_adapter(demand, {other}, published, false, true);
+    assert(state.published_replacement == other && state.published_replacement_demand == other);
+    assert(make_black_display(delayed)->capture_adapter_id() == current);
+    video::config_t fresh {};
+    assert(bind_announced_input(input.get(), fresh) && fresh.required_capture_adapter == other);
+    replacement_supported = false;
+    assert(!bind_announced_input(input.get(), fresh));
+    return;
+  }
   if (scenario == "restart") {
     platf::configured.luid = restarted;
     confirm_capture_adapter(demand, {current}, std::nullopt, true);
@@ -1873,7 +1929,10 @@ int main(int argc, char **argv) {
   }
   else if (name == "startup-main10") check_startup_codec_deadline({"hevc", true}, 14, "all");
   else if (name == "startup-ready") check_startup_codec_deadline({"hevc", true}, 14, "ready");
-  else if (name == "startup-expired") check_startup_codec_deadline({"av1", false}, 31, "boundary");
+  else if (name == "startup-expired") {
+    check_startup_codec_deadline({"av1", false}, 31, "boundary");
+    check_fractional_codec_deadline();
+  }
   else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); check_owner_at_deadline(); }
   else if (name == "amf-deadline") check_amf_at_deadline("moves");
   else if (name == "amf-deadline-control") check_amf_at_deadline("control");
@@ -1894,6 +1953,9 @@ int main(int argc, char **argv) {
   else if (name == "input-recovered-return") {
     check_confirmed_input("return");
     check_confirmed_input("deferred-return");
+    check_published_input_restart("lease");
+    check_published_input_restart("supersede");
+    check_published_input_restart("migrate");
   }
   else if (name == "rtsp-offer") {
     check_rtsp_offer_during_handoff();

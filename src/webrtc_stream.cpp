@@ -3754,7 +3754,11 @@ namespace webrtc_stream {
             // An encoder initialization failure can reflect a transient owner
             // even after APPLY or the last wait uses the entire budget. Give
             // it one final exact-output observation without another wait.
-            const bool at_deadline = display_startup_deadline - std::chrono::steady_clock::now() < std::chrono::milliseconds(1);
+            const auto now = std::chrono::steady_clock::now();
+            const bool at_deadline = now >= display_startup_deadline;
+            // A positive sub-millisecond remainder permits an immediate
+            // capability check even though it cannot fund another wait.
+            const bool last_observation = display_startup_deadline - now < std::chrono::milliseconds(1);
             if (at_deadline && (!encoder_probe_failed || !publication_is_current())) {
               break;
             }
@@ -3781,7 +3785,7 @@ namespace webrtc_stream {
             // taking effect. Require a fresh owner observation even if WGC
             // has previously captured this output on the preferred adapter.
             // The preferred renderer can lack the requested codec or encoder.
-            if (!capability_error || at_deadline || !preferred_virtual_adapter ||
+            if (!capability_error || last_observation || !preferred_virtual_adapter ||
                 (!wait_for_codec_owner && (preferred_confirmed || recheck == 3))) {
               break;
             }
