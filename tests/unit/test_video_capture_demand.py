@@ -1244,6 +1244,63 @@ void check_published_replacement_restart(std::string_view scenario) {
   }
 }
 
+void check_manual_return_before_recovery() {
+  const auto gpu = [](int low) { return platf::adapter_id_t {0, static_cast<std::uint32_t>(low)}; };
+  for (const auto scenario : {"migrated"sv, "unchanged"sv, "stale-lease"sv, "incompatible"sv}) {
+    run_t run(true);
+    run.capture_encoder = &nvenc;
+    config::output_override = "virtual-device";
+    run.display_names.emplace_back("panel");
+    auto &owners = platf::output_owners;
+    owners["requested-output"] = 4;
+    owners["panel"] = 2;
+    compatible_adapters = {2, 6};
+    probe_cache.verified_adapter = probe_cache.original_probe_adapter = gpu(4);
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    probe_cache.published_replacement.reset();
+    probe_cache.published_replacement_demand.reset();
+    auto client = run.add(60, 0, 4, capture_source_e::active_output, true, "", 0);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.recreate();
+    check(run.disp && platf::opened_output == "panel" && !probe_cache.recovered_adapter,
+          "An independent panel does not replace the published GPU binding");
+    owners["requested-output"] = scenario == "unchanged" ? 4 : 6;
+    if (scenario == "stale-lease") ++probe_cache.pending_virtual_display_adapter_hint_lease;
+    if (scenario == "incompatible") nvenc_device_available = false;
+    run.switch_display_event->raise(0);
+    run.recreate();
+    if (scenario == "migrated") {
+      check(run.disp && run.disp->adapter == 6 && platf::opened_output == "requested-output" &&
+              probe_cache.verified_adapter == gpu(4) && probe_cache.recovered_adapter == gpu(6) &&
+              probe_cache.published_replacement == gpu(6) &&
+              probe_cache.published_replacement_demand == gpu(4),
+            "A verified manual return records the published replacement for fresh private Input");
+      owners["requested-output"] = 7;
+      compatible_adapters.insert(7);
+      run.recreate();
+      check(run.disp && run.disp->adapter == 7 && probe_cache.recovered_adapter == gpu(7),
+            "The original capture demand remains eligible after a later published recovery");
+    } else if (scenario == "unchanged") {
+      check(run.disp && run.disp->adapter == 4 && !probe_cache.recovered_adapter,
+            "Returning to the original renderer keeps the completed probe binding");
+    } else {
+      check(!probe_cache.recovered_adapter && !probe_cache.published_replacement,
+            "An incompatible renderer or stale lease cannot change the private binding");
+    }
+    if (scenario == "stale-lease") --probe_cache.pending_virtual_display_adapter_hint_lease;
+    nvenc_device_available = true;
+    probe_cache.verified_adapter.reset();
+    probe_cache.original_probe_adapter.reset();
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    probe_cache.published_replacement.reset();
+    probe_cache.published_replacement_demand.reset();
+    compatible_adapters.clear();
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 2) {
     const std::string_view scenario = argv[1];
@@ -1254,6 +1311,7 @@ int main(int argc, char **argv) {
     }
     else if (scenario == "managed-inventory") check_managed_inventory();
     else if (scenario.starts_with("published-")) check_published_replacement_restart(scenario.substr(10));
+    else if (scenario == "manual-return-migration") check_manual_return_before_recovery();
     else if (scenario == "clone-healthy") check_retained_output(true, "healthy");
     else if (scenario == "clone-boundary") check_retained_output(true, "boundary");
     else if (scenario == "inventory-healthy") {
@@ -2762,6 +2820,9 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
 
 
 class VideoCaptureDemandTest(unittest.TestCase):
+    def test_manual_return_migration_before_recovery(self):
+        run_fixture(Path(__file__).resolve().parents[2], scenario='manual-return-migration')
+
     def test_published_replacement_repeated_restart(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='published-repeated')
 

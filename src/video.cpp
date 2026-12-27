@@ -3833,6 +3833,29 @@ namespace video {
         std::lock_guard lock {state.mutex};
         if (producer_config.capture_adapter_hint_lease == state.pending_virtual_display_adapter_hint_lease) {
           state.pending_return.reset();
+          if (manual_return && producer_config.capture_adapter_hint_lease &&
+              producer_config.required_capture_adapter &&
+              producer_config.capture_source == capture_source_e::active_output &&
+              producer_config.videoFormat != 3 &&
+              capture_encoder->platform_formats->dev_type == platf::mem_type_e::dxgi &&
+              config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty() &&
+              adapter != producer_config.required_capture_adapter &&
+              (state.verified_adapter == producer_config.required_capture_adapter ||
+               state.original_probe_adapter == producer_config.required_capture_adapter)) {
+            if (restarted && !state.recovered_adapter) {
+              // The native open established the same persistent GPU after a restart.
+              state.refresh_renderer(*producer_config.required_capture_adapter, adapter);
+            } else if (!restarted &&
+                       (state.recovered_adapter != adapter || !state.published_replacement)) {
+              // This exact published output moved while a panel was selected.
+              // It has passed the native and encoder checks above; fresh private
+              // formats still need validation on the replacement GPU.
+              state.published_replacement = adapter;
+              state.published_replacement_demand = producer_config.required_capture_adapter;
+              state.recovery_origin = state.recovered_adapter = adapter;
+              state.recovered_renderer.reset();
+            }
+          }
           if (manual_return && state.recovered_adapter) {
             if (restarted && producer_config.required_capture_adapter) {
               state.refresh_renderer(*producer_config.required_capture_adapter, adapter);

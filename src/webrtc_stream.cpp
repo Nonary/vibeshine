@@ -3759,15 +3759,16 @@ namespace webrtc_stream {
             // A positive sub-millisecond remainder permits an immediate
             // capability check even though it cannot fund another wait.
             const bool last_observation = display_startup_deadline - now < std::chrono::milliseconds(1);
+            const bool final_observation = at_deadline || last_observation;
             if (at_deadline && (!encoder_probe_failed || !publication_is_current())) {
               break;
             }
-            const auto output = at_deadline ? published_name().value_or(std::string {}) :
-                                              display_device::map_output_name(device_id);
+            const auto output = final_observation ? published_name().value_or(std::string {}) :
+                                                    display_device::map_output_name(device_id);
             bool preferred_confirmed = false;
             if (!output.empty() && display_device::output_is_active(output)) {
               const auto owner = platf::resolve_output_adapter(output);
-              if (at_deadline &&
+              if (final_observation &&
                   ((shutdown && shutdown->peek()) || published_name() != output || !publication_is_current())) {
                 break;
               }
@@ -3775,8 +3776,9 @@ namespace webrtc_stream {
                                     platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
               if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
                 select_capture_adapter(owner);
-                capability_error = validate_selected_adapter(at_deadline ? output : std::string {});
-                if (at_deadline && ((shutdown && shutdown->peek()) || !publication_is_current())) {
+                capability_error = validate_selected_adapter(final_observation ? output : std::string {});
+                if (final_observation && ((shutdown && shutdown->peek()) ||
+                                          published_name() != output || !publication_is_current())) {
                   return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
                 }
               }

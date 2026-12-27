@@ -22,6 +22,7 @@ cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 
          'codec-owner-control', 'codec-owner-boundary', 'input-pnp-restart', 'input-pnp-boundary',
          'owner-shutdown', 'input-recovered-return', 'amf-deadline', 'amf-deadline-control', 'amf-deadline-boundary',
          'published-input-restart', 'published-input-restart-control', 'published-input-restart-boundary')
+cases += ('fractional-av1-safety', 'fractional-amf-safety')
 parser.add_argument('--case', choices=cases)
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -1266,6 +1267,46 @@ static void check_fractional_codec_deadline() {
   }
 }
 
+static void check_fractional_owner_safety(bool explicit_amf) {
+  using namespace video;
+  using namespace std::chrono_literals;
+  constexpr auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+  for (const auto scenario : {"stable"sv, "superseded"sv, "shutdown"sv}) for (bool warm : {false, true}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    mail::display_apply_elapsed = budget - 1ms;
+    const auto initial = explicit_amf ? nvidia : amd;
+    const auto replacement = explicit_amf ? amd : nvidia;
+    platf::preferred.luid = initial;
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {replacement, "virtual-output"};
+    if (explicit_amf) config::video.encoder = "amdvce_ffmpeg";
+    if (warm) cache_gpu(explicit_amf ? replacement : initial);
+    int reads = 0;
+    platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
+      assert(output == "virtual-output");
+      if (++reads == 1) {
+        mail::adapter_clock += 500us;
+        return {initial};
+      }
+      if (scenario == "superseded") ++config::publication_lease;
+      if (scenario == "shutdown") mail::process_shutdown_event()->raise(true);
+      return {replacement};
+    };
+    const auto error = web_start({explicit_amf ? "h264" : "av1", false}, false);
+    if (scenario == "stable") {
+      assert(!error && video_worker);
+      finish_video();
+      assert(capture_adapter == adapter_id_from_luid(replacement));
+    } else {
+      assert(error && !video_worker && "A final owner lookup must not commit a cancelled or superseded publication");
+    }
+    assert(reads >= 2 && mail::adapter_waits == 0 &&
+           mail::adapter_clock.time_since_epoch() == budget - 500us);
+    config::publication_lease = 1;
+    mail::process_shutdown_event()->reset();
+  }
+}
+
 static void check_startup_codec_deadline(const SessionOptions &request, int handoff_wait, std::string_view scenario) {
   for (const auto mode : {"preferred"sv, "handoff"sv, "expired"sv, "spent"sv, "shutdown"sv}) {
     if (scenario == "ready" && mode != "preferred") continue;
@@ -1933,6 +1974,8 @@ int main(int argc, char **argv) {
     check_startup_codec_deadline({"av1", false}, 31, "boundary");
     check_fractional_codec_deadline();
   }
+  else if (name == "fractional-av1-safety") check_fractional_owner_safety(false);
+  else if (name == "fractional-amf-safety") check_fractional_owner_safety(true);
   else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); check_owner_at_deadline(); }
   else if (name == "amf-deadline") check_amf_at_deadline("moves");
   else if (name == "amf-deadline-control") check_amf_at_deadline("control");
@@ -2004,6 +2047,12 @@ def run_fixture(temp, selected_case, compiler, sanitize):
 
 
 class EncoderProbeLookupTest(unittest.TestCase):
+    def test_fractional_av1_owner_safety(self):
+        run_cases('fractional-av1-safety')
+
+    def test_fractional_amf_owner_safety(self):
+        run_cases('fractional-amf-safety')
+
     def test_amf_at_deadline(self):
         run_cases('amf-deadline')
 
