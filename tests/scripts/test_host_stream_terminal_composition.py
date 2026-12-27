@@ -64,6 +64,7 @@ fragments={
 'ANNOUNCE_STREAM_CONFIG':body(rtsp,'  bool parse_announce_stream_config(','  '),
 'ANNOUNCE_DYNAMIC_RANGE':body(rtsp,'  void configure_announce_dynamic_range(','  '),
 'ANNOUNCE_VALIDATION':body(rtsp,'  bool validate_announce_video_and_encryption(','  '),
+'ANNOUNCE_HANDOFF_FORMAT':body(rtsp,'  static bool accepts_handoff_video_format(','  '),
 'ANNOUNCE':body(rtsp,'  bool cmd_announce(','  '),
 'SNAPSHOT':body(rtsp,'  std::shared_ptr<launch_session_t> make_startup_launch_session_snapshot(','  '),
 'CLOSE_WEBRTC':body(web,'  bool close_session(std::string_view id)','  '),

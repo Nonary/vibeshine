@@ -6,6 +6,9 @@
 #include "display_device.h"
 #include "display_device_policy.h"
 
+// standard includes
+#include <algorithm>
+
 // lib includes
 #include <boost/algorithm/string.hpp>
 #include <display_device/json.h>
@@ -605,6 +608,101 @@ namespace display_device {
 #endif
     return std::nullopt;
   }
+
+#ifdef _WIN32
+  std::optional<active_display_source_t> active_display_source_for_display_name(
+    const std::string &display_name,
+    const std::set<std::string> *expected_device_ids
+  ) {
+    if (display_name.empty()) {
+      return std::nullopt;
+    }
+    try {
+      DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
+      WinApiLayer api;
+      std::optional<active_display_source_t> partial_source;
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto topology = api.queryDisplayConfig(QueryType::Active);
+        if (!topology || topology->m_paths.empty()) {
+          continue;
+        }
+        std::optional<active_display_source_t> source;
+        bool complete = true;
+        for (const auto &path : topology->m_paths) {
+          const auto name = api.getDisplayName(path);
+          if (name.empty()) {
+            // A missing name may hide a clone member. Retry the whole snapshot.
+            complete = false;
+            break;
+          }
+          if (!boost::iequals(name, display_name)) {
+            continue;
+          }
+          const auto &info = path.sourceInfo;
+          const auto &known_source = source ? source : partial_source;
+          if (known_source && (known_source->adapter_high_part != info.adapterId.HighPart ||
+                               known_source->adapter_low_part != info.adapterId.LowPart || known_source->source_id != info.id)) {
+            return std::nullopt;
+          }
+          if (!source) {
+            source = active_display_source_t {info.adapterId.HighPart, info.adapterId.LowPart, info.id, {}};
+          }
+          auto device_id = api.getDeviceId(path);
+          if (device_id.empty()) {
+            // A missing ID can hide a clone member, just like a missing name.
+            complete = false;
+            break;
+          }
+          if (!source->device_ids.insert(std::move(device_id)).second) {
+            return std::nullopt;
+          }
+        }
+        if (!complete || !source) {
+          continue;
+        }
+        if (!expected_device_ids || source->device_ids == *expected_device_ids) {
+          return source;
+        }
+        if (!std::ranges::includes(*expected_device_ids, source->device_ids)) {
+          return std::nullopt;
+        }
+        // Retry a partial clone inventory on the same CCD source.
+        partial_source = std::move(source);
+      }
+      return std::nullopt;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  std::optional<std::string> active_device_id_for_display_name(const std::string &display_name) {
+    if (display_name.empty()) {
+      return std::nullopt;
+    }
+    try {
+      DisplayRecoveryBehaviorGuard guard(DisplayRecoveryBehavior::Skip);
+      WinDisplayDevice dd(std::make_shared<WinApiLayer>());
+      // One active name can be missing even when other devices enumerate.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        std::optional<std::string> device_id;
+        for (const auto &device : dd.enumAvailableDevices(DeviceEnumerationDetail::Minimal)) {
+          if (boost::iequals(device.m_display_name, display_name)) {
+            if (device_id || device.m_device_id.empty()) {
+              return std::nullopt;
+            }
+            device_id = device.m_device_id;
+          }
+        }
+        if (device_id) {
+          return device_id;
+        }
+      }
+      return std::nullopt;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+#endif
 
   std::string map_output_name(const std::string &output_name) {
 #ifdef _WIN32

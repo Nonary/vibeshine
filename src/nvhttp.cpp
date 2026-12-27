@@ -1059,25 +1059,21 @@ namespace nvhttp {
     bool has_active_or_stopping_stream_session();
 
     http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {
-      std::optional<video::encoder_probe_adapter_hint_lease_t> idle_virtual_adapter_hint;
-      std::optional<LUID> idle_virtual_required_adapter;
-      if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
-          !has_stream_session_activity()) {
-        const auto intended_adapter = platf::resolve_preferred_render_adapter(
-          config::video.adapter_name,
-          config::video.adapter_pnp_id
-        );
-        if (intended_adapter) {
-          idle_virtual_required_adapter = *intended_adapter.luid;
-          idle_virtual_adapter_hint =
-            video::set_pending_virtual_display_adapter_hint(*intended_adapter.luid);
+      const auto idle_virtual_adapter = []() -> std::optional<LUID> {
+        // Cleanup reservations block probing, but discovery still describes
+        // the preferred virtual adapter when no protocol session owns capture.
+        if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
+            !has_stream_session_activity(false)) {
+          const auto preferred = platf::resolve_preferred_render_adapter(
+            config::video.adapter_name,
+            config::video.adapter_pnp_id
+          );
+          if (preferred) {
+            return preferred.luid;
+          }
         }
-      }
-      auto idle_virtual_adapter_hint_guard = util::fail_guard([&] {
-        if (idle_virtual_adapter_hint) {
-          (void) video::clear_pending_virtual_display_adapter_hint(*idle_virtual_adapter_hint);
-        }
-      });
+        return std::nullopt;
+      };
 
       std::string adapter_identity;
       const auto publish = [&adapter_identity](
@@ -1094,7 +1090,13 @@ namespace nvhttp {
 
       const auto shutdown = mail::process_shutdown_event();
       bool probe_complete = false;
-      auto caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+      // A cache hit is read-only, even when another idle operation owns the
+      // lifecycle gate. Skip pending-launch expiry on this observation path.
+      auto caps = video::cached_encoder_capabilities(
+        idle_virtual_adapter(),
+        &probe_complete,
+        &adapter_identity
+      );
       if (probe_complete) {
         return publish(std::move(caps), true, "matching-cache");
       }
@@ -1113,18 +1115,32 @@ namespace nvhttp {
       if (!lifecycle_lock.owns_lock()) {
         return publish(std::move(caps), false, "lifecycle-gate");
       }
-      caps = video::advertised_encoder_capabilities(false, &probe_complete, &adapter_identity);
+
+      const bool idle = !has_active_or_stopping_stream_session();
+      const auto idle_virtual_required_adapter = idle_virtual_adapter();
+      caps = video::cached_encoder_capabilities(idle_virtual_required_adapter, &probe_complete, &adapter_identity);
       if (probe_complete) {
         return publish(std::move(caps), true, "matching-cache-after-gate");
       }
-
-      if (has_active_or_stopping_stream_session()) {
+      if (!idle || has_active_or_stopping_stream_session()) {
         return publish(std::move(caps), false, "active-or-stopping-session");
       }
 
       if (shutdown && shutdown->peek()) {
         return publish(std::move(caps), false, "shutdown");
       }
+
+      // Keep the temporary hint and its cleanup serialized with stream starts.
+      std::optional<video::encoder_probe_adapter_hint_lease_t> idle_virtual_adapter_hint;
+      auto idle_virtual_adapter_hint_guard = util::fail_guard([&] {
+        if (idle_virtual_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*idle_virtual_adapter_hint);
+        }
+      });
+      if (idle_virtual_required_adapter) {
+        idle_virtual_adapter_hint = video::set_pending_virtual_display_adapter_hint(*idle_virtual_required_adapter);
+      }
+
       auto ensure_result = VDISPLAY::ensure_display(idle_virtual_required_adapter);
       auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
         VDISPLAY::cleanup_ensure_display(ensure_result);
@@ -4647,6 +4663,19 @@ namespace nvhttp {
   void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
   void cancel(resp_https_t response, req_https_t request);
 
+#ifdef _WIN32
+  static bool reject_pending_capture_adapter_handoff(pt::ptree &tree, remote_session::role_e role = remote_session::role_e::game) {
+    if (role == remote_session::role_e::input || !video::capture_adapter_handoff_pending()) {
+      return false;
+    }
+    tree.put("root.resume", 0);
+    tree.put("root.gamesession", 0);
+    tree.put("root.<xmlattr>.status_code", 503);
+    tree.put("root.<xmlattr>.status_message", "WebRTC is validating its capture adapter. Retry after the display is ready.");
+    return true;
+  }
+#endif
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, std::uint64_t trace_id = 0) {
     // Trace-enabled launch/resume routes correlate with a private trace ID;
     // do not emit raw request headers or query values into verbose logs.
@@ -4899,6 +4928,10 @@ namespace nvhttp {
         tree.put("root.gamesession", 0);
         return;
       }
+      const auto role = synthetic_control == remote_session::control_e::input ? remote_session::role_e::input : remote_session::role_e::monitor;
+#ifdef _WIN32
+      if (reject_pending_capture_adapter_handoff(tree, role)) return;
+#endif
       if (synthetic_control == remote_session::control_e::resume ||
           synthetic_control == remote_session::control_e::running_game) {
         if (decision.resume_role == remote_session::role_e::game && current_appid > 0) {
@@ -5094,7 +5127,7 @@ namespace nvhttp {
         return;
       }
       launch_session->role_generation = launch_session->id;
-      launch_session->role = synthetic_control == remote_session::control_e::input ? remote_session::role_e::input : remote_session::role_e::monitor;
+      launch_session->role = role;
       if (monitor_profile) launch_session->monitor_profile_uuid = monitor_profile->uuid;
       launch_session->new_monitor_display = new_monitor_display;
       launch_session->host_audio = remote_session::uses_host_audio(launch_session->role);
@@ -5198,6 +5231,9 @@ launch_session->exact_target_hold.reset();
       succeed(launch_session->rtsp_url_scheme);
       return;
     }
+#ifdef _WIN32
+    if (reject_pending_capture_adapter_handoff(tree)) return;
+#endif
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
     auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);
     auto appid = requested_app ? util::from_view(requested_app->id) : util::from_view(appid_str);
@@ -5796,6 +5832,9 @@ launch_session->exact_target_hold.reset();
       return;
     }
 
+#ifdef _WIN32
+    if (reject_pending_capture_adapter_handoff(tree)) return;
+#endif
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex, std::defer_lock};
     if (normal_app_transition) {
       normal_transition_lock.lock();

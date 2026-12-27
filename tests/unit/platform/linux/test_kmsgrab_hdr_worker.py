@@ -122,6 +122,7 @@ namespace video {
     int dynamicRange=1, encoderCscMode=2, chromaSamplingType=0;
     capture_source_e capture_source=capture_source_e::active_output;
     std::optional<std::string> capture_output;
+    std::optional<platf::adapter_id_t> required_capture_adapter;
     std::function<bool()> capture_target_valid;
   };
 @@COLOR_FUNCTIONS@@

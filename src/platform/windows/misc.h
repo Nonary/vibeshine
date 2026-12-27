@@ -243,6 +243,8 @@ namespace platf {
   };
 
   std::vector<gpu_info_t> enumerate_gpus();
+  // Return an identity only when it uniquely resolves back to this GPU.
+  std::string confirmed_adapter_pnp_id(const LUID &luid);
   bool has_nvidia_gpu();
 
   /**
