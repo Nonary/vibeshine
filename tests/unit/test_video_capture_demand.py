@@ -154,7 +154,8 @@ bool is_virtual_display_device(const display_device::device_t &device) { return 
             driver_test += r'''
 struct transport_t { bool valid() const { return true; } };
 auto control_transport_snapshot() { return std::make_shared<transport_t>(); }
-std::optional<std::string> monitor_container_id_from_device_path(const std::string &path) {
+using GUID = std::string;
+std::optional<GUID> monitor_container_id_from_device_path(const std::string &path) {
   return path.empty() ? std::nullopt : std::optional(path);
 }
 bool IsEqualGUID(const std::string &left, const std::string &right) { return left == right; }
@@ -525,10 +526,11 @@ struct WinDisplayDevice {
 namespace platf::display_helper {
 struct Coordinator {
   static Coordinator &instance() { static Coordinator coordinator; return coordinator; }
-  int enumerations = 0, fail_on_enumeration = 0, unavailable_inventories = 0;
+  int enumerations = 0, fail_on_enumeration = 0, empty_on_enumeration = 0, unavailable_inventories = 0;
   std::function<void()> after_enumeration;
   std::optional<std::vector<display_device::device_t>> enumerate_devices(display_device::DeviceEnumerationDetail) {
     if (++enumerations == fail_on_enumeration) return std::nullopt;
+    if (enumerations == empty_on_enumeration) return std::vector<display_device::device_t> {};
     if (unavailable_inventories > 0) {
       --unavailable_inventories;
       return std::nullopt;
@@ -670,6 +672,9 @@ struct encoder_t {
 formats_t amf_formats;
 encoder_t amdvce_experimental {&amf_formats}, amdvce_ffmpeg {&amf_formats};
 encoder_t nvenc {&amf_formats};
+encoder_t::codec_t session_codec_flags(const encoder_t &encoder, const config_t &config) {
+  return encoder.codec_from_config(config);
+}
 std::atomic_bool native_amf_probe_retry_allowed {false};
 struct { bool is_quarantined() const { return unsafe; } bool unsafe = false; } native_amf_lifecycle_gate;
 enum class amf_result { success, encoder_init, device_setup, unsupported, unsafe };
@@ -1496,7 +1501,7 @@ int main(int argc, char **argv) {
 
   for (const std::string_view outcome : {"same-gpu", "compatible", "incompatible", "changed-source", "unpublished",
                                          "unpublished-same-gpu", "inventory-once", "inventory-unavailable",
-                                         "permanent", "permanent-changed"}) {
+                                         "permanent", "permanent-empty", "permanent-changed"}) {
     run_t run(true);
     run.display_names.emplace_back("panel");
     const bool permanent = outcome.starts_with("permanent");
@@ -1525,11 +1530,12 @@ int main(int argc, char **argv) {
     validated_adapter = 0;
     auto &inventory = platf::display_helper::Coordinator::instance();
     if (outcome == "permanent") inventory.fail_on_enumeration = inventory.enumerations + 3;
+    if (outcome == "permanent-empty") inventory.empty_on_enumeration = inventory.enumerations + 3;
     // Each classification consults both managed-display drivers.
     inventory.unavailable_inventories = outcome == "inventory-once" ? 1 : outcome == "inventory-unavailable" ? 4 : 0;
     run.recreate();
     inventory.unavailable_inventories = inventory.fail_on_enumeration = 0;
-    const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent" || outcome == "inventory-once";
+    const bool opens = outcome == "same-gpu" || outcome == "compatible" || outcome == "permanent" || outcome == "permanent-empty" || outcome == "inventory-once";
     const bool rejected_before_open = unpublished || outcome == "inventory-unavailable";
     const auto expected_output = opens ? "panel" : "requested-output";
     check(platf::native_attempts["panel"] == (rejected_before_open ? 0 : 1) &&
@@ -2111,13 +2117,17 @@ int main(int argc, char **argv) {
                                 "ManualSwitchPnpRecovery keeps the distinct adapter when returning to the original output");
     config::output_override.reset();
   }
-  {
+  for (const bool clone : {false, true}) {
     run_t run(true);
     config::output_override = "virtual-device";
     run.display_names.emplace_back("panel");
     platf::persistent_ids.clear();
     owners["requested-output"] = amd;
     owners["panel"] = nvidia;
+    if (clone) {
+      display_device::source_adapters["panel"] = 7;
+      display_device::active_devices["clone-target"] = "panel";
+    }
     compatible_adapters = {nvidia, second_nvidia};
     auto client = run.add(60, 0, amd, capture_source_e::active_output, true);
     run.start();
@@ -2128,7 +2138,9 @@ int main(int argc, char **argv) {
     owners["panel"] = second_nvidia;
     run.recreate();
     check(run.disp && platf::opened_output == "panel" && run.disp->adapter == second_nvidia,
-          "retain validated panel across renderer restart without a published fallback");
+          "retain validated panel or clone across renderer restart without a published fallback");
+    display_device::source_adapters.erase("panel");
+    display_device::active_devices.erase("clone-target");
   }
   for (const auto [owner, missing_pnp, restart] : {
          std::tuple {amd, true, true}, {amd, false, true}, {amd, true, false}, {nvidia, true, false}}) {

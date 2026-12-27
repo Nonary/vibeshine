@@ -85,6 +85,10 @@ namespace video {
     // Keep a verified private producer on its startup encoder through a shared handoff.
     const encoder_t *private_capture_encoder = nullptr;
 #ifdef _WIN32
+    // The underlying encoder objects are shared across probes. Freeze only
+    // the negotiated codec, including a possible native AMF rollback.
+    unsigned long private_codec_flags = 0;
+    unsigned long private_legacy_amf_flags = 0;
     std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
     bool deferred_virtual_capture = false;
 #endif

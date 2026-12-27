@@ -2942,6 +2942,8 @@ namespace video {
     }
     config.required_capture_adapter = state.recovered_adapter ? state.recovered_adapter : state.verified_adapter;
     config.private_capture_encoder = encoder;
+    config.private_codec_flags = encoder->codec_from_config(config).capability_flags().to_ulong();
+    config.private_legacy_amf_flags = amdvce_ffmpeg.codec_from_config(config).capability_flags().to_ulong();
     return true;
   }
 
@@ -3038,7 +3040,10 @@ namespace video {
     auto &state = encoder_probe_cache_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
-      if (replaced && (state.recovered_adapter ? state.recovered_adapter : state.verified_adapter) == replaced) {
+      // The producer can retain the original demand through multiple
+      // same-device reopens before falling back to explicit validation.
+      if (replaced && (state.recovered_adapter == replaced || state.verified_adapter == replaced ||
+                       state.original_probe_adapter == replaced)) {
         state.recovered_adapter = adapter;
       } else if (same_device && state.recovered_adapter == config.required_capture_adapter) {
         state.recovered_adapter = adapter;
@@ -3341,6 +3346,16 @@ namespace video {
     return encoder;
   }
 
+  encoder_t::codec_flags_t session_codec_flags(const encoder_t &encoder, const config_t &config) {
+    if (config.private_capture_encoder == &encoder) {
+      return encoder_t::codec_flags_t {config.private_codec_flags};
+    }
+    if (config.private_capture_encoder == &amdvce_experimental && &encoder == &amdvce_ffmpeg) {
+      return encoder_t::codec_flags_t {config.private_legacy_amf_flags};
+    }
+    return encoder.codec_from_config(config).capability_flags();
+  }
+
   bool legacy_amf_format_compatible(const config_t &config) {
     const auto &amd = config::video.amd;
     const bool native_options = amd.amd_av1_tiles != 0 || amd.amd_ltr_frames != 0 ||
@@ -3350,7 +3365,7 @@ namespace video {
     return amf::lifecycle::legacy_stream_format_compatible(
       config.videoFormat, config.chromaSamplingType, config.dynamicRange != 0,
       config.enableIntraRefresh == 1, native_options, config.numRefFrames,
-      amdvce_ffmpeg.codec_from_config(config)[encoder_t::REF_FRAMES_RESTRICT]);
+      session_codec_flags(amdvce_ffmpeg, config)[encoder_t::REF_FRAMES_RESTRICT]);
   }
 
   bool validate_capture_config(
@@ -3585,7 +3600,8 @@ namespace video {
     // Startup and reinitialization both reach this path with no live producer.
     const auto try_hardware_display_switch = [&](
       const std::string &output,
-      const std::optional<std::string> &expected_device_id = std::nullopt
+      const std::optional<std::string> &expected_device_id = std::nullopt,
+      const display_device::active_display_source_t *expected_source = nullptr
     ) -> bool {
       const auto publication = config::runtime_output_publication();
       const auto deferred_source = publication && boost::iequals(output, publication->device_id) ?
@@ -3665,7 +3681,7 @@ namespace video {
         BOOST_LOG(warning) << "The selected display's adapter could not validate the active encoder settings.";
         return false;
       }
-      if (!source_is_current(output, *source) ||
+      if ((expected_source && *source != *expected_source) || !source_is_current(output, *source) ||
           (indirect_publication && (config::runtime_output_name_override() != indirect_publication ||
                                     !source_matches_publication(source, output, *indirect_publication)))) {
         return false;
@@ -4448,11 +4464,13 @@ namespace video {
                     config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
                   const auto published = config::runtime_output_publication();
                   const auto device_id = switched_device_id();
-                  // Revalidate the retained UUID even during lock-screen
-                  // deferral, when no virtual fallback has been published.
-                  const bool restored = device_id && switched_adapter.pnp_id.empty() &&
+                  // Retain a singleton by UUID, or a clone by its exact
+                  // CCD source and membership. Neither requires a published
+                  // virtual fallback during lock-screen deferral.
+                  const bool restored = switched_adapter.pnp_id.empty() &&
                                         is_independent_source(*switched_source) &&
-                                        try_hardware_display_switch(display_names[display_p], device_id);
+                                        try_hardware_display_switch(display_names[display_p], device_id,
+                                                                    device_id ? nullptr : &*switched_source);
                   if (!restored && published &&
                       !source_matches_publication(switched_source, switched_output, published->device_id) &&
                       resolve_capture_device(published->device_id)) {
@@ -5008,7 +5026,11 @@ namespace video {
     bool hardware = platform_formats->avcodec_base_dev_type != AV_HWDEVICE_TYPE_NONE;
 
     const auto &video_format = encoder.codec_from_config(config);
+#ifdef _WIN32
+    const auto codec_flags = probe_flags ? *probe_flags : session_codec_flags(encoder, config);
+#else
     const auto codec_flags = probe_flags ? *probe_flags : video_format.capability_flags();
+#endif
     if (!codec_flags[encoder_t::PASSED] || (disp && !disp->is_codec_supported(video_format.name, config))) {
       BOOST_LOG(error) << encoder.name << ": "sv << video_format.name << " mode not supported"sv;
       return nullptr;
@@ -7522,7 +7544,8 @@ namespace video {
         return;
       }
 #ifdef _WIN32
-      enc_ptr = &capture_consumer_encoder(*enc_ptr, amd_initialization_fallback.legacy);
+      enc_ptr = &capture_consumer_encoder(*enc_ptr, amd_initialization_fallback.legacy ||
+                                                   config.private_capture_encoder == &amdvce_ffmpeg);
 #endif
       auto &encoder = *enc_ptr;
       const auto initialization_deadline = std::chrono::steady_clock::now() + 5s;

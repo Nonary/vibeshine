@@ -8745,21 +8745,24 @@ namespace VDISPLAY_SUNSHINE {
   }
 
   bool is_permanent_display(const std::string &device_id) {
+    // Windows can report a successful but incomplete inventory during
+    // re-enumeration. Retry a missing device once, retaining all identity checks.
     auto &coordinator = platf::display_helper::Coordinator::instance();
-    auto devices = coordinator.enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
-    if (!devices) {
-      devices = coordinator.enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+    const auto find_container = [&]() -> std::optional<GUID> {
+      const auto devices = coordinator.enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
+      if (devices) {
+        for (const auto &device : *devices) {
+          if (device.m_info && equals_ci(device.m_device_id, device_id) && is_virtual_display_device(device)) {
+            return monitor_container_id_from_device_path(platf::from_utf8(device.m_monitor_device_path));
+          }
+        }
+      }
+      return std::nullopt;
+    };
+    auto container = find_container();
+    if (!container) {
+      container = find_container();
     }
-    if (!devices) {
-      return false;
-    }
-    const auto device = std::find_if(devices->begin(), devices->end(), [&](const auto &candidate) {
-      return candidate.m_info && equals_ci(candidate.m_device_id, device_id) && is_virtual_display_device(candidate);
-    });
-    if (device == devices->end()) {
-      return false;
-    }
-    const auto container = monitor_container_id_from_device_path(platf::from_utf8(device->m_monitor_device_path));
     const auto transport = control_transport_snapshot();
     if (!container || !transport || !transport->valid()) {
       return false;

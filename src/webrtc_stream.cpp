@@ -3514,7 +3514,7 @@ namespace webrtc_stream {
           preferred_virtual_adapter
         );
         // Display APPLY and any codec-driven owner rechecks share one deadline.
-        const auto display_start_deadline = std::chrono::steady_clock::now() +
+        const auto display_startup_deadline = std::chrono::steady_clock::now() +
                                             display_helper_integration::kStreamStartApplyVerificationTimeout;
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
@@ -3538,7 +3538,7 @@ namespace webrtc_stream {
             BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
           } else if (!display_helper_integration::apply(
                        *request, nullptr, {}, display_helper_integration::ApplyRetryPolicy::StreamStart,
-                       display_start_deadline)) {
+                       display_startup_deadline)) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing WebRTC stream startup with the existing display.";
           }
         }
@@ -3624,12 +3624,15 @@ namespace webrtc_stream {
           const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv ||
                                             !config::video.encoder.empty();
           for (int recheck = 0; capability_error; ++recheck) {
-            if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_start_deadline) {
+            if ((shutdown && shutdown->peek()) || std::chrono::steady_clock::now() >= display_startup_deadline) {
               break;
             }
             const auto output = display_device::map_output_name(launch_session->virtual_display_device_id);
+            bool preferred_confirmed = false;
             if (!output.empty() && display_device::output_is_active(output)) {
               const auto owner = platf::resolve_output_adapter(output);
+              preferred_confirmed = owner && preferred_virtual_adapter &&
+                                    platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
               if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
                 select_capture_adapter(owner);
                 capability_error = validate_selected_adapter();
@@ -3638,14 +3641,12 @@ namespace webrtc_stream {
             // A different owner can be visible while the render preference is
             // taking effect. Require a fresh owner observation even if WGC
             // has previously captured this output on the preferred adapter.
-            if (!capability_error || !preferred_virtual_adapter ||
-                *required_capture_adapter == platf::adapter_id_t {
-                  preferred_virtual_adapter.luid->HighPart, preferred_virtual_adapter.luid->LowPart
-                } || (!wait_for_codec_owner && recheck == 3)) {
+            if (!capability_error || !preferred_virtual_adapter || preferred_confirmed ||
+                (!wait_for_codec_owner && recheck == 3)) {
               break;
             }
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-              display_start_deadline - std::chrono::steady_clock::now());
+              display_startup_deadline - std::chrono::steady_clock::now());
             if (remaining <= std::chrono::milliseconds::zero()) {
               break;
             }

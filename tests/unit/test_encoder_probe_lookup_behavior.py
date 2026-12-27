@@ -338,7 +338,7 @@ probe_start = min(start_capture.index(marker) for marker in (
     '        if (!video::has_successful_encoder_probe())',
 ) if marker in start_capture)
 probe = start_capture[probe_start:start_capture.index('#else', probe_start)]
-deadline_start = start_capture.find('        const auto display_start_deadline')
+deadline_start = start_capture.find('        const auto display_startup_deadline')
 display_deadline = (start_capture[deadline_start:start_capture.index(';', deadline_start) + 1]
                     if deadline_start >= 0 else '')
 fake_clock = lambda code: code.replace('std::chrono::steady_clock::now()', 'mail::adapter_clock')
@@ -393,13 +393,20 @@ namespace policy { bool allow_generic_resume_fallback() { return false; } }
 }
 static bool create_virtual_display;
 static bool defer_virtual_display;
+#include <bitset>
 static std::function<void()> video_worker;
 namespace video {
 int active_hevc_mode = 1, active_pyrowave_mode = 1;
 int active_av1_mode = 1;
 bool last_encoder_probe_supported_ref_frames_invalidation = false;
-struct encoder_t {};
-static encoder_t verified_encoder;
+struct config_t;
+struct encoder_t {
+  using codec_flags_t = std::bitset<5>;
+  codec_flags_t bits {31};
+  const encoder_t &codec_from_config(const config_t &) const { return *this; }
+  codec_flags_t capability_flags() const { return bits; }
+};
+static encoder_t verified_encoder, amdvce_experimental, amdvce_ffmpeg;
 static std::atomic<encoder_t *> chosen_encoder {&verified_encoder};
 static std::mutex encoder_probe_mutex;
 struct config_t {
@@ -407,7 +414,9 @@ struct config_t {
   int framerate = 60;
   std::optional<platf::adapter_id_t> required_capture_adapter {};
   const encoder_t *private_capture_encoder = nullptr;
+  unsigned long private_codec_flags = 0, private_legacy_amf_flags = 0;
 };
+''' + definition('encoder_t::codec_flags_t session_codec_flags(', source) + r'''
 static bool replacement_supported;
 static bool validate_recovered_input(const config_t &candidate, const encoder_t &) {
   return replacement_supported && candidate.required_capture_adapter == platf::adapter_id_t {0, 123458};
@@ -993,7 +1002,7 @@ static void check_startup_codec_deadline(const SessionOptions &request, int hand
 static void check_amf_final_lookup() {
   using namespace video;
   for (const auto &confirmed_owner : {amd, nvidia}) {
-    for (const int misses : {1, 2}) {
+    for (const int misses : {1, 2, 3, 5}) {
       hybrid_setup(false);
       create_virtual_display = true;
       config::video.encoder = "amdvce_ffmpeg";
@@ -1007,7 +1016,10 @@ static void check_amf_final_lookup() {
       const bool on_amd = platf::adapter_luid_equal(confirmed_owner, amd);
       const auto error = web_start({"h264", false}, false);
       assert(error.has_value() != on_amd && "AMF startup must use the confirmed output owner after a final miss");
-      assert(probed_adapter == adapter_id_from_luid(confirmed_owner) && mail::adapter_waits == 10);
+      // The probe can also inspect the output. Require a fresh owner
+      // within the bounded wait, independent of the probe's lookup count.
+      assert(probed_adapter == adapter_id_from_luid(confirmed_owner) && lookups >= 11 + misses);
+      assert(mail::adapter_waits >= 10 && mail::adapter_waits <= 10 + std::max(0, misses - 2));
       if (!error) finish_video();
       assert(!state.pending_virtual_display_adapter_hint);
     }
@@ -1030,7 +1042,7 @@ static void check_amf_final_lookup() {
   assert(!web_start({"h264", false}, false) && "Allow the explicit H.264 encoder to follow a delayed owner");
   finish_video();
   assert(capture_adapter == adapter_id_from_luid(amd) && mail::adapter_waits == 14);
-  std::cout << "6 AMF adapter scenarios passed\n";
+  std::cout << "10 AMF adapter scenarios passed\n";
 }
 
 static void check_active_capabilities() {
@@ -1293,6 +1305,20 @@ static void check_confirmed_input(std::string_view scenario) {
     const auto black = make_black_display(announced);
     assert(black && black->capture_adapter_id() == new_target.required_adapter);
     assert(!probes);
+    // A later probe can replace even the same implementation's bits
+    // or clear its legacy rollback path before private initialization.
+    for (auto *selected : {&amdvce_ffmpeg, &amdvce_experimental, &new_encoder}) {
+      chosen_encoder = selected;
+      video::config_t negotiated {};
+      assert(bind_announced_input(input.get(), negotiated));
+      selected->bits.reset();
+      amdvce_ffmpeg.bits.reset();
+      assert(session_codec_flags(*selected, negotiated).all());
+      if (selected == &amdvce_experimental) assert(session_codec_flags(amdvce_ffmpeg, negotiated).all());
+      assert(session_codec_flags(*selected, {}).none());
+      selected->bits.set();
+      amdvce_ffmpeg.bits.set();
+    }
     const LUID restarted {123456, 0};
     const auto replacement = adapter_id_from_luid(restarted);
     const capture_config_t prior {.required_capture_adapter = new_target.required_adapter,
@@ -1312,8 +1338,9 @@ static void check_confirmed_input(std::string_view scenario) {
     confirm_capture_adapter(prior, {second});
     assert(state.verified_adapter == second);
     const auto recovered = adapter_id_from_luid({123458, 0});
-    confirm_capture_adapter({.required_capture_adapter = second, .capture_adapter_hint_lease = lease},
-                            {recovered}, second);
+    // Demand retains A after the verified A -> B restart. A later
+    // compatible replacement C must invalidate B for new private sessions.
+    confirm_capture_adapter(prior, {recovered}, prior.required_capture_adapter);
     video::config_t next {};
     assert(!bind_announced_input(input.get(), next) && !next.private_capture_encoder);
     replacement_supported = true;
