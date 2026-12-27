@@ -2511,6 +2511,13 @@ namespace platf {
     }
   }  // namespace
 
+  std::string confirmed_adapter_pnp_id(const LUID &luid) {
+    const auto id = query_adapter_pnp_id(luid);
+    if (!id || id->empty()) return {};
+    const auto resolved = resolve_adapter({}, *id);
+    return resolved && adapter_luid_equal(*resolved.luid, luid) ? *id : std::string {};
+  }
+
   std::vector<gpu_info_t> enumerate_gpus() {
     std::vector<gpu_info_t> result;
 

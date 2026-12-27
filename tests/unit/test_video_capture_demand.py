@@ -110,7 +110,7 @@ def fixture(root):
         'void confirm_capture_adapter(')).replace(
             '> lease)', '> lease = std::nullopt)', 1)
     renderer_state = '\n'.join(block(video, marker) for marker in (
-        'bool matches_published_replacement(', 'void remember_renderer(', 'void refresh_admissions(', 'void refresh_renderer(', 'void restore_published_adapter('))
+        'bool matches_published_replacement(', 'std::shared_ptr<platf::adapter_id_t> admit_renderer(', 'void refresh_admissions(', 'void refresh_renderer(', 'void restore_published_adapter('))
     rtsp_admission = block((root / 'src/rtsp.cpp').read_text(), 'bool launch_session_raise(')
     webrtc_source = (root / 'src/webrtc_stream.cpp').read_text()
     recovery_callback = block(webrtc_source, 'recovery_params.on_recovery_success = ')
@@ -367,6 +367,12 @@ adapter_resolution_t resolve_adapter(const std::string &name, const std::string 
   if (found == configured_adapters.end()) return {std::nullopt, {}, missing_identity_status};
   return {LUID {static_cast<std::uint32_t>(found->second), 0}, persistent_ids[found->second],
           adapter_resolution_status_e::resolved, adapter_descriptions[found->second]};
+}
+std::string confirmed_adapter_pnp_id(const LUID &luid) {
+  const auto id = persistent_ids[luid.LowPart];
+  if (id.empty()) return {};
+  const auto it = configured_adapters.find(id);
+  return it != configured_adapters.end() && it->second == static_cast<int>(luid.LowPart) ? id : std::string {};
 }
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
@@ -1151,6 +1157,16 @@ void check_recovered_panel_binding(bool returns_to_published_output, int shortcu
       } else if (shortcut == 5 || shortcut == 9) {
         check(probe_cache.pending_return && probe_cache.recovered_adapter && (*probe_cache.pending_return)(),
               "When CCD recovers, fresh input can verify the same source and lease");
+        const auto previous = probe_cache.pending_return;
+        bool checked_retirement = false;
+        platf::before_native_open = [&] {
+          checked_retirement = true;
+          check(!probe_cache.pending_return && previous && !(*previous)(),
+                "A delayed confirmation cannot publish the retired capture generation");
+        };
+        run.recreate();
+        platf::before_native_open = {};
+        check(checked_retirement, "Reinitialization releases the previously confirmed display");
         probe_cache.pending_return.reset();
       } else {
         check(probe_cache.verified_adapter == platf::adapter_id_t {0, static_cast<std::uint32_t>(returned)} &&
@@ -1461,7 +1477,7 @@ void check_replacement_demand_alias(std::string_view transition = "") {
   owners["requested-output"] = 2;
   run.recreate();
   check(run.disp && run.disp->adapter == 2, "Direct recovery opens the earlier replacement");
-  if (transition == "panel-retry") {
+  if (transition.starts_with("panel-retry")) {
     owners["requested-output"] = 6;
     run.recreate();
     platf::persistent_ids[5] = "current-pnp";
@@ -1477,10 +1493,16 @@ void check_replacement_demand_alias(std::string_view transition = "") {
     check(run.disp && run.disp->adapter == 3 && probe_cache.recovered_adapter == gpu(3),
           "Recovery admits a validated independent panel");
     probe_cache.recovered_renderer = std::make_shared<platf::adapter_id_t>(gpu(3));
-    auto panel = probe_cache.recovered_renderer;
+    const bool shared = transition == "panel-retry-same";
+    if (shared) {
+      platf::persistent_ids[3] = "current-pnp";
+      platf::configured_adapters["current-pnp"] = 3;
+    }
+    auto panel = probe_cache.admit_renderer(platf::confirmed_adapter_pnp_id({3, 0}), gpu(3));
     owners.erase("panel");
     display_device::active_devices.erase("panel-device");
     platf::persistent_ids[5] = "current-pnp";
+    platf::configured_adapters["current-pnp"] = 5;
     platf::fail_matching_opens = 2;
     run.recreate();
     check(run.disp && run.disp->adapter == 5 && !platf::fail_matching_opens, "Direct retry on the published renderer");
@@ -1489,8 +1511,8 @@ void check_replacement_demand_alias(std::string_view transition = "") {
     platf::configured_adapters["current-pnp"] = 7;
     platf::persistent_ids[7] = "current-pnp";
     run.recreate();
-    check(probe_cache.recovered_adapter == gpu(7) && *panel == gpu(3),
-          "The retry does not associate an admitted panel with a different device");
+    check(probe_cache.recovered_adapter == gpu(7) && *panel == gpu(shared ? 7 : 3),
+          "The retry refreshes the panel only on the same persistent device");
     return;
   }
   if (transition == "direct-restart" || transition == "direct-again") {
@@ -1528,12 +1550,25 @@ void check_replacement_demand_alias(std::string_view transition = "") {
   check(run.disp && run.disp->adapter == 6 && probe_cache.recovered_adapter == gpu(6),
         "Manual return admits a distinct replacement");
   probe_cache.recovered_renderer = std::make_shared<platf::adapter_id_t>(gpu(6));
-  const auto admitted = probe_cache.recovered_renderer;
+  const auto admitted = probe_cache.admit_renderer(platf::confirmed_adapter_pnp_id({6, 0}), gpu(6));
   run.switch_display_event->raise(1);
   run.recreate();
   platf::persistent_ids[5] = "earlier-pnp";
   platf::configured_adapters["earlier-pnp"] = 5;
   owners["requested-output"] = 5;
+  if (transition.starts_with("identity-")) {
+    platf::persistent_ids[5] = "current-pnp";
+    if (transition == "identity-conflict") platf::configured_adapters["current-pnp"] = 6;
+    else {
+      platf::configured_adapters.erase("current-pnp");
+      platf::missing_identity_status = transition == "identity-ambiguous" ?
+        platf::adapter_resolution_status_e::ambiguous : platf::adapter_resolution_status_e::unknown;
+    }
+    run.switch_display_event->raise(0);
+    run.recreate();
+    check(*admitted == gpu(6), "An unconfirmed PnP label cannot redirect an admission");
+    return;
+  }
   if (transition == "panel-gone" || transition == "return-intervening") {
     owners.erase("panel");
     display_device::active_devices.erase("panel-device");
@@ -1641,7 +1676,7 @@ int main(int argc, char **argv) {
     else if (scenario == "manual-replacement-restart") check_manual_replacement_restart();
     else if (scenario == "independent") check_fresh_recovery_cycle(scenario);
     else if (scenario == "direct-again" || scenario == "direct-restart" || scenario == "panel-gone" ||
-             scenario == "return-intervening" || scenario == "panel-retry")
+             scenario == "return-intervening" || scenario.starts_with("panel-retry") || scenario.starts_with("identity-"))
       check_replacement_demand_alias(scenario);
     else if (scenario == "replacement-demand-alias") check_replacement_demand_alias();
     else if (scenario == "fresh-after-current") check_fresh_recovery_cycle("after-current");
@@ -3157,6 +3192,11 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
 class VideoCaptureDemandTest(unittest.TestCase):
     def test_manual_replacement_restart(self):
         run_fixture(Path(__file__).resolve().parents[2], scenario='manual-replacement-restart')
+
+    def test_admitted_renderer_identity(self):
+        for transition in ("panel-retry-same", "identity-ambiguous", "identity-conflict", "identity-unknown"):
+            with self.subTest(transition=transition):
+                run_fixture(Path(__file__).resolve().parents[2], scenario=transition)
 
     def test_repeated_transitions(self):
         for transition in ("independent", "return-intervening", "panel-retry", "direct-restart", "direct-again", "panel-gone"):

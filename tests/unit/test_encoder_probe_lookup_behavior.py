@@ -119,6 +119,7 @@ struct resolution_t {
 };
 using adapter_resolution_t = resolution_t;
 static resolution_t configured, mapped, preferred;
+inline std::string confirmed_adapter_pnp_id(const LUID &) { return {}; }
 static std::function<resolution_t(const std::string &)> output_lookup;
 static int renderer_misses;
 inline resolution_t resolve_adapter(const std::string &, const std::string &) {
