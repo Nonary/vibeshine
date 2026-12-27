@@ -3617,6 +3617,11 @@ namespace webrtc_stream {
           return publication && publication->device_id == device_id &&
                  (!pending_output_override_lease || publication->lease == *pending_output_override_lease);
         };
+        const auto selection_is_current = [&] {
+          const auto shutdown = mail::process_shutdown_event();
+          return (!shutdown || !shutdown->peek()) &&
+                 (!automatic_adapter || deferred_virtual_capture || device_id.empty() || publication_is_current());
+        };
         const auto published_name = [&]() -> std::optional<std::string> {
           if (auto exact = display_device::active_display_name_for_device_id(device_id); exact && !exact->empty()) {
             return exact;
@@ -3694,9 +3699,12 @@ namespace webrtc_stream {
               materialized_probe_output = std::move(*output);
               break;
             }
-            if (!publication_is_current()) {
+            if (!selection_is_current()) {
               return std::string {"The virtual display changed during encoder selection."};
             }
+          }
+          if (!selection_is_current()) {
+            return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
           }
           select_capture_adapter(selected);
         }
@@ -3730,6 +3738,9 @@ namespace webrtc_stream {
           return validate_requested_video_capabilities(options);
         };
         auto capability_error = validate_selected_adapter(materialized_probe_output);
+        if (!selection_is_current()) {
+          return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+        }
         const auto hdr_policy = config::video.dd.hdr_request_override;
         const bool hdr_requested = hdr_policy == config::video_t::dd_t::hdr_request_override_e::force_on ||
           (hdr_policy != config::video_t::dd_t::hdr_request_override_e::force_off && options.hdr.value_or(false));
@@ -3760,7 +3771,8 @@ namespace webrtc_stream {
             // capability check even though it cannot fund another wait.
             const bool last_observation = display_startup_deadline - now < std::chrono::milliseconds(1);
             const bool final_observation = at_deadline || last_observation;
-            if (at_deadline && (!encoder_probe_failed || !publication_is_current())) {
+            if (!selection_is_current() ||
+                (at_deadline && (!encoder_probe_failed || !publication_is_current()))) {
               break;
             }
             const auto output = final_observation ? published_name().value_or(std::string {}) :
@@ -3768,18 +3780,18 @@ namespace webrtc_stream {
             bool preferred_confirmed = false;
             if (!output.empty() && display_device::output_is_active(output)) {
               const auto owner = platf::resolve_output_adapter(output);
-              if (final_observation &&
-                  ((shutdown && shutdown->peek()) || published_name() != output || !publication_is_current())) {
+              if (!selection_is_current()) {
                 break;
               }
-              preferred_confirmed = owner && preferred_virtual_adapter &&
-                                    platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
-              if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
-                select_capture_adapter(owner);
-                capability_error = validate_selected_adapter(final_observation ? output : std::string {});
-                if (final_observation && ((shutdown && shutdown->peek()) ||
-                                          published_name() != output || !publication_is_current())) {
-                  return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+              if (published_name() == output) {
+                preferred_confirmed = owner && preferred_virtual_adapter &&
+                                      platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
+                if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
+                  select_capture_adapter(owner);
+                  capability_error = validate_selected_adapter(final_observation ? output : std::string {});
+                  if (!selection_is_current() || published_name() != output) {
+                    return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+                  }
                 }
               }
             }
@@ -3805,6 +3817,9 @@ namespace webrtc_stream {
               std::this_thread::sleep_for(wait);
             }
           }
+        }
+        if (!selection_is_current()) {
+          return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
         }
         if (capability_error) {
           return capability_error;

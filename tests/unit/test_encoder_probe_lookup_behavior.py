@@ -23,6 +23,7 @@ cases = ('lookup', 'discovery', 'cleanup', 'power', 'webrtc', 'handoff', 'amf', 
          'owner-shutdown', 'input-recovered-return', 'amf-deadline', 'amf-deadline-control', 'amf-deadline-boundary',
          'published-input-restart', 'published-input-restart-control', 'published-input-restart-boundary')
 cases += ('fractional-av1-safety', 'fractional-amf-safety')
+cases += ('positive-av1-safety', 'positive-amf-safety', 'initial-owner-publication')
 parser.add_argument('--case', choices=cases)
 root = Path(__file__).resolve().parents[2]
 source = (root / 'src/video.cpp').read_text()
@@ -1202,9 +1203,33 @@ static void check_initial_owner_shutdown() {
   create_virtual_display = true;
   mail::on_adapter_wait = [] { mail::process_shutdown_event()->raise(true); };
   const auto error = web_start({"h264", false}, false);
-  if (!error) finish_video();
-  assert(mail::adapter_waits == 1 && mail::adapter_clock.time_since_epoch() == 50ms);
+  assert(error && !video_worker && mail::adapter_waits == 1 &&
+         mail::adapter_clock.time_since_epoch() == 50ms);
   mail::process_shutdown_event()->reset();
+}
+
+static void check_initial_owner_publication() {
+  for (const bool warm : {false, true}) for (const bool superseded : {false, true}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    if (warm) cache_gpu(amd);
+    mail::on_adapter_wait = [superseded] {
+      if (superseded) ++config::publication_lease;
+    };
+    platf::output_lookup = [](const std::string &) -> platf::resolution_t {
+      return {mail::adapter_waits ? nvidia : amd};
+    };
+    const auto error = web_start({"av1", false}, false);
+    if (superseded) {
+      assert(error && !video_worker && "A new publication cannot inherit the selected renderer");
+    } else {
+      assert(!error && video_worker);
+      finish_video();
+      assert(video::capture_adapter == adapter_id_from_luid(nvidia));
+    }
+    assert(mail::adapter_waits == 1);
+    config::publication_lease = 1;
+  }
 }
 
 static void check_preferred_codec_owner(std::string_view scenario) {
@@ -1302,6 +1327,45 @@ static void check_fractional_owner_safety(bool explicit_amf) {
     }
     assert(reads >= 2 && mail::adapter_waits == 0 &&
            mail::adapter_clock.time_since_epoch() == budget - 500us);
+    config::publication_lease = 1;
+    mail::process_shutdown_event()->reset();
+  }
+}
+
+static void check_positive_time_owner_safety(bool explicit_amf) {
+  using namespace video;
+  constexpr auto budget = display_helper_integration::kStreamStartApplyVerificationTimeout;
+  for (const auto scenario : {"stable"sv, "superseded"sv, "shutdown"sv}) for (bool warm : {false, true}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    mail::display_apply_elapsed = budget - 2ms;
+    const auto initial = explicit_amf ? nvidia : amd;
+    const auto replacement = explicit_amf ? amd : nvidia;
+    platf::preferred.luid = initial;
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {replacement, "virtual-output"};
+    if (explicit_amf) config::video.encoder = "amdvce_ffmpeg";
+    if (warm) cache_gpu(explicit_amf ? replacement : initial);
+    int reads = 0;
+    platf::output_lookup = [&](const std::string &output) -> platf::resolution_t {
+      assert(output == "virtual-output");
+      if (++reads == 1) {
+        mail::adapter_clock += 500us;
+        return {initial};
+      }
+      if (scenario == "superseded") ++config::publication_lease;
+      if (scenario == "shutdown") mail::process_shutdown_event()->raise(true);
+      return {replacement};
+    };
+    const auto error = web_start({explicit_amf ? "h264" : "av1", false}, false);
+    if (scenario == "stable") {
+      assert(!error && video_worker);
+      finish_video();
+      assert(capture_adapter == adapter_id_from_luid(replacement));
+    } else {
+      assert(error && !video_worker && "A positive-time lookup must keep the original publication and shutdown guard");
+    }
+    assert(reads >= 2 && mail::adapter_waits == 0 &&
+           mail::adapter_clock.time_since_epoch() == budget - 1500us);
     config::publication_lease = 1;
     mail::process_shutdown_event()->reset();
   }
@@ -1976,6 +2040,9 @@ int main(int argc, char **argv) {
   }
   else if (name == "fractional-av1-safety") check_fractional_owner_safety(false);
   else if (name == "fractional-amf-safety") check_fractional_owner_safety(true);
+  else if (name == "positive-av1-safety") check_positive_time_owner_safety(false);
+  else if (name == "positive-amf-safety") check_positive_time_owner_safety(true);
+  else if (name == "initial-owner-publication") check_initial_owner_publication();
   else if (name == "materialized-owner") { check_materialized_owner(); check_superseded_mapping(); check_disabled_request(); check_owner_at_deadline(); }
   else if (name == "amf-deadline") check_amf_at_deadline("moves");
   else if (name == "amf-deadline-control") check_amf_at_deadline("control");
@@ -2052,6 +2119,15 @@ class EncoderProbeLookupTest(unittest.TestCase):
 
     def test_fractional_amf_owner_safety(self):
         run_cases('fractional-amf-safety')
+
+    def test_positive_av1_owner_safety(self):
+        run_cases('positive-av1-safety')
+
+    def test_positive_amf_owner_safety(self):
+        run_cases('positive-amf-safety')
+
+    def test_initial_owner_publication(self):
+        run_cases('initial-owner-publication')
 
     def test_amf_at_deadline(self):
         run_cases('amf-deadline')

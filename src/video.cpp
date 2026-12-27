@@ -472,7 +472,12 @@ namespace video {
       }
 
       void refresh_renderer(platf::adapter_id_t previous, platf::adapter_id_t actual) {
-        if (matches_published_replacement(previous)) {
+        if (verified_adapter == previous || original_probe_adapter == previous) {
+          // A replacement can retain the original capture demand. That
+          // demand does not make its private renderer the original GPU's.
+          verified_adapter = actual;
+          if (verified_renderer) *verified_renderer = actual;
+        } else if (matches_published_replacement(previous)) {
           // An admission on this device can update in place. A temporary
           // panel on a different device keeps its own renderer snapshot.
           if (recovered_adapter == published_replacement) {
@@ -480,9 +485,6 @@ namespace video {
             if (recovered_renderer) *recovered_renderer = actual;
           }
           published_replacement = actual;
-        } else if (verified_adapter == previous || original_probe_adapter == previous) {
-          verified_adapter = actual;
-          if (verified_renderer) *verified_renderer = actual;
         }
       }
 
@@ -3841,7 +3843,8 @@ namespace video {
               config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty() &&
               adapter != producer_config.required_capture_adapter &&
               (state.verified_adapter == producer_config.required_capture_adapter ||
-               state.original_probe_adapter == producer_config.required_capture_adapter)) {
+               state.original_probe_adapter == producer_config.required_capture_adapter ||
+               state.matches_published_replacement(*producer_config.required_capture_adapter))) {
             if (restarted && !state.recovered_adapter) {
               // The native open established the same persistent GPU after a restart.
               state.refresh_renderer(*producer_config.required_capture_adapter, adapter);
