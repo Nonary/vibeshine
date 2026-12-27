@@ -444,6 +444,7 @@ namespace video {
       std::optional<platf::adapter_id_t> original_probe_adapter;
       // A live replacement is proven only for its current stream format.
       std::optional<platf::adapter_id_t> recovered_adapter;
+      std::optional<platf::adapter_id_t> recovery_origin;
 #ifdef _WIN32
       std::optional<LUID> pending_virtual_display_adapter_hint;
       std::uint64_t pending_virtual_display_adapter_hint_lease = 0;
@@ -886,6 +887,7 @@ namespace video {
       // Demand can keep its original binding through multiple driver resets.
       state.original_probe_adapter = state.verified_adapter;
       state.recovered_adapter.reset();
+      state.recovery_origin.reset();
       if (success) {
         if (!key.adapter_identity_resolved) {
           state.valid = false;
@@ -2881,6 +2883,17 @@ namespace video {
   }
 
 #ifdef _WIN32
+  const encoder_t &capture_consumer_encoder(const encoder_t &encoder, bool amf_uses_legacy) {
+    if (&encoder == &amdvce_experimental && amf_uses_legacy) {
+      return amdvce_ffmpeg;
+    }
+    if (&encoder == &amdvce_ffmpeg && !amf_uses_legacy && config::video.encoder.empty() &&
+        native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
+      return amdvce_experimental;
+    }
+    return encoder;
+  }
+
   static bool validate_recovered_input(const config_t &config, const encoder_t &encoder);
 
   bool bind_verified_input_encoder(config_t &config, bool handoff_restricted) {
@@ -2924,6 +2937,9 @@ namespace video {
         (config.chromaSamplingType == 1 && !caps.yuv444_for_codec[config.videoFormat])) {
       return false;
     }
+    // Freeze the effective implementation, including an eligible
+    // automatic AMF retry, before testing the private producer.
+    encoder = &capture_consumer_encoder(*encoder, false);
     if (state.recovered_adapter) {
       // A compatible live reopen is not a full probe. Test the private
       // producer on its exact replacement without advertising new modes.
@@ -2967,6 +2983,7 @@ namespace video {
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto lease = ++state.next_pending_virtual_display_adapter_hint_lease;
     state.recovered_adapter.reset();
+    state.recovery_origin.reset();
     state.pending_virtual_display_adapter_hint = adapter_luid;
     state.pending_virtual_display_adapter_hint_lease = lease;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3006,6 +3023,7 @@ namespace video {
       return false;
     }
     state.recovered_adapter.reset();
+    state.recovery_origin.reset();
     state.pending_virtual_display_adapter_hint.reset();
     state.pending_virtual_display_adapter_hint_lease = 0;
     state.pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -3042,10 +3060,13 @@ namespace video {
     if (state.pending_virtual_display_adapter_hint_lease == *config.capture_adapter_hint_lease) {
       // The producer can retain the original demand through multiple
       // same-device reopens before falling back to explicit validation.
-      if (replaced && (state.recovered_adapter == replaced || state.verified_adapter == replaced ||
-                       state.original_probe_adapter == replaced)) {
+      if (replaced && (state.recovered_adapter == replaced || state.recovery_origin == replaced ||
+                       state.verified_adapter == replaced || state.original_probe_adapter == replaced)) {
+        state.recovery_origin = adapter;
         state.recovered_adapter = adapter;
-      } else if (same_device && state.recovered_adapter == config.required_capture_adapter) {
+      } else if (same_device && state.recovered_adapter &&
+                 (state.recovered_adapter == config.required_capture_adapter ||
+                  state.recovery_origin == config.required_capture_adapter)) {
         state.recovered_adapter = adapter;
       } else if (same_device && !state.recovered_adapter &&
                  (state.verified_adapter == config.required_capture_adapter ||
@@ -3335,17 +3356,6 @@ namespace video {
   }
 
 #ifdef _WIN32
-  const encoder_t &capture_consumer_encoder(const encoder_t &encoder, bool amf_uses_legacy) {
-    if (&encoder == &amdvce_experimental && amf_uses_legacy) {
-      return amdvce_ffmpeg;
-    }
-    if (&encoder == &amdvce_ffmpeg && !amf_uses_legacy && config::video.encoder.empty() &&
-        native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
-      return amdvce_experimental;
-    }
-    return encoder;
-  }
-
   encoder_t::codec_flags_t session_codec_flags(const encoder_t &encoder, const config_t &config) {
     if (config.private_capture_encoder == &encoder) {
       return encoder_t::codec_flags_t {config.private_codec_flags};
@@ -3784,7 +3794,7 @@ namespace video {
              published_capture_source(output, *device_id) == source;
     };
 
-    const auto validate_opened_adapter = [&]() {
+    const auto validate_opened_adapter = [&](std::optional<platf::adapter_id_t> replaced = std::nullopt) {
       if (rebound_startup_adapter) {
         if (!switched_source && !validate_capture_encoder(disp, true)) {
           BOOST_LOG(error) << "The virtual output's capture adapter could not validate the negotiated encoder settings.";
@@ -3794,7 +3804,7 @@ namespace video {
         producer_config.deferred_virtual_capture = false;
         rebound_startup_adapter = false;
       }
-      confirm_capture_adapter(producer_config, *disp);
+      confirm_capture_adapter(producer_config, *disp, replaced);
       return true;
     };
 
@@ -4442,6 +4452,7 @@ namespace video {
               }
 
 #ifdef _WIN32
+              std::optional<platf::adapter_id_t> replaced_panel_adapter;
               bool opened_deferred_recovery_fallback = false;
               if (!disp && !required_reopen && !switched_index) {
                 disp = open_deferred_recovery_fallback(display_names[display_p]);
@@ -4471,6 +4482,12 @@ namespace video {
                                         is_independent_source(*switched_source) &&
                                         try_hardware_display_switch(display_names[display_p], device_id,
                                                                     device_id ? nullptr : &*switched_source);
+                  if (restored && disp->capture_adapter_id() != producer_config.required_capture_adapter) {
+                    // This reopens the same independent panel after the
+                    // saved binding failed. Publish only after final source
+                    // and lease checks, never for an ordinary manual switch.
+                    replaced_panel_adapter = producer_config.required_capture_adapter;
+                  }
                   if (!restored && published &&
                       !source_matches_publication(switched_source, switched_output, published->device_id) &&
                       resolve_capture_device(published->device_id)) {
@@ -4533,7 +4550,7 @@ namespace video {
                   using_deferred_recovery_fallback = false;
                 }
                 // The lock-screen panel borrows a capture adapter until the virtual output is published.
-                if (!opened_deferred_recovery_fallback && !validate_opened_adapter()) {
+                if (!opened_deferred_recovery_fallback && !validate_opened_adapter(replaced_panel_adapter)) {
                   return;
                 }
                 if (reopened_renderer) {

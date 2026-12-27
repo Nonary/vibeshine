@@ -235,9 +235,9 @@ namespace webrtc_stream {
       }
 
       if (config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
-        // Confirm an inconclusive final observation without extending the
-        // polling wait or using an owner seen before a possible handoff.
-        if (!owner && !(shutdown && shutdown->peek())) {
+        // The last nonpreferred sample is provisional. Take a fresh
+        // observation before publishing a lease or consulting the cache.
+        if (!(shutdown && shutdown->peek())) {
           owner = lookup_owner();
         }
         if (owner) {
@@ -3641,7 +3641,10 @@ namespace webrtc_stream {
             // A different owner can be visible while the render preference is
             // taking effect. Require a fresh owner observation even if WGC
             // has previously captured this output on the preferred adapter.
-            if (!capability_error || !preferred_virtual_adapter || preferred_confirmed ||
+            // The preferred renderer can itself be incompatible with an
+            // explicit encoder. Continue looking for a compatible owner.
+            if (!capability_error || !preferred_virtual_adapter ||
+                (preferred_confirmed && config::video.encoder.empty()) ||
                 (!wait_for_codec_owner && recheck == 3)) {
               break;
             }

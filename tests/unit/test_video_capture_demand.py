@@ -627,7 +627,7 @@ using encoder_probe_adapter_hint_lease_t = unsigned;
 struct {
   std::mutex mutex;
   std::optional<LUID> pending_virtual_display_adapter_hint;
-  std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter;
+  std::optional<platf::adapter_id_t> verified_adapter, original_probe_adapter, recovered_adapter, recovery_origin;
   unsigned pending_virtual_display_adapter_hint_lease = 1;
   bool capture_adapter_handoff_pending = true;
 } probe_cache;
@@ -1949,6 +1949,33 @@ int main(int argc, char **argv) {
     display_device::final_panel_conflict = {};
     display_device::active_devices.erase("another-panel");
     display_device::active_devices["panel-device"] = "panel";
+  }
+  for (const bool associated : {true, false}) {
+    run_t run(true);
+    run.display_names.emplace_back("panel");
+    owners["requested-output"] = nvidia;
+    owners["panel"] = associated ? nvidia : amd;
+    platf::persistent_ids.clear();
+    probe_cache.verified_adapter = platf::adapter_id_t {0, nvidia};
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    compatible_adapters = {amd, new_amd};
+    auto client = run.add(60, 0, nvidia, capture_source_e::active_output, true);
+    run.start();
+    run.switch_display_event->raise(1);
+    run.tick();
+    check(run.disp && platf::opened_output == "panel" && !probe_cache.recovered_adapter,
+          "A manual panel switch alone does not rebind private Input");
+    owners["panel"] = new_amd;
+    validated_adapter = 0;
+    run.recreate();
+    check(run.disp && run.disp->adapter == new_amd && validated_adapter == new_amd,
+          "The same independent panel reopens on a validated renderer without a persistent ID");
+    check(associated ? probe_cache.recovered_adapter == platf::adapter_id_t {0, new_amd} : !probe_cache.recovered_adapter,
+          "A recovered panel replaces only the corresponding private Input binding");
+    probe_cache.recovered_adapter.reset();
+    probe_cache.recovery_origin.reset();
+    compatible_adapters.clear();
   }
   for (const std::string_view mode : {"panel", "stable", "changed", "subset-before",
                                       "subset-after", "subset-final", "subset-retained", "subset-persistent"}) {

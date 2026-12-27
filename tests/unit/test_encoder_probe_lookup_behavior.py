@@ -417,9 +417,12 @@ struct config_t {
   unsigned long private_codec_flags = 0, private_legacy_amf_flags = 0;
 };
 ''' + definition('encoder_t::codec_flags_t session_codec_flags(', source) + r'''
+static std::atomic_bool native_amf_probe_retry_allowed {false};
+''' + definition('const encoder_t &capture_consumer_encoder(', source) + r'''
 static bool replacement_supported;
 static bool validate_recovered_input(const config_t &candidate, const encoder_t &) {
-  return replacement_supported && candidate.required_capture_adapter == platf::adapter_id_t {0, 123458};
+  return replacement_supported && candidate.required_capture_adapter &&
+         candidate.required_capture_adapter->low_part >= 123458;
 }
 ''' + (definition('bool bind_verified_input_encoder(', source) if 'bool bind_verified_input_encoder(' in source else
        definition('bool bind_verified_input_yuv444(', source)) + r'''
@@ -929,10 +932,11 @@ static void check_handoff() {
     if (error.has_value() == moves) std::cerr << "AV1 handoff scenario: " << mode << '\n';
     assert(error.has_value() != moves && "AV1 must follow a confirmed handoff and reject a stale WGC identity");
     constexpr auto startup_waits = display_helper_integration::kStreamStartApplyVerificationTimeout / 50ms;
-    const int expected_waits = !automatic ? 0 : mode == "handoff" ? 10 : mode == "steady" ? startup_waits : 11;
-    assert(mail::adapter_waits == expected_waits && probes == (moves ? 2 : 1));
+    const int expected_waits = !automatic ? 0 : moves ? 10 : mode == "steady" ? startup_waits : 11;
+    // A confirmed handoff before the first probe uses the verified NVIDIA cache.
+    assert(mail::adapter_waits == expected_waits && probes == (mode == "handoff" ? 0 : moves ? 2 : 1));
     if (mode == "shutdown") {
-      assert(lookups == 12 && !video_worker && !state.pending_virtual_display_adapter_hint);
+      assert(lookups == 13 && !video_worker && !state.pending_virtual_display_adapter_hint);
       mail::process_shutdown_event()->reset();
     }
     if (!error) {
@@ -940,7 +944,19 @@ static void check_handoff() {
       assert(video::capture_adapter == adapter_id_from_luid(nvidia));
     }
   }
-  std::cout << "13 virtual capture handoff scenarios passed\n";
+  for (bool warm : {false, true}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    if (warm) cache_gpu(nvidia);
+    int observations = 0;
+    platf::output_lookup = [&](const std::string &) -> platf::resolution_t {
+      return {++observations <= 11 ? amd : nvidia};
+    };
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(capture_adapter == adapter_id_from_luid(nvidia) && probes == (warm ? 0 : 1));
+  }
+  std::cout << "15 virtual capture handoff scenarios passed\n";
 }
 
 static void check_late_av1() {
@@ -1019,7 +1035,9 @@ static void check_amf_final_lookup() {
       // The probe can also inspect the output. Require a fresh owner
       // within the bounded wait, independent of the probe's lookup count.
       assert(probed_adapter == adapter_id_from_luid(confirmed_owner) && lookups >= 11 + misses);
-      assert(mail::adapter_waits >= 10 && mail::adapter_waits <= 10 + std::max(0, misses - 2));
+      constexpr auto startup_waits = display_helper_integration::kStreamStartApplyVerificationTimeout / 50ms;
+      assert(on_amd ? mail::adapter_waits >= 10 && mail::adapter_waits <= 10 + std::max(0, misses - 2) :
+                      mail::adapter_waits == startup_waits);
       if (!error) finish_video();
       assert(!state.pending_virtual_display_adapter_hint);
     }
@@ -1042,7 +1060,19 @@ static void check_amf_final_lookup() {
   assert(!web_start({"h264", false}, false) && "Allow the explicit H.264 encoder to follow a delayed owner");
   finish_video();
   assert(capture_adapter == adapter_id_from_luid(amd) && mail::adapter_waits == 14);
-  std::cout << "10 AMF adapter scenarios passed\n";
+  for (int delay : {1, 14}) {
+    hybrid_setup(false);
+    create_virtual_display = true;
+    config::video.encoder = "amdvce_ffmpeg";
+    platf::dxgi::wgc = platf::dxgi::wgc_adapter_identity_t {amd, "virtual-output"};
+    platf::output_lookup = [delay](const std::string &) -> platf::resolution_t {
+      return {mail::adapter_waits >= delay ? amd : nvidia};
+    };
+    assert(!web_start({"h264", false}, false));
+    finish_video();
+    assert(capture_adapter == adapter_id_from_luid(amd) && mail::adapter_waits == delay);
+  }
+  std::cout << "12 AMF adapter scenarios passed\n";
 }
 
 static void check_active_capabilities() {
@@ -1346,6 +1376,24 @@ static void check_confirmed_input(std::string_view scenario) {
     replacement_supported = true;
     assert(bind_announced_input(input.get(), next) && next.required_capture_adapter == recovered);
     assert(make_black_display(next)->capture_adapter_id() == recovered && state.verified_adapter == second);
+    const capture_config_t rebased {.required_capture_adapter = recovered,
+                                    .required_capture_adapter_pnp_id = "recovered-pnp",
+                                    .capture_adapter_hint_lease = lease};
+    for (unsigned long id : {123459ul, 123460ul}) {
+      platf::configured.luid = LUID {id, 0};
+      const auto observed = adapter_id_from_luid(*platf::configured.luid);
+      confirm_capture_adapter(rebased, {observed});
+      video::config_t after_restart {};
+      assert(bind_announced_input(input.get(), after_restart) && after_restart.required_capture_adapter == observed);
+    }
+    chosen_encoder = &amdvce_ffmpeg;
+    native_amf_probe_retry_allowed = true;
+    video::config_t native {};
+    assert(bind_announced_input(input.get(), native) && native.private_capture_encoder == &amdvce_experimental);
+    native_amf_probe_retry_allowed = false;
+    video::config_t legacy {};
+    assert(bind_announced_input(input.get(), legacy) && legacy.private_capture_encoder == &amdvce_ffmpeg);
+    chosen_encoder = &new_encoder;
   }
   if (scenario == "offer") {
     for (const int codec : {1, 2}) {
