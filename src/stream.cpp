@@ -2987,7 +2987,7 @@ namespace stream {
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+              if (pyrowave_session || pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
                   ratecontrol_frame_packets_sent == 0) {
                 auto due = ratecontrol_frame_start + frame_pacing_delay(ratecontrol_frame_packets_sent);
 
@@ -2996,7 +2996,7 @@ namespace stream {
                   auto sleep_time = due - now;
                   ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
                   const auto sleep_start = std::chrono::steady_clock::now();
-                  if (pacing_ceiling > 0) {
+                  if (pyrowave_session || pacing_ceiling > 0) {
                     if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
                           [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
                       throw video_send_failed_t {true, unsigned(blockIndex), 0};
@@ -3021,6 +3021,11 @@ namespace stream {
 
               frame_send_batch_latency_logger.first_point_now();
               const auto send_start = std::chrono::steady_clock::now();
+              if (pyrowave_session) {
+                // Start each batch's pacing interval at its actual submission.
+                // A late send or wakeup must not make later batches due early.
+                ratecontrol_frame_start = send_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
+              }
               if (!burst_first_send) {
                 burst_first_send = send_start;
               }

@@ -125,9 +125,89 @@ std::pair<size_t, size_t> pace(int cap, bool encrypted = false, bool pyro = fals
 std::uint64_t sender_delay(int cap, bool encrypted = false, bool pyro = false, std::uint64_t packets = 1) {
   return pace(cap, encrypted, pyro, 1408, packets, true).first;
 }
-bool checks_deadline(int pacing_ceiling, size_t ratecontrol_group_packets_sent, size_t ratecontrol_frame_packets_sent, size_t ratecontrol_packets_in_1ms) {
+bool checks_deadline(int pacing_ceiling, size_t ratecontrol_group_packets_sent, size_t ratecontrol_frame_packets_sent, size_t ratecontrol_packets_in_1ms,
+                     bool pyrowave_session = false) {
   return @CONDITION@;
 }
+
+#if @FRACTIONAL@
+struct PyroWaveBatchTimeline {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point fake_now {};
+  Clock::time_point ratecontrol_next_frame_start {};
+
+  std::vector<Clock::time_point> send_frame(int pacing_ceiling, const std::vector<size_t> &accepted,
+                                           std::chrono::nanoseconds first_send_time = 10us) {
+    using stream::wait_for_video_pacing;
+    constexpr bool pyrowave_session = true;
+    constexpr size_t ratecontrol_packets_in_1ms = 209;
+    constexpr size_t datagram_size = 1408;
+    const auto ratecontrol_pace = pacing::packet_pace_t::fixed(ratecontrol_packets_in_1ms);
+    struct Timer {
+      Clock::time_point &now;
+      bool early_wake = true;
+      void sleep_for(Clock::duration delay) {
+        now += early_wake ? delay / 2 : delay;
+        early_wake = false;
+      }
+    } fake_timer {fake_now};
+    auto *timer = &fake_timer;
+    struct Logger {
+      void collect_and_log(double) {}
+    } ratecontrol_sleep_logger, ratecontrol_late_logger;
+    struct video_send_failed_t { bool cancelled; unsigned block; size_t packets_accepted; };
+    const auto send_cancelled = [] { return false; };
+    const auto blockIndex = 0u;
+    std::optional<Clock::time_point> burst_first_send;
+    double burst_sleep_ms = 0;
+    std::vector<Clock::time_point> send_times;
+@FRAME_DELAY@
+@FRAME_CLOCK@
+    for (const auto packets : accepted) {
+@PACE_WAIT@
+@PACE_START@
+      send_times.push_back(send_start);
+      fake_now += send_times.size() == 1 ? first_send_time : 10us;
+      // Only the accepted prefix counts if the socket refuses the rest of a batch.
+      const struct { size_t packets_accepted; } send_result {packets};
+@PACE_ACCOUNT@
+    }
+    return send_times;
+  }
+};
+
+TEST(VideoPacingIntegration, PyroWaveSpacesBatchesBeforeTheFirstMillisecond) {
+  PyroWaveBatchTimeline sender;
+  const auto sent = sender.send_frame(0, {46, 46, 46, 46, 46});
+  ASSERT_EQ(sent.size(), 5u);
+  EXPECT_EQ(sent.back() - sent.front(), std::chrono::nanoseconds(184'000'000 / 209));
+}
+
+TEST(VideoPacingIntegration, PyroWaveDoesNotSpendExpiredSendSlotsAfterAStall) {
+  for (const int ceiling : {0, 2'000'000}) {
+    SCOPED_TRACE(ceiling);
+    PyroWaveBatchTimeline sender;
+    std::vector<size_t> accepted(17, 46);
+    accepted.push_back(19);  // 801 packets including the short last batch.
+    const auto sent = sender.send_frame(ceiling, accepted, 5ms);
+    ASSERT_EQ(sent.size(), accepted.size());
+    EXPECT_EQ(sent[1] - sent[0], 5ms);
+    const auto batch_time = ceiling == 0 ? 46'000'000 / 209 : 259'072;
+    for (size_t i = 2; i < sent.size(); ++i) {
+      EXPECT_GE(sent[i] - sent[i - 1], std::chrono::nanoseconds(batch_time)) << "batch " << i;
+    }
+  }
+}
+
+TEST(VideoPacingIntegration, PyroWaveCarriesAcceptedPrefixDebtToTheNextFrameAfterAStall) {
+  PyroWaveBatchTimeline sender;
+  const auto sent = sender.send_frame(2'000'000, {46, 3}, 5ms);
+  const auto next = sender.send_frame(2'000'000, {46});
+  ASSERT_EQ(next.size(), 1u);
+  EXPECT_EQ(next.front() - sent.back(), 16'896ns);
+}
+#endif
+
 void reset(int cap) { config::stream = {}; config::stream.pacing_max_bitrate_kbps = cap; broadcast.value = std::make_shared<Broadcast>(); }
 void attach(session_t &session) { session.broadcast_ref = broadcast.value; }
 

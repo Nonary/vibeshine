@@ -53,17 +53,30 @@ if updated:
 else:
     pacer = section('        size_t pacing_bps;', '        if (pyrowave_session) {')
     clamp = ''
-batches = section('        size_t max_batch_size_bytes =', '        // Don\'t ignore the last ratecontrol group')
-frame_delay = '' if fractional else '''
+batch_end = ('        const auto frame_pacing_delay =' if fractional
+             else '        // Don\'t ignore the last ratecontrol group')
+batches = section('        size_t max_batch_size_bytes =', batch_end)
+frame_delay = section(batch_end, '        // Don\'t ignore the last ratecontrol group') if fractional else '''
     const auto frame_pacing_delay = [&](std::uint64_t packets_sent) {
       return std::chrono::nanoseconds(1'000'000 * packets_sent / ratecontrol_packets_in_1ms);
     };'''
 if fractional:
-    assert source.count('frame_pacing_delay(ratecontrol_frame_packets_sent)') == 3
+    assert source.count('frame_pacing_delay(ratecontrol_frame_packets_sent)') >= 3
     assert 'if (!wait_for_video_pacing(due,' in source
     assert 'throw video_send_failed_t {true, unsigned(blockIndex), 0};' in source
 pacing_at = source.index('              // Do pacing within the frame.')
 condition = section('              if (', ') {', pacing_at).strip()[len('if ('):]
+pacing_fixtures = {}
+if fractional:
+    for key, begin, end in (
+        ('FRAME_CLOCK', '        auto ratecontrol_frame_start =', '        // RTP uses'),
+        ('PACE_WAIT', '              // Do pacing within the frame.', '              size_t current_batch_size ='),
+        ('PACE_START', '              const auto send_start =', '              int datagram_error ='),
+        ('PACE_ACCOUNT', '              ratecontrol_group_packets_sent +=', '              if (!send_result.sent)'),
+    ):
+        pacing_fixtures[key] = (section(begin, end, pacing_at if key != 'FRAME_CLOCK' else 0)
+                                .replace('[] { return std::chrono::steady_clock::now(); }', '[&] { return fake_now; }')
+                                .replace('std::chrono::steady_clock::now()', 'fake_now'))
 fec_count = section('      auto payload_size = payload.size();', '\n      // If we need to store a zero-padded data shard', source.index('static fec_t encode('))
 splitter = section('        // The max number of data shards per block', '\n      }\n\n      // Pace standard video')
 detail_max = re.search(r'constexpr int MAX_DETAIL_FEC_PERCENTAGE = \d+;', read('src/pyrowave_policy.h')).group()
@@ -114,6 +127,7 @@ for key, text in {'CONTROLS': controls, 'RATECONTROL': ratecontrol, 'HELPERS': h
                   'UPDATE_COUNT': '.sessions_updated' if session_limits else '', 'PACER': pacer, 'CLAMP': clamp,
                   'BATCHES': batches, 'FRAME_DELAY': frame_delay, 'CONDITION': condition, 'FEC_COUNT': fec_count, 'SPLITTER': splitter,
                   'DETAIL_MAX': detail_max, 'UPDATED': '1' if updated else '0',
+                  'FRACTIONAL': '1' if fractional else '0', **pacing_fixtures,
                   'RATE_HELPERS': ('using stream::video_pacing_batch_packets; using stream::video_pacing_delay_ns;' if fractional else 'using stream::video_pacing_packets_per_ms;'),
                   'HTTP_HANDLER': http_handler, 'RTSP_MAPPING': rtsp_mapping,
                   'PYRO_LIMITS': video[pyro_limits_at:pyro_limits_end], 'PYRO_UPDATE': video[pyro_update_at:pyro_update_end]}.items():
