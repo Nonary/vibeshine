@@ -3144,7 +3144,8 @@ int main(int argc, char **argv) {
 '''
 
 
-def run_fixture(root, compiler='g++', scenario=None):
+def run_fixture(root, compiler='g++', scenario=None, include_dirs=()):
+    includes = ['-I' + path for path in include_dirs if path]
     text = fixture(root)
     # Before the repair these helpers do not exist. They are unused by the
     # shipping callback, allowing the exact same fixture to expose its behavior.
@@ -3171,14 +3172,14 @@ constexpr LONG ERROR_NOT_SUPPORTED = 50;
         config_source = directory / 'config_declarations.cpp'
         config_source.write_text(config_declaration_fixture(root))
         config_check = subprocess.run([compiler, '-std=c++23', '-fsyntax-only', '-I' + str(directory),
-                                       '-I' + str(root), '-I' + str(root / 'src'), str(config_source)],
+                                       '-I' + str(root), '-I' + str(root / 'src'), *includes, str(config_source)],
                                       capture_output=True, text=True)
         if config_check.returncode:
             raise AssertionError(config_check.stderr)
         source = directory / 'fixture.cpp'
         source.write_text(text)
         binary = directory / 'fixture'
-        build = subprocess.run([compiler, '-std=c++23', '-pthread', '-I' + str(root), str(source),
+        build = subprocess.run([compiler, '-std=c++23', '-pthread', '-I' + str(root), *includes, str(source),
                                 str(root / 'src/video_policy.cpp'), '-o', str(binary)],
                                capture_output=True, text=True)
         if build.returncode:
@@ -3268,4 +3269,5 @@ class VideoCaptureDemandTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    run_fixture(Path(sys.argv[1]).resolve(), sys.argv[2] if len(sys.argv) > 2 else 'g++')
+    run_fixture(Path(sys.argv[1]).resolve(), sys.argv[2] if len(sys.argv) > 2 else 'g++',
+                include_dirs=sys.argv[3].split(';') if len(sys.argv) > 3 else ())
