@@ -842,13 +842,13 @@ sunshine_register_component(NAME test_component_mouse_policy TEST_SOURCE unit/te
 sunshine_register_component(NAME test_component_platform_common TEST_SOURCE unit/platform/test_common.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/common_services.cpp")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR)
+        set(_sunshine_test_libvirtualdisplay_source "${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}")
+    else()
+        set(_sunshine_test_libvirtualdisplay_source
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/libvirtualdisplay")
+    endif()
     if(NOT TARGET sunshine_libvirtualdisplay_uapi)
-        if(SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR)
-            set(_sunshine_test_libvirtualdisplay_source "${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}")
-        else()
-            set(_sunshine_test_libvirtualdisplay_source
-                    "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/libvirtualdisplay")
-        endif()
         set(_sunshine_test_vibeshine_drm_uapi_dir
                 "${_sunshine_test_libvirtualdisplay_source}/linux/vibeshine-drm")
         if(NOT EXISTS "${_sunshine_test_vibeshine_drm_uapi_dir}/vibeshine_drm_uapi.h")
@@ -1043,8 +1043,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
-                "${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}")
+                --driver-source "${_sunshine_test_libvirtualdisplay_source}")
         set_tests_properties(test_component_display_capture_admission PROPERTIES LABELS "component")
+        add_test(NAME test_component_display_capture_admission_wgc_hdr_error
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                wgc-hdr-error --driver-source "${_sunshine_test_libvirtualdisplay_source}")
+        set_tests_properties(test_component_display_capture_admission_wgc_hdr_error PROPERTIES LABELS "component")
         add_test(NAME test_component_vhf_gamepad_input_replay
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_vhf_gamepad_input_replay.py"

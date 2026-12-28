@@ -3,17 +3,24 @@
 Compile the actual apply wrapper with deterministic helper/transport fakes so
 Windows startup ordering and failure behavior can also be checked on Linux.
 """
+import argparse
 import pathlib
 import subprocess
 import sys
 import tempfile
 
-root = pathlib.Path(sys.argv[1]).resolve()
-compiler = sys.argv[2] if len(sys.argv) > 2 else "g++-15"
-driver_root = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else root / (
+parser = argparse.ArgumentParser()
+parser.add_argument("root", type=pathlib.Path)
+parser.add_argument("compiler", nargs="?", default="g++-15")
+parser.add_argument("scenario", nargs="*")
+parser.add_argument("--driver-source", type=pathlib.Path)
+args = parser.parse_intermixed_args()
+root = args.root.resolve()
+compiler = args.compiler
+driver_root = (args.driver_source or root / (
     "third-party/libvirtualdisplay-linux" if sys.platform == "linux" else "third-party/libvirtualdisplay"
-)
-scenario = sys.argv[4:]
+)).resolve()
+scenario = args.scenario
 source = (root / "src/platform/windows/display_helper_integration.cpp").read_text()
 start = source.index("  bool apply(\n")
 brace = source.index("{", start)
@@ -514,6 +521,7 @@ void capture_recovery(std::string_view test) {
 
 int main(int argc, char **argv) {
   if (argc == 2) {
+    std::clog << "scenario=" << argv[1] << '\n';
     capture_recovery(argv[1]);
     return 0;
   }
@@ -650,6 +658,8 @@ with tempfile.TemporaryDirectory(prefix="vibeshine-color-monitor-") as temp:
     result = subprocess.run([str(binary), *scenario], capture_output=True, text=True)
     print(result.stderr, end="")
     result.check_returncode()
+    if scenario:
+        assert len(scenario) == 1 and f"scenario={scenario[0]}\n" in result.stderr
     if not scenario:
         for diagnostic in ("reason=observation-timeout", "reason=input-geometry", "reason=output-state",
                            "monitor_changed=1", "rotation=0->1", "attached=0", "hdr_valid=1->0", "hdr=0->1"):
