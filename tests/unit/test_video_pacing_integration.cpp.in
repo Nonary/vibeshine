@@ -1,6 +1,9 @@
 #include "stream_protocol.h"
+#include "pyrowave_policy.h"
+#include "thread_safe.h"
 #include "video_policy.h"
 #include "video_adaptive_pacing.h"
+#include "video_send.h"
 #include <span>
 namespace pacing = stream::pacing;
 namespace stream::broadcast_runtime {}
@@ -31,10 +34,6 @@ constexpr int MAX_RTP_HEADER_SIZE = 16, SS_ENC_VIDEO = 4, START_PACING_REJECTED 
 struct video_packet_raw_t { char bytes[32]; };
 struct video_packet_enc_prefix_t { char bytes[32]; };
 struct video_short_frame_header_t { char bytes[8]; };
-namespace pyrowave {
-  namespace protocol { constexpr int BITSTREAM_FORMAT = 3; }
-  namespace policy { @DETAIL_MAX@ }
-}
 namespace config {
   struct { int pacing_max_bitrate_kbps = 0, fec_percentage = 20,
                pyrowave_critical_fec_percentage = 20, video_max_batch_size_kb = 64; bool pacing_batch_demand_limit = false; } stream;
@@ -70,7 +69,7 @@ struct Sessions {
 };
 struct control_server_t { Sessions _sessions; };
 struct Broadcast { control_server_t control_server; };
-namespace safe {
+namespace fixture_safe {
   struct mail_raw_t { template<class T> using event_t = std::shared_ptr<Event>; };
   template<class T> struct shared_t {
     std::shared_ptr<T> value;
@@ -78,7 +77,7 @@ namespace safe {
     auto try_ref() { return value; }
   };
 }
-safe::shared_t<Broadcast> broadcast;
+fixture_safe::shared_t<Broadcast> broadcast;
 using broadcast_ctx_t = Broadcast;
 namespace session { void stop(session_t &) {} }
 #if UPDATED_SOURCE
@@ -131,26 +130,46 @@ bool checks_deadline(int pacing_ceiling, size_t ratecontrol_group_packets_sent, 
 }
 
 #if @FRACTIONAL@
+namespace platf::udp_send_retry {
+  // Values supplied by the Windows SDK in the real backend.
+  constexpr int WSAEINTR = 10004, WSAEINVAL = 10022, WSAEWOULDBLOCK = 10035,
+                WSAEMSGSIZE = 10040, WSAENOPROTOOPT = 10042, WSAEOPNOTSUPP = 10045, WSAENOBUFS = 10055;
+}
+@UDP_SEND_RETRY@
+
 struct PyroWaveBatchTimeline {
   using Clock = std::chrono::steady_clock;
   Clock::time_point fake_now {};
   Clock::time_point ratecontrol_next_frame_start {};
+  std::chrono::nanoseconds timer_lateness {};
+  size_t packets_per_ms = 209;
 
-  std::vector<Clock::time_point> send_frame(int pacing_ceiling, const std::vector<size_t> &accepted,
-                                           std::chrono::nanoseconds first_send_time = 10us) {
+  std::vector<Clock::time_point> send_frame(int pacing_ceiling, const std::vector<size_t> &batches,
+                                           std::chrono::nanoseconds first_send_time = 10us,
+                                           std::chrono::nanoseconds pressure_delay = 0ns,
+                                           size_t accepted_prefix = 0) {
     using stream::wait_for_video_pacing;
     constexpr bool pyrowave_session = true;
-    constexpr size_t ratecontrol_packets_in_1ms = 209;
+    const size_t ratecontrol_packets_in_1ms = packets_per_ms;
     constexpr size_t datagram_size = 1408;
     const auto ratecontrol_pace = pacing::packet_pace_t::fixed(ratecontrol_packets_in_1ms);
     struct Timer {
       Clock::time_point &now;
+      const std::chrono::nanoseconds lateness;
+      Clock::time_point last_poll {};
       bool early_wake = true;
+      Clock::time_point poll(Clock::time_point due) {
+        last_poll = now;
+        if (now < due) {
+          now = std::min(now + 1us, due);
+        }
+        return last_poll;
+      }
       void sleep_for(Clock::duration delay) {
-        now += early_wake ? delay / 2 : delay;
+        now = last_poll + (early_wake && lateness == 0ns ? delay / 2 : delay + lateness);
         early_wake = false;
       }
-    } fake_timer {fake_now};
+    } fake_timer {fake_now, timer_lateness};
     auto *timer = &fake_timer;
     struct Logger {
       void collect_and_log(double) {}
@@ -163,14 +182,45 @@ struct PyroWaveBatchTimeline {
     std::vector<Clock::time_point> send_times;
 @FRAME_DELAY@
 @FRAME_CLOCK@
-    for (const auto packets : accepted) {
+    for (size_t batch = 0; batch < batches.size(); ++batch) {
+      fake_timer.last_poll = fake_now;
 @PACE_WAIT@
 @PACE_START@
-      send_times.push_back(send_start);
-      fake_now += send_times.size() == 1 ? first_send_time : 10us;
-      // Only the accepted prefix counts if the socket refuses the rest of a batch.
-      const struct { size_t packets_accepted; } send_result {packets};
+      std::optional<Clock::time_point> successful_retry_start;
+      bool allow_fallback = false;
+      unsigned attempts = 0;
+      const auto send_result = stream::send_video_batch(batches[batch], allow_fallback, [&] {
+        if (accepted_prefix != 0 && batch + 1 == batches.size()) {
+          allow_fallback = true;
+          return false;
+        }
+        namespace retry = platf::udp_send_retry;
+        const auto result = retry::send([&] {
+          if (++attempts == 1 && pressure_delay != 0ns && batch == 0) {
+            return retry::WSAEWOULDBLOCK;
+          }
+          send_times.push_back(fake_now);
+          fake_now += send_times.size() == 1 ? first_send_time : 10us;
+          return 0;
+        }, [&](int, auto remaining) {
+          fake_now += std::min(Clock::duration(pressure_delay), remaining);
+          return 0;
+        }, send_cancelled, [&] { return fake_now; });
+        if (result.error == 0) {
+          successful_retry_start = @RETRY_TIME@;
+        }
+        return result.error == 0;
+      }, [&](size_t packet) {
+        if (packet == 0) {
+          send_times.push_back(fake_now);
+          fake_now += 10us;
+        }
+        return packet < accepted_prefix;
+      }, send_cancelled);
 @PACE_ACCOUNT@
+      if (!send_result.sent) {
+        break;
+      }
     }
     return send_times;
   }
@@ -201,10 +251,118 @@ TEST(VideoPacingIntegration, PyroWaveDoesNotSpendExpiredSendSlotsAfterAStall) {
 
 TEST(VideoPacingIntegration, PyroWaveCarriesAcceptedPrefixDebtToTheNextFrameAfterAStall) {
   PyroWaveBatchTimeline sender;
-  const auto sent = sender.send_frame(2'000'000, {46, 3}, 5ms);
+  const auto sent = sender.send_frame(2'000'000, {46, 46}, 5ms, 0ns, 3);
   const auto next = sender.send_frame(2'000'000, {46});
+  ASSERT_EQ(sent.size(), 2u);
   ASSERT_EQ(next.size(), 1u);
   EXPECT_EQ(next.front() - sent.back(), 16'896ns);
+}
+
+struct CadenceWorkload {
+  int bitrate;
+  size_t data_shards;
+  size_t critical_shards;
+  size_t batch_count;
+};
+
+void expect_pyrowave_cadence(CadenceWorkload workload, std::chrono::nanoseconds timer_lateness) {
+  static constexpr unsigned fps = 144;
+  constexpr int packet_size = 1392, datagram_size = 1408, wire_bytes = 1494;
+  constexpr size_t payload = packet_size - 16;
+  constexpr std::uint64_t link_bps = 2'500'000'000;
+  const auto frame_bytes = workload.data_shards * payload;
+  using namespace pyrowave::policy;
+  ASSERT_GE(frame_payload_budget(std::uint64_t(workload.bitrate) * 125 / fps, {packet_size, 20, 2, 0}),
+            frame_bytes - pyrowave::protocol::FRAME_HEADER_BYTES);
+  PyroWaveBatchTimeline sender;
+  sender.timer_lateness = timer_lateness;
+  sender.packets_per_ms = pacing_packets_per_ms(link_bps, workload.bitrate, payload, wire_bytes, frame_bytes, fps, link_bps);
+  ASSERT_EQ(sender.packets_per_ms, 209u);
+  const auto batch_size = video_send_batch_size(datagram_size, 0, pacing::max_batch_bytes(64 * 1024, sender.packets_per_ms, datagram_size));
+  ASSERT_EQ(batch_size, 46u);
+  std::vector<size_t> batches;
+  for (const auto &block : plan_fec_blocks(workload.data_shards, workload.critical_shards, 20, 2)) {
+    for (auto left = block.data_shards + parity_shards(block.data_shards, block.fec_percentage, 2); left != 0;) {
+      batches.push_back(std::min(left, batch_size));
+      left -= batches.back();
+    }
+  }
+  if (workload.batch_count != 0) {
+    ASSERT_EQ(batches.size(), workload.batch_count);
+  }
+
+  safe::queue_t<unsigned> pending;
+  const auto arrival = [](unsigned frame) { return PyroWaveBatchTimeline::Clock::time_point {frame * 1'000'000'000ns / fps}; };
+  unsigned produced = 0;
+  unsigned delivered = 0;
+  unsigned replaced = 0;
+  while (produced < fps || pending.peek()) {
+    if (!pending.peek()) {
+      sender.fake_now = std::max(sender.fake_now, arrival(produced));
+    }
+    while (produced < fps && arrival(produced) <= sender.fake_now) {
+      replaced += pending.peek();
+      ASSERT_TRUE(pending.raise_latest(produced++, [](unsigned) { return true; }));
+    }
+    ASSERT_TRUE(pending.try_pop().has_value());
+    ASSERT_EQ(sender.send_frame(0, batches).size(), batches.size());
+    ++delivered;
+  }
+  EXPECT_EQ(delivered, fps);
+  EXPECT_EQ(replaced, 0u);
+}
+
+TEST(VideoPacingIntegration, PyroWaveRepeatedLateWakePreservesCadence) {
+  for (const auto workload : {CadenceWorkload {2'300'000, 1250, 50, 29}, CadenceWorkload {2'200'000, 1200, 100, 27}}) {
+    SCOPED_TRACE(workload.bitrate);
+    expect_pyrowave_cadence(workload, 50us);
+  }
+}
+
+TEST(VideoPacingIntegration, PyroWaveHealthyTimersAndLowerRatePreserveCadence) {
+  expect_pyrowave_cadence({2'300'000, 1250, 50, 29}, 0ns);
+  expect_pyrowave_cadence({1'085'000, 550, 50, 0}, 50us);
+}
+
+TEST(VideoPacingIntegration, PyroWaveCeilingStartsAtSuccessfulRetry) {
+  for (const bool across_frame : {false, true}) {
+    SCOPED_TRACE(across_frame);
+    PyroWaveBatchTimeline sender;
+    auto sent = sender.send_frame(2'000'000, across_frame ? std::vector<size_t> {46} : std::vector<size_t> {46, 46, 46},
+                                  10us, 400us);
+    if (across_frame) {
+      const auto next = sender.send_frame(2'000'000, {46, 46});
+      sent.insert(sent.end(), next.begin(), next.end());
+    }
+    ASSERT_EQ(sent.size(), 3u);
+    EXPECT_EQ(sent.front().time_since_epoch(), 400us);
+    EXPECT_EQ(sent[1] - sent[0], 259'072ns);
+    EXPECT_EQ(sent[2] - sent[1], 259'072ns);
+  }
+}
+
+TEST(VideoPacingIntegration, PyroWaveCeilingKeepsFirstAttemptTimeWhenReturnIsDelayed) {
+  PyroWaveBatchTimeline ordinary;
+  const auto sent = ordinary.send_frame(2'000'000, {46, 46, 46});
+  ASSERT_EQ(sent.size(), 3u);
+  EXPECT_EQ(sent[1] - sent[0], 259'072ns);
+  EXPECT_EQ(sent[2] - sent[0], 518'144ns);
+  PyroWaveBatchTimeline delayed;
+  const auto first = delayed.send_frame(2'000'000, {46}, 410us);
+  const auto next = delayed.send_frame(2'000'000, {46});
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(next.size(), 1u);
+  EXPECT_EQ(next.front() - first.front(), 410us);
+}
+
+TEST(VideoPacingIntegration, PyroWaveExpiredRetryLeavesNoNewPacingDebt) {
+  PyroWaveBatchTimeline sender;
+  ASSERT_TRUE(sender.send_frame(2'000'000, {46}, 10us, 2ms).empty());
+  const auto after_timeout = sender.fake_now;
+  const auto next = sender.send_frame(2'000'000, {46});
+  ASSERT_EQ(next.size(), 1u);
+  EXPECT_EQ(after_timeout.time_since_epoch(), 2ms);
+  EXPECT_EQ(next.front(), after_timeout);
 }
 #endif
 

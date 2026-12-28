@@ -2997,8 +2997,10 @@ namespace stream {
                   ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
                   const auto sleep_start = std::chrono::steady_clock::now();
                   if (pyrowave_session || pacing_ceiling > 0) {
+                    // Reserve a short polling window for PyroWave's sub-ms deadlines.
+                    const auto spin_window = pyrowave_session ? 64us : 0us;
                     if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
-                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
+                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled, spin_window)) {
                       throw video_send_failed_t {true, unsigned(blockIndex), 0};
                     }
                   } else {
@@ -3021,20 +3023,17 @@ namespace stream {
 
               frame_send_batch_latency_logger.first_point_now();
               const auto send_start = std::chrono::steady_clock::now();
-              if (pyrowave_session) {
-                // Start each batch's pacing interval at its actual submission.
-                // A late send or wakeup must not make later batches due early.
-                ratecontrol_frame_start = send_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
-              }
               if (!burst_first_send) {
                 burst_first_send = send_start;
               }
               int datagram_error = 0;
+              std::optional<std::chrono::steady_clock::time_point> successful_retry_start;
               const auto send_result = send_video_batch(
                 current_batch_size,
                 batch_info.allow_fallback,
                 [&] {
                   const bool sent = platf::send_batch(batch_info);
+                  successful_retry_start = batch_info.successful_retry_start;
 #ifdef _WIN32
                   segmented_would_block = batch_info.segmented_send_would_block;
 #endif
@@ -3054,6 +3053,9 @@ namespace stream {
                   send_info.send_cancelled = send_cancelled;
                   send_info.retry_on_pressure = !send_individually;
                   const bool sent = platf::send(send_info);
+                  if (send_info.successful_retry_start) {
+                    successful_retry_start = send_info.successful_retry_start;
+                  }
                   datagram_error = send_info.socket_error;
                   return sent;
                 },
@@ -3063,6 +3065,12 @@ namespace stream {
               burst_fallback_batches += send_result.used_fallback;
               frame_packets_accepted += send_result.packets_accepted;
               ratecontrol_group_packets_sent += send_result.packets_accepted;
+              if (pyrowave_session && send_result.packets_accepted != 0) {
+                // A refused attempt spends no pacing time. A first attempt
+                // that succeeds still starts its interval at submission.
+                const auto accepted_start = successful_retry_start.value_or(send_start);
+                ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
+              }
               ratecontrol_frame_packets_sent += send_result.packets_accepted;
               // Keep pacing debt from accepted batches even if this block or
               // frame aborts before its final shard.
