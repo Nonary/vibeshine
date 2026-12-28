@@ -288,10 +288,13 @@ namespace platf::dxgi {
         // DXGI description. For WGC require a later mismatching sample before
         // restarting. Keep the absolute-input mapping invalid while settling.
         if (!sample || target_matches) {
+          if (target_mismatch_since) {
+            target_mismatch_state_.fetch_add(1, std::memory_order_release);
+          }
           target_mismatch_since.reset();
-          target_mismatch_pending_.store(false, std::memory_order_release);
         } else if (confirm_wgc_target_changes_ && !target_mismatch_since) {
           target_mismatch_since = observed_at;
+          target_mismatch_state_.fetch_add(1, std::memory_order_release);
         }
         const bool awaiting_confirmation = target_mismatch_since &&
           observed_at - *target_mismatch_since < target_confirmation_interval;
@@ -306,9 +309,6 @@ namespace platf::dxgi {
             // Fail closed for absolute input while the bounded retry continues.
             BOOST_LOG(debug) << "Selected target geometry is unverified; invalidated absolute-input mapping before retrying output observation. monitor_id="
                              << diagnostic_id_;
-          }
-          if (awaiting_confirmation) {
-            target_mismatch_pending_.store(true, std::memory_order_release);
           }
           if (!sample_failure_since) {
             sample_failure_since = observed_at;

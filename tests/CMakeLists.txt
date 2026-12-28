@@ -1042,7 +1042,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME test_component_display_capture_admission
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
-                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                "${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}")
         set_tests_properties(test_component_display_capture_admission PROPERTIES LABELS "component")
         add_test(NAME test_component_vhf_gamepad_input_replay
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"

@@ -25,7 +25,13 @@ namespace platf::dxgi {
       return notifications_->reinit.load(std::memory_order_acquire);
     }
     bool target_mismatch_pending() const {
-      return target_mismatch_pending_.load(std::memory_order_acquire);
+      return target_mismatch_state() & 1;
+    }
+    std::uint64_t target_mismatch_state() const {
+      return target_mismatch_state_.load(std::memory_order_acquire);
+    }
+    bool target_mismatch_during_snapshot(std::uint64_t state_at_snapshot) const {
+      return (state_at_snapshot & 1) || target_mismatch_state() != state_at_snapshot;
     }
     std::uint64_t diagnostic_id() const { return diagnostic_id_; }
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const;
@@ -49,7 +55,9 @@ namespace platf::dxgi {
       std::condition_variable_any cv;
     };
     std::shared_ptr<notifications_t> notifications_ = std::make_shared<notifications_t>();
-    std::atomic_bool target_mismatch_pending_ {false};
+    // Odd while confirmation is pending; every transition preserves evidence
+    // for a snapshot that overlaps a brief mismatch.
+    std::atomic_uint64_t target_mismatch_state_ {0};
     std::jthread worker_;
 
     bool publish_input_geometry(const int offset_x, const int offset_y, const int desktop_width, const int desktop_height);

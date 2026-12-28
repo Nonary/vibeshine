@@ -140,13 +140,14 @@ struct Monitor {
   bool requested;
   bool reinit_requested() { return requested; }
   bool target_mismatch_pending() { return false; }
+  bool target_mismatch_during_snapshot(std::uint64_t) { return false; }
   unsigned diagnostic_id() { return 7; }
 };
 unsigned releases = 0;
 void release_snapshot() { ++releases; }
 '''
 program += "capture_e before_snapshot(Monitor *output_monitor) {\n" + before + "return capture_e::ok; }\n"
-program += "capture_e after_snapshot(Monitor *output_monitor, capture_e status) {\n" + after + "return status; }\n"
+program += "capture_e after_snapshot(Monitor *output_monitor, capture_e status) {\nunsigned long target_mismatch_state_at_snapshot = 0;\n" + after + "return status; }\n"
 video = (root / "src/video.cpp").read_text()
 program += "std::pair<capture_e, bool> manual_switch(capture_e status, bool artificial_reinit) {\n"
 program += block(video, "if (artificial_reinit && status != platf::capture_e::error)") + "return {status, artificial_reinit}; }\n"

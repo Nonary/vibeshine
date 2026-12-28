@@ -10,7 +10,10 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
 compiler = sys.argv[2] if len(sys.argv) > 2 else "g++-15"
-scenario = sys.argv[3:]
+driver_root = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else root / (
+    "third-party/libvirtualdisplay-linux" if sys.platform == "linux" else "third-party/libvirtualdisplay"
+)
+scenario = sys.argv[4:]
 source = (root / "src/platform/windows/display_helper_integration.cpp").read_text()
 start = source.index("  bool apply(\n")
 brace = source.index("{", start)
@@ -263,6 +266,15 @@ monitor_methods = monitor_methods.replace("bool subscribed = false;", "bool subs
 monitor_methods = monitor_methods.replace("const auto observed_at = MonitorClock::now();",
                                           "const auto observed_at = sampled_at;")
 monitor_methods = monitor_methods.replace(
+    "          if (target_geometry_quarantined) {",
+    "          if (fake::pause_at_quarantine) {\n"
+    "            fake::paused_at_quarantine = true;\n"
+    "            while (!fake::resume_after_quarantine) std::this_thread::yield();\n"
+    "          }\n"
+    "          if (target_geometry_quarantined) {",
+    1,
+)
+monitor_methods = monitor_methods.replace(
     "      }\n      std::unique_lock lock(notifications_->mutex);",
     "        fake::completed_sample_ms = std::chrono::duration_cast<std::chrono::milliseconds>("
     "observed_at.time_since_epoch()).count();\n      }\n      std::unique_lock lock(notifications_->mutex);",
@@ -304,6 +316,7 @@ enum { SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCR
 namespace fake {
   std::atomic_bool hdr {false}, hdr_valid {true}, available {true}, fail_next {false}, event_subscription {false};
   std::atomic_bool freeze_clock {false};
+  std::atomic_bool pause_at_quarantine {false}, paused_at_quarantine {false}, resume_after_quarantine {false};
   std::atomic_int revision {0}, samples {0}, width {1920}, clock_offset_ms {0}, monitor_id {1}, rotation {0}, right {1920};
   std::atomic_bool attached {true};
   std::atomic_int completed_sample_ms {-1};
@@ -311,6 +324,7 @@ namespace fake {
   void reset(bool initial_hdr) {
     hdr = initial_hdr; hdr_valid = available = true; revision = samples = 0; width = 1920;
     fail_next = false; event_subscription = false; freeze_clock = false; clock_offset_ms = 0;
+    pause_at_quarantine = paused_at_quarantine = resume_after_quarantine = false;
     monitor_id = 1; rotation = 0; right = 1920; attached = true;
     completed_sample_ms = -1;
   }
@@ -370,7 +384,8 @@ capture_e map_result(std::int32_t hr) {
   return capture_e::ok;
 }
 
-capture_e after_snapshot(display_output_monitor_t *output_monitor, capture_e status, int &releases) {
+capture_e after_snapshot(display_output_monitor_t *output_monitor, capture_e status, int &releases,
+                         std::uint64_t target_mismatch_state_at_snapshot) {
   const auto release_snapshot = [&] { ++releases; };
 ''' + capture_source[post_start:post_end] + r'''
   return status;
@@ -440,7 +455,24 @@ void capture_recovery(std::string_view test) {
 
   const auto map_error = map_result(device_removed);
   assert(map_error == capture_e::error);
-  assert(after_snapshot(&monitor, map_error, releases) == capture_e::error && releases == 0);
+  const auto snapshot_state = monitor.target_mismatch_state();
+  assert(after_snapshot(&monitor, map_error, releases, snapshot_state) == capture_e::error && releases == 0);
+  if (test == "wgc-rectangle-first-log" || test == "wgc-hdr-first-log") {
+    fake::pause_at_quarantine = true;
+    {
+      const std::lock_guard lock(fake::sample_mutex);
+      if (test == "wgc-rectangle-first-log") fake::right = 2560;
+      else fake::hdr = true;
+      fake::clock_offset_ms = 10;
+      ++fake::revision;
+    }
+    await([] { return fake::paused_at_quarantine.load(); });
+    const auto overlapping_error = map_result(device_removed);
+    assert(overlapping_error == capture_e::error);
+    assert(after_snapshot(&monitor, overlapping_error, releases, snapshot_state) == capture_e::reinit && releases == 1);
+    fake::resume_after_quarantine = true;
+    return;
+  }
   observe_at(10, [&] {
     if (test == "wgc-rectangle-error") fake::right = 2560;
     else fake::hdr = true;
@@ -448,21 +480,30 @@ void capture_recovery(std::string_view test) {
   assert(!monitor.input_geometry_snapshot()->valid);
 
   if (test == "wgc-rectangle-error" || test == "wgc-hdr-error") {
+    const auto overlapping_error = map_result(device_removed);
     observe_at(110, same_sample);
-    assert(after_snapshot(&monitor, map_error, releases) == capture_e::reinit && releases == 1);
+    assert(after_snapshot(&monitor, overlapping_error, releases, snapshot_state) == capture_e::reinit && releases == 1);
+  } else if (test == "wgc-hdr-cleared-match" || test == "wgc-hdr-cleared-gap") {
+    const auto overlapping_error = map_result(device_removed);
+    observe_at(110, [&] {
+      if (test == "wgc-hdr-cleared-match") fake::hdr = false;
+      else fake::available = false;
+    });
+    assert(!monitor.target_mismatch_pending());
+    assert(after_snapshot(&monitor, overlapping_error, releases, snapshot_state) == capture_e::reinit && releases == 1);
   } else if (test == "wgc-transient") {
-    assert(after_snapshot(&monitor, capture_e::ok, releases) == capture_e::ok);
-    assert(after_snapshot(&monitor, capture_e::timeout, releases) == capture_e::timeout);
-    assert(after_snapshot(&monitor, capture_e::interrupted, releases) == capture_e::interrupted);
-    assert(after_snapshot(&monitor, capture_e::reinit, releases) == capture_e::reinit && releases == 0);
+    assert(after_snapshot(&monitor, capture_e::ok, releases, snapshot_state) == capture_e::ok);
+    assert(after_snapshot(&monitor, capture_e::timeout, releases, snapshot_state) == capture_e::timeout);
+    assert(after_snapshot(&monitor, capture_e::interrupted, releases, snapshot_state) == capture_e::interrupted);
+    assert(after_snapshot(&monitor, capture_e::reinit, releases, snapshot_state) == capture_e::reinit && releases == 0);
     observe_at(110, [] { fake::hdr = false; });
     assert(!monitor.reinit_requested() && monitor.input_geometry_snapshot()->valid);
     assert(monitor.input_geometry_snapshot()->capture_generation == original.capture_generation);
-    assert(after_snapshot(&monitor, map_error, releases) == capture_e::error && releases == 0);
+    assert(after_snapshot(&monitor, map_error, releases, monitor.target_mismatch_state()) == capture_e::error && releases == 0);
   } else {
     assert(test == "wgc-boundary");
     observe_at(110, [] { fake::available = false; });
-    assert(after_snapshot(&monitor, map_error, releases) == capture_e::error && releases == 0);
+    assert(after_snapshot(&monitor, map_error, releases, monitor.target_mismatch_state()) == capture_e::error && releases == 0);
     observe_at(210, [] { fake::available = true; });
     observe_at(459, same_sample);
     assert(!monitor.reinit_requested() && !monitor.input_geometry_snapshot()->valid);
@@ -477,6 +518,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   for (const auto *test : {"wgc-rectangle-error", "wgc-hdr-error", "wgc-transient", "wgc-boundary",
+                          "wgc-rectangle-first-log", "wgc-hdr-first-log", "wgc-hdr-cleared-match", "wgc-hdr-cleared-gap",
                           "frame-push-width-round-trip", "frame-push-neighbour", "frame-push-missing"}) {
     capture_recovery(test);
   }
@@ -603,7 +645,7 @@ with tempfile.TemporaryDirectory(prefix="vibeshine-color-monitor-") as temp:
     binary = path / "monitor"
     fixture.write_text(monitor_program)
     subprocess.run([compiler, "-std=c++23", "-pthread", "-I", str(root),
-                    "-I", str(root / "third-party/libvirtualdisplay/src/driver/include"),
+                    "-I", str(driver_root / "src/driver/include"),
                     str(fixture), "-o", str(binary)], check=True)
     result = subprocess.run([str(binary), *scenario], capture_output=True, text=True)
     print(result.stderr, end="")
