@@ -3027,13 +3027,15 @@ namespace stream {
                 burst_first_send = send_start;
               }
               int datagram_error = 0;
-              std::optional<std::chrono::steady_clock::time_point> successful_retry_start;
               const auto send_result = send_video_batch(
                 current_batch_size,
                 batch_info.allow_fallback,
                 [&] {
                   const bool sent = platf::send_batch(batch_info);
-                  successful_retry_start = batch_info.successful_retry_start;
+                  if (pyrowave_session && sent) {
+                    const auto accepted_start = batch_info.successful_retry_start.value_or(send_start);
+                    ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
+                  }
 #ifdef _WIN32
                   segmented_would_block = batch_info.segmented_send_would_block;
 #endif
@@ -3052,9 +3054,19 @@ namespace stream {
                   };
                   send_info.send_cancelled = send_cancelled;
                   send_info.retry_on_pressure = !send_individually;
+                  const auto datagram_start = pyrowave_session && y == 0 ? std::chrono::steady_clock::now() : send_start;
                   const bool sent = platf::send(send_info);
-                  if (send_info.successful_retry_start) {
-                    successful_retry_start = send_info.successful_retry_start;
+                  if (pyrowave_session && sent) {
+                    if (y == 0) {
+                      // Start fallback pacing at the first accepted datagram.
+                      const auto accepted_start = send_info.successful_retry_start.value_or(datagram_start);
+                      ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
+                    } else if (const auto retry_start = send_info.successful_retry_start) {
+                      // Keep the deadline already earned by the prefix and
+                      // charge only the outstanding packets from this retry.
+                      const auto retry_origin = *retry_start - frame_pacing_delay(ratecontrol_frame_packets_sent + y);
+                      ratecontrol_frame_start = std::max(ratecontrol_frame_start, retry_origin);
+                    }
                   }
                   datagram_error = send_info.socket_error;
                   return sent;
@@ -3065,12 +3077,6 @@ namespace stream {
               burst_fallback_batches += send_result.used_fallback;
               frame_packets_accepted += send_result.packets_accepted;
               ratecontrol_group_packets_sent += send_result.packets_accepted;
-              if (pyrowave_session && send_result.packets_accepted != 0) {
-                // A refused attempt spends no pacing time. A first attempt
-                // that succeeds still starts its interval at submission.
-                const auto accepted_start = successful_retry_start.value_or(send_start);
-                ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
-              }
               ratecontrol_frame_packets_sent += send_result.packets_accepted;
               // Keep pacing debt from accepted batches even if this block or
               // frame aborts before its final shard.

@@ -71,12 +71,19 @@ if fractional:
     for key, begin, end in (
         ('FRAME_CLOCK', '        auto ratecontrol_frame_start =', '        // RTP uses'),
         ('PACE_WAIT', '              // Do pacing within the frame.', '              size_t current_batch_size ='),
-        ('PACE_START', '              const auto send_start =', '              int datagram_error ='),
+        ('PACE_SEND', '              const auto send_start =', '              burst_fallback_batches +='),
         ('PACE_ACCOUNT', '              ratecontrol_group_packets_sent +=', '              if (!send_result.sent)'),
     ):
         pacing_fixtures[key] = (section(begin, end, pacing_at if key != 'FRAME_CLOCK' else 0)
                                 .replace('[] { return std::chrono::steady_clock::now(); }', '[&] { return fake_timer.poll(due); }')
                                 .replace('std::chrono::steady_clock::now()', 'fake_now'))
+    # Keep the sender's callbacks and accounting, replacing only socket I/O
+    # and the descriptor construction that requires a live session.
+    pacing_fixtures['PACE_SEND'] = re.sub(
+        r'auto send_info = platf::send_info_t \{.*?\n +\};',
+        'auto send_info = DatagramInfo {};', pacing_fixtures['PACE_SEND'], flags=re.S,
+    ).replace('platf::send_batch(batch_info)', 'send_batch(batch_info)').replace(
+        'platf::send(send_info)', 'send_datagram(send_info, y)')
     retry = read('src/platform/windows/udp_send_retry.h')
     pacing_fixtures['UDP_SEND_RETRY'] = retry[retry.index('namespace platf::udp_send_retry {'):]
     pacing_fixtures['RETRY_TIME'] = ('result.successful_retry_start'
