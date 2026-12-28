@@ -165,7 +165,8 @@ struct PyroWaveBatchTimeline {
   std::vector<Clock::time_point> send_frame(int pacing_ceiling, const std::vector<size_t> &batches,
                                            std::chrono::nanoseconds first_send_time = 10us,
                                            std::chrono::nanoseconds pressure_delay = 0ns,
-                                           const std::function<std::optional<FallbackPlan>(size_t, size_t)> &fallback_for = {}) {
+                                           const std::function<std::optional<FallbackPlan>(size_t, size_t)> &fallback_for = {},
+                                           bool send_individually = false) {
     using stream::send_video_batch;
     using stream::wait_for_video_pacing;
     constexpr bool pyrowave_session = true;
@@ -210,7 +211,6 @@ struct PyroWaveBatchTimeline {
       int socket_error = 0;
       std::optional<Clock::time_point> successful_retry_start;
     };
-    constexpr bool send_individually = false;
 #ifdef _WIN32
     [[maybe_unused]] bool segmented_would_block = false;
 #endif
@@ -475,6 +475,44 @@ TEST(VideoPacingIntegration, PyroWaveFallbackKeepsCreditWhenReturnIsDelayed) {
 TEST(VideoPacingIntegration, PyroWaveFallbackRetryChargesOnlyOutstandingSuffix) {
   expect_fallback_retry_deadline({.datagram_time = 1us, .late_packet = 46, .datagram_delay = 150us}, 195us, 259'072ns);
   expect_fallback_retry_deadline({.late_packet = 46, .datagram_delay = 310us}, 400us, 405'632ns);
+}
+
+TEST(VideoPacingIntegration, PyroWaveFallbackChargesSuffixAfterStalledSuccess) {
+  FallbackPlan stalled {.segmented_error = retry::WSAEINTR, .segmented_delay = 400us,
+                        .late_packet = 2, .datagram_delay = 398us, .retry_late_packet = false};
+  expect_fallback_retry_deadline(stalled, 888us, 1'053'440ns);
+
+  PyroWaveBatchTimeline sender;
+  const auto recovered = sender.send_frame(2'000'000, {46}, 10us, 0ns, fallback_on_batch(0, stalled), true);
+  ASSERT_EQ(recovered.size(), 1u);
+  EXPECT_EQ(recovered.front().time_since_epoch(), 0ns);
+  EXPECT_EQ(sender.last_datagram_start.time_since_epoch(), 488us);
+  const auto next = sender.send_frame(2'000'000, {46});
+  ASSERT_EQ(next.size(), 1u);
+  EXPECT_EQ(next.front().time_since_epoch(), 653'440ns);
+}
+
+TEST(VideoPacingIntegration, PyroWaveFallbackChargesMatchedRetryAndKeepsOnTimeCredit) {
+  // Packet one is accepted at 400 us and packet two at 800 us, matching the
+  // stalled-success test. Here the delay is a refusal of packet two.
+  expect_fallback_retry_deadline({.segmented_error = retry::WSAEINTR, .segmented_delay = 400us,
+                                  .late_packet = 2, .datagram_delay = 398us}, 888us, 1'053'440ns);
+  expect_fallback_retry_deadline({.segmented_error = retry::WSAEINTR, .segmented_delay = 400us},
+                                 490us, 659'072ns);
+}
+
+TEST(VideoPacingIntegration, PyroWaveStalledFallbackCarriesOnlyAcceptedPrefix) {
+  for (const auto prefix : {0u, 3u}) {
+    SCOPED_TRACE(prefix);
+    PyroWaveBatchTimeline sender;
+    const auto sent = sender.send_frame(2'000'000, {46}, 10us, 0ns, fallback_on_batch(0,
+      {.segmented_error = retry::WSAEINTR, .segmented_delay = 400us, .failed_packet = prefix,
+       .late_packet = 2, .datagram_delay = 398us, .retry_late_packet = false}));
+    ASSERT_EQ(sent.size(), prefix == 0 ? 0u : 1u);
+    const auto next = sender.send_frame(2'000'000, {46});
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(next.front().time_since_epoch(), prefix == 0 ? 400us : 811'264ns);
+  }
 }
 
 TEST(VideoPacingIntegration, PyroWaveCeilingStartsAtFirstAcceptedFallback) {

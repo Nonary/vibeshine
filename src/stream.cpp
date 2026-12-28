@@ -3054,19 +3054,14 @@ namespace stream {
                   };
                   send_info.send_cancelled = send_cancelled;
                   send_info.retry_on_pressure = !send_individually;
-                  const auto datagram_start = pyrowave_session && y == 0 ? std::chrono::steady_clock::now() : send_start;
+                  const auto datagram_start = pyrowave_session ? std::chrono::steady_clock::now() : send_start;
                   const bool sent = platf::send(send_info);
                   if (pyrowave_session && sent) {
-                    if (y == 0) {
-                      // Start fallback pacing at the first accepted datagram.
-                      const auto accepted_start = send_info.successful_retry_start.value_or(datagram_start);
-                      ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
-                    } else if (const auto retry_start = send_info.successful_retry_start) {
-                      // Keep the deadline already earned by the prefix and
-                      // charge only the outstanding packets from this retry.
-                      const auto retry_origin = *retry_start - frame_pacing_delay(ratecontrol_frame_packets_sent + y);
-                      ratecontrol_frame_start = std::max(ratecontrol_frame_start, retry_origin);
-                    }
+                    // Preserve the accepted prefix's pacing credit when a
+                    // stall delays submission of the remaining datagrams.
+                    const auto accepted_start = send_info.successful_retry_start.value_or(datagram_start);
+                    const auto accepted_origin = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent + y);
+                    ratecontrol_frame_start = std::max(ratecontrol_frame_start, accepted_origin);
                   }
                   datagram_error = send_info.socket_error;
                   return sent;
