@@ -73,6 +73,20 @@ namespace platf::dxgi {
       return a.origin_x == b.origin_x && a.origin_y == b.origin_y && a.width == b.width && a.height == b.height;
     }
 
+    [[maybe_unused]] void note_winrt_conflict(std::atomic_uint64_t &state) {
+      auto observed = state.load(std::memory_order_acquire);
+      while (!state.compare_exchange_weak(observed, (observed | std::uint64_t {2}) + 4,
+                                          std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    }
+
+    void clear_winrt_conflict(std::atomic_uint64_t &state, std::uint64_t before_sample) {
+      if (before_sample & 2) {
+        // A newer event must be verified by a newer DXGI observation.
+        state.compare_exchange_strong(before_sample, (before_sample & ~std::uint64_t {2}) + 4,
+                                      std::memory_order_acq_rel, std::memory_order_acquire);
+      }
+    }
+
     std::optional<output_sample_t> sample_output(LUID luid, const wchar_t *name) {
       output_sample_t result;
       if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&result.factory)))) return std::nullopt;
@@ -205,18 +219,20 @@ namespace platf::dxgi {
                   const auto color_changed = [notifications, captured_hdr, verify_target, observation_id](auto const &sender) {
                     // WGC uses the notification to resample the selected DXGI
                     // output, which also supplied its startup color state.
-                    if (!verify_target) {
-                      try {
-                        const auto kind = sender.GetAdvancedColorInfo().CurrentAdvancedColorKind();
-                        const bool hdr = kind == winrt::Windows::Graphics::Display::AdvancedColorKind::HighDynamicRange;
-                        if (hdr != captured_hdr && !notifications->reinit.exchange(true, std::memory_order_release)) {
+                    try {
+                      const auto kind = sender.GetAdvancedColorInfo().CurrentAdvancedColorKind();
+                      const bool hdr = kind == winrt::Windows::Graphics::Display::AdvancedColorKind::HighDynamicRange;
+                      if (hdr != captured_hdr) {
+                        if (verify_target) {
+                          note_winrt_conflict(notifications->target_mismatch_state);
+                        } else if (!notifications->reinit.exchange(true, std::memory_order_release)) {
                           BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=winrt-color-event captured_hdr="
                                            << captured_hdr << " observed_hdr=" << hdr << " observed_kind=" << static_cast<int>(kind)
                                            << " monitor_id=" << observation_id;
                         }
-                      } catch (...) {
-                        // Unknown color is not SDR; refresh the DXGI observation.
                       }
+                    } catch (...) {
+                      // Unknown color is not SDR; refresh the DXGI observation.
                     }
                     notifications->dirty.store(true, std::memory_order_release);
                     notifications->cv.notify_all();
@@ -226,6 +242,7 @@ namespace platf::dxgi {
                   subscription->registered = true;
                   if (initial_hdr != captured_hdr) {
                     if (verify_target) {
+                      note_winrt_conflict(notifications->target_mismatch_state);
                       notifications->dirty.store(true, std::memory_order_release);
                       notifications->cv.notify_all();
                     } else if (!notifications->reinit.exchange(true, std::memory_order_release)) {
@@ -280,21 +297,23 @@ namespace platf::dxgi {
             notified, stale, geometry_observation_needed, subscribed, sample_failure_since.has_value(),
             preserve_capture_for_input_geometry_, poll_due)) {
         next_poll = now + 1s;
+        const auto state_before_sample = target_mismatch_state();
         auto sample = sample_output(adapter_, output_.DeviceName);
         const auto observed_at = std::chrono::steady_clock::now();
         const bool target_matches = sample && wgc_policy::matches_captured_target(
           captured_target, target_identity(sample->adapter_luid, sample->desc, sample->hdr_valid, sample->hdr));
+        if (target_matches) clear_winrt_conflict(notifications_->target_mismatch_state, state_before_sample);
         // Topology changes can briefly return a populated but inconsistent
         // DXGI description. For WGC require a later mismatching sample before
         // restarting. Keep the absolute-input mapping invalid while settling.
         if (!sample || target_matches) {
           if (target_mismatch_since) {
-            target_mismatch_state_.fetch_add(1, std::memory_order_release);
+            notifications_->target_mismatch_state.fetch_add(3, std::memory_order_release);
           }
           target_mismatch_since.reset();
         } else if (confirm_wgc_target_changes_ && !target_mismatch_since) {
           target_mismatch_since = observed_at;
-          target_mismatch_state_.fetch_add(1, std::memory_order_release);
+          notifications_->target_mismatch_state.fetch_add(5, std::memory_order_release);
         }
         const bool awaiting_confirmation = target_mismatch_since &&
           observed_at - *target_mismatch_since < target_confirmation_interval;

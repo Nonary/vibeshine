@@ -17,10 +17,19 @@ parser.add_argument("--driver-source", type=pathlib.Path)
 args = parser.parse_intermixed_args()
 root = args.root.resolve()
 compiler = args.compiler
-driver_root = (args.driver_source or root / (
-    "third-party/libvirtualdisplay-linux" if sys.platform == "linux" else "third-party/libvirtualdisplay"
-)).resolve()
-scenario = args.scenario
+scenario = list(args.scenario)
+driver_header = pathlib.Path("src/driver/include/virtual_display/driver/frame_ring_lifetime.h")
+positional_driver = pathlib.Path(scenario[0]).resolve() if scenario else None
+if args.driver_source is None and positional_driver and (positional_driver / driver_header).is_file():
+    driver_root = positional_driver
+    scenario.pop(0)
+elif args.driver_source is not None:
+    driver_root = args.driver_source.resolve()
+else:
+    candidates = ([root / "third-party/libvirtualdisplay-linux"] if sys.platform == "linux" else []) + [
+        root / "third-party/libvirtualdisplay"
+    ]
+    driver_root = next((path for path in candidates if (path / driver_header).is_file()), candidates[0]).resolve()
 source = (root / "src/platform/windows/display_helper_integration.cpp").read_text()
 start = source.index("  bool apply(\n")
 brace = source.index("{", start)

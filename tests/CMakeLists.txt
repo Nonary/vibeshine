@@ -1051,6 +1051,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
                 wgc-hdr-error --driver-source "${_sunshine_test_libvirtualdisplay_source}")
         set_tests_properties(test_component_display_capture_admission_wgc_hdr_error PROPERTIES LABELS "component")
+        add_test(NAME test_component_display_capture_admission_positional_driver
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                "${_sunshine_test_libvirtualdisplay_source}" wgc-hdr-error)
+        set_tests_properties(test_component_display_capture_admission_positional_driver PROPERTIES LABELS "component")
+        add_test(NAME test_component_display_capture_admission_positional_full
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                "${_sunshine_test_libvirtualdisplay_source}")
+        set_tests_properties(test_component_display_capture_admission_positional_full PROPERTIES LABELS "component")
+        add_test(NAME test_component_display_capture_admission_default_source
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_capture_admission.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(test_component_display_capture_admission_default_source PROPERTIES LABELS "component")
         add_test(NAME test_component_vhf_gamepad_input_replay
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_vhf_gamepad_input_replay.py"

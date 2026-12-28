@@ -6,6 +6,7 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
 compiler = sys.argv[2] if len(sys.argv) > 2 else "g++-15"
+scenario = sys.argv[3] if len(sys.argv) > 3 else None
 
 
 def block(source, marker):
@@ -30,9 +31,11 @@ program = r'''
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "src/color_profile_policy.h"
 #include "src/platform/windows/device_notification_diagnostics.h"
@@ -94,6 +97,7 @@ namespace winrt::Windows::Graphics::Display {
 using Kind = winrt::Windows::Graphics::Display::AdvancedColorKind;
 struct Notifications {
   std::atomic_bool reinit {false}, dirty {false};
+  std::atomic_uint64_t target_mismatch_state {0};
   std::condition_variable_any cv;
 };
 struct ColorInfo { Kind kind; Kind CurrentAdvancedColorKind() const { return kind; } };
@@ -102,9 +106,10 @@ struct Sender {
   bool fail = false;
   ColorInfo GetAdvancedColorInfo() const { if (fail) throw 1; return {kind}; }
 };
-auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr, [[maybe_unused]] bool verify_target = false) {
-  const std::uint64_t observation_id = 7;
 '''
+program += block(monitor, "void note_winrt_conflict") + "\n"
+program += block(monitor, "void clear_winrt_conflict") + "\n"
+program += "auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr, [[maybe_unused]] bool verify_target = false) {\n  const std::uint64_t observation_id = 7;\n"
 program += block(monitor, "const auto color_changed =") + "; return color_changed; }\n"
 program += "void initial_color(std::shared_ptr<Notifications> notifications, bool captured_hdr, Kind initial_kind, [[maybe_unused]] bool verify_target = false) {\n"
 program += "const bool initial_hdr = initial_kind == Kind::HighDynamicRange;\n"
@@ -133,21 +138,27 @@ for mode, end_marker in (("vram", "    timeout = effective_wgc_timeout"), ("ram"
 program += "capture_e descriptor(Ipc *_ipc_session) { int desc;\n"
 program += block(wgc, "if (!_ipc_session->peek_shared_texture_desc(desc))") + " return capture_e::ok; }\n"
 base = (root / "src/platform/windows/display_base.cpp").read_text()
+monitor_header = (root / "src/platform/windows/display_output_monitor.h").read_text()
 before = block(base, "if (output_monitor && output_monitor->reinit_requested())")
 after = block(base[base.index(before) + len(before):], "if (output_monitor &&")
 program += r'''
 struct Monitor {
   bool requested;
+  std::shared_ptr<Notifications> notifications {};
   bool reinit_requested() { return requested; }
   bool target_mismatch_pending() { return false; }
-  bool target_mismatch_during_snapshot(std::uint64_t) { return false; }
+  std::uint64_t target_mismatch_state() const {
+    return notifications ? notifications->target_mismatch_state.load() : 0;
+  }
+'''
+program += block(monitor_header, "bool target_mismatch_during_snapshot") + r'''
   unsigned diagnostic_id() { return 7; }
 };
 unsigned releases = 0;
 void release_snapshot() { ++releases; }
 '''
 program += "capture_e before_snapshot(Monitor *output_monitor) {\n" + before + "return capture_e::ok; }\n"
-program += "capture_e after_snapshot(Monitor *output_monitor, capture_e status) {\nunsigned long target_mismatch_state_at_snapshot = 0;\n" + after + "return status; }\n"
+program += "capture_e after_snapshot(Monitor *output_monitor, capture_e status, std::uint64_t target_mismatch_state_at_snapshot = 0) {\n" + after + "return status; }\n"
 video = (root / "src/video.cpp").read_text()
 program += "std::pair<capture_e, bool> manual_switch(capture_e status, bool artificial_reinit) {\n"
 program += block(video, "if (artificial_reinit && status != platf::capture_e::error)") + "return {status, artificial_reinit}; }\n"
@@ -155,7 +166,7 @@ program += r'''
 bool contains(const std::string &value) {
   return std::any_of(logs.begin(), logs.end(), [&](const auto &line) { return line.find(value) != std::string::npos; });
 }
-int main() {
+int main(int argc, char **argv) {
   using namespace display_helper;
   using namespace display_helper::v2;
   // Compile the actual return branches: diagnostics must preserve priorities,
@@ -221,6 +232,44 @@ int main() {
     notifications->dirty = false;
     initial_color(notifications, captured_hdr, other_kind, true);
     assert(!notifications->reinit && notifications->dirty && logs.empty());
+  }
+
+  // A readable conflict must survive a failing snapshot before DXGI can
+  // verify it. Healthy capture still waits for that verification.
+  for (bool captured_hdr : {false, true}) {
+    const auto other = captured_hdr ? Kind::StandardDynamicRange : Kind::HighDynamicRange;
+    for (bool initial : {false, true}) {
+      auto state = std::make_shared<Notifications>();
+      Monitor monitor {false, state};
+      const auto at_snapshot = monitor.target_mismatch_state();
+      if (initial) initial_color(state, captured_hdr, other, true);
+      else make_callback(state, captured_hdr, true)(Sender {other});
+      assert(!monitor.reinit_requested());
+      assert(after_snapshot(&monitor, capture_e::ok, at_snapshot) == capture_e::ok);
+      releases = 0;
+      assert(after_snapshot(&monitor, capture_e::error, at_snapshot) == capture_e::reinit && releases == 1);
+      const auto before_dxgi = monitor.target_mismatch_state();
+      note_winrt_conflict(state->target_mismatch_state);
+      clear_winrt_conflict(state->target_mismatch_state, before_dxgi);
+      assert(monitor.target_mismatch_state() & 2);
+      clear_winrt_conflict(state->target_mismatch_state, monitor.target_mismatch_state());
+      releases = 0;
+      assert(after_snapshot(&monitor, capture_e::error, before_dxgi) == capture_e::reinit && releases == 1);
+      releases = 0;
+      assert(after_snapshot(&monitor, capture_e::error, monitor.target_mismatch_state()) == capture_e::error && releases == 0);
+    }
+    for (bool unreadable : {false, true}) {
+      auto state = std::make_shared<Notifications>();
+      Monitor monitor {false, state};
+      auto callback = make_callback(state, captured_hdr, true);
+      callback(Sender {captured_hdr ? Kind::HighDynamicRange : Kind::StandardDynamicRange, unreadable});
+      releases = 0;
+      assert(after_snapshot(&monitor, capture_e::error, 0) == capture_e::error && releases == 0);
+    }
+  }
+  if (argc == 2 && std::string_view {argv[1]} == "wgc-winrt-overlap") {
+    std::cout << "scenario=wgc-winrt-overlap\n";
+    return 0;
   }
 
   WinEventPump pump;
@@ -293,5 +342,5 @@ with tempfile.TemporaryDirectory(prefix="capture-restart-diagnostics-") as temp:
     source, binary = path / "diagnostics.cpp", path / "diagnostics"
     source.write_text(program)
     subprocess.run([compiler, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-I", str(root), str(source), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    subprocess.run([str(binary), *([scenario] if scenario else [])], check=True)
 print("Production WinRT/device diagnostics: routing, privacy, bounds and rate-limit scenarios passed")

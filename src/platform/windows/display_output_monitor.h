@@ -28,10 +28,11 @@ namespace platf::dxgi {
       return target_mismatch_state() & 1;
     }
     std::uint64_t target_mismatch_state() const {
-      return target_mismatch_state_.load(std::memory_order_acquire);
+      return notifications_->target_mismatch_state.load(std::memory_order_acquire);
     }
     bool target_mismatch_during_snapshot(std::uint64_t state_at_snapshot) const {
-      return (state_at_snapshot & 1) || target_mismatch_state() != state_at_snapshot;
+      const auto current = target_mismatch_state();
+      return (state_at_snapshot & 3) || (current & 3) || current != state_at_snapshot;
     }
     std::uint64_t diagnostic_id() const { return diagnostic_id_; }
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const;
@@ -51,13 +52,13 @@ namespace platf::dxgi {
     struct notifications_t {
       std::atomic_bool dirty {true};
       std::atomic_bool reinit {false};
+      // Bit 0 tracks a pending DXGI mismatch; bit 1 tracks an unverified
+      // readable WinRT conflict. Higher bits preserve intervening transitions.
+      std::atomic_uint64_t target_mismatch_state {0};
       std::mutex mutex;
       std::condition_variable_any cv;
     };
     std::shared_ptr<notifications_t> notifications_ = std::make_shared<notifications_t>();
-    // Odd while confirmation is pending; every transition preserves evidence
-    // for a snapshot that overlaps a brief mismatch.
-    std::atomic_uint64_t target_mismatch_state_ {0};
     std::jthread worker_;
 
     bool publish_input_geometry(const int offset_x, const int offset_y, const int desktop_width, const int desktop_height);
