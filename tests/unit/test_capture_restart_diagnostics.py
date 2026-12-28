@@ -343,4 +343,7 @@ with tempfile.TemporaryDirectory(prefix="capture-restart-diagnostics-") as temp:
     source.write_text(program)
     subprocess.run([compiler, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-I", str(root), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary), *([scenario] if scenario else [])], check=True)
-print("Production WinRT/device diagnostics: routing, privacy, bounds and rate-limit scenarios passed")
+if scenario == "wgc-winrt-overlap":
+    print("Production WinRT overlap recovery scenarios passed")
+else:
+    print("Production WinRT/device diagnostics: routing, privacy, bounds and rate-limit scenarios passed")
