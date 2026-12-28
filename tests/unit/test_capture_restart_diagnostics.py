@@ -102,11 +102,11 @@ struct Sender {
   bool fail = false;
   ColorInfo GetAdvancedColorInfo() const { if (fail) throw 1; return {kind}; }
 };
-auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr) {
+auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr, [[maybe_unused]] bool verify_target = false) {
   const std::uint64_t observation_id = 7;
 '''
 program += block(monitor, "const auto color_changed =") + "; return color_changed; }\n"
-program += "void initial_color(std::shared_ptr<Notifications> notifications, bool captured_hdr, Kind initial_kind) {\n"
+program += "void initial_color(std::shared_ptr<Notifications> notifications, bool captured_hdr, Kind initial_kind, [[maybe_unused]] bool verify_target = false) {\n"
 program += "const bool initial_hdr = initial_kind == Kind::HighDynamicRange;\n"
 program += "const std::uint64_t observation_id = 7;\n"
 program += block(monitor, "if (initial_hdr != captured_hdr") + "\n}\n"
@@ -202,6 +202,20 @@ int main() {
   notifications = std::make_shared<Notifications>();
   initial_color(notifications, false, Kind::HighDynamicRange);
   assert(notifications->reinit && contains("reason=winrt-initial-color"));
+
+  // WGC treats even a conflicting WinRT color observation as a request to
+  // verify the DXGI target, including the observation made at registration.
+  for (bool captured_hdr : {false, true}) {
+    const auto other_kind = captured_hdr ? Kind::StandardDynamicRange : Kind::HighDynamicRange;
+    logs.clear();
+    notifications = std::make_shared<Notifications>();
+    auto wgc_callback = make_callback(notifications, captured_hdr, true);
+    for (int i=0; i<100; ++i) wgc_callback(Sender {other_kind});
+    assert(!notifications->reinit && notifications->dirty && logs.empty());
+    notifications->dirty = false;
+    initial_color(notifications, captured_hdr, other_kind, true);
+    assert(!notifications->reinit && notifications->dirty && logs.empty());
+  }
 
   WinEventPump pump;
   user_data = reinterpret_cast<LONG_PTR>(&pump);

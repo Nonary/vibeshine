@@ -282,17 +282,20 @@ constexpr int FALSE = 0;
 enum { SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN };
 namespace fake {
   std::atomic_bool hdr {false}, hdr_valid {true}, available {true}, fail_next {false}, event_subscription {false};
+  std::atomic_bool freeze_clock {false};
   std::atomic_int revision {0}, samples {0}, width {1920}, clock_offset_ms {0}, monitor_id {1}, rotation {0}, right {1920};
   std::atomic_bool attached {true};
   void reset(bool initial_hdr) {
     hdr = initial_hdr; hdr_valid = available = true; revision = samples = 0; width = 1920;
-    fail_next = false; event_subscription = false; clock_offset_ms = 0;
+    fail_next = false; event_subscription = false; freeze_clock = false; clock_offset_ms = 0;
     monitor_id = 1; rotation = 0; right = 1920; attached = true;
   }
 }
 struct MonitorClock {
   static auto now() {
-    return std::chrono::steady_clock::now() + std::chrono::milliseconds(fake::clock_offset_ms.load());
+    using clock = std::chrono::steady_clock;
+    const auto base = fake::freeze_clock ? clock::time_point {} : clock::now();
+    return base + std::chrono::milliseconds(fake::clock_offset_ms.load());
   }
 };
 int GetSystemMetrics(int metric) {
@@ -417,6 +420,42 @@ int main() {
     ++fake::revision;
     await([&] { return monitor.reinit_requested(); });
   }
+  // A populated DXGI mismatch during neighbouring output churn is suspect
+  // until confirmed. Quarantine absolute input, then publish the recovered map
+  // on the same capture generation. Exercise both HDR and SDR startup states.
+  for (bool initial_hdr : {false, true}) {
+    fake::reset(initial_hdr); fake::event_subscription = true; fake::freeze_clock = true;
+    display_output_monitor_t monitor({}, {}, true, initial_hdr, 0, 0, 1920, 1080, true);
+    await([&] { return monitor.input_geometry_snapshot()->valid; });
+    const auto original = *monitor.input_geometry_snapshot();
+    fake::monitor_id = 2; fake::hdr = !initial_hdr; fake::width = 3840;
+    ++fake::revision;
+    await([&] { return !monitor.input_geometry_snapshot()->valid; });
+    assert(!monitor.reinit_requested());
+    fake::monitor_id = 1; fake::hdr = initial_hdr;
+    fake::clock_offset_ms += 100; ++fake::revision;
+    await([&] { return monitor.reinit_requested() || monitor.input_geometry_snapshot()->valid; });
+    assert(!monitor.reinit_requested());
+    const auto recovered = *monitor.input_geometry_snapshot();
+    assert(recovered.valid && recovered.capture_generation == original.capture_generation);
+    assert(recovered.geometry_sequence > original.geometry_sequence && recovered.desktop_width == 3840);
+  }
+  // Real selected-output changes must still restart and leave input invalid.
+  for (bool change_hdr : {false, true}) {
+    fake::reset(false); fake::freeze_clock = true;
+    display_output_monitor_t monitor({}, {}, true, false, 0, 0, 1920, 1080, true);
+    await([&] { return monitor.input_geometry_snapshot()->valid; });
+    if (change_hdr) fake::hdr = true;
+    else fake::attached = false;
+    ++fake::revision;
+    await([&] { return !monitor.input_geometry_snapshot()->valid; });
+    const auto previous_samples = fake::samples.load();
+    await([&] { return monitor.reinit_requested() || fake::samples > previous_samples; });
+    assert(!monitor.reinit_requested());
+    fake::clock_offset_ms += 500;
+    await([&] { return monitor.reinit_requested(); });
+    assert(!monitor.input_geometry_snapshot()->valid);
+  }
 }
 '''
 with tempfile.TemporaryDirectory(prefix="vibeshine-color-monitor-") as temp:
@@ -425,9 +464,10 @@ with tempfile.TemporaryDirectory(prefix="vibeshine-color-monitor-") as temp:
     binary = path / "monitor"
     fixture.write_text(monitor_program)
     subprocess.run([compiler, "-std=c++23", "-pthread", "-I", str(root), str(fixture), "-o", str(binary)], check=True)
-    result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    result = subprocess.run([str(binary)], capture_output=True, text=True)
+    print(result.stderr, end="")
+    result.check_returncode()
     for diagnostic in ("reason=observation-timeout", "reason=input-geometry", "reason=output-state",
                        "monitor_changed=1", "rotation=0->1", "attached=0", "hdr_valid=1->0", "hdr=0->1"):
         assert diagnostic in result.stderr, diagnostic
-    print(result.stderr, end="")
 print("Display monitor HDR/SDR reinitialization scenarios passed")
