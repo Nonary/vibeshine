@@ -277,7 +277,8 @@ namespace platf::dxgi {
           display_name,
           true /* skip_dd_test: WGC doesn't use Desktop Duplication */,
           required_adapter_luid,
-          true /* allow the output monitor's geometry-only WGC policy */)) {
+          true /* preserve capture for input geometry */,
+          true /* confirm WGC target changes */)) {
       return -1;
     }
 
@@ -669,7 +670,8 @@ namespace platf::dxgi {
           display_name,
           true /* skip_dd_test: WGC doesn't use Desktop Duplication */,
           required_adapter_luid,
-          true /* allow the output monitor's geometry-only WGC policy */)) {
+          true /* preserve capture for input geometry */,
+          true /* confirm WGC target changes */)) {
       return -1;
     }
 

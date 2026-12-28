@@ -19,10 +19,13 @@ namespace platf::dxgi {
   public:
     display_output_monitor_t(LUID adapter, DXGI_OUTPUT_DESC output, bool hdr_valid, bool hdr,
                              int offset_x, int offset_y, int env_width, int env_height,
-                             bool preserve_capture_for_input_geometry);
+                             bool preserve_capture_for_input_geometry, bool confirm_wgc_target_changes = false);
     ~display_output_monitor_t();
     bool reinit_requested() const {
       return notifications_->reinit.load(std::memory_order_acquire);
+    }
+    bool target_mismatch_pending() const {
+      return target_mismatch_pending_.load(std::memory_order_acquire);
     }
     std::uint64_t diagnostic_id() const { return diagnostic_id_; }
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const;
@@ -36,6 +39,7 @@ namespace platf::dxgi {
     const bool hdr_valid_, hdr_;
     const int offset_x_, offset_y_, env_width_, env_height_;
     const bool preserve_capture_for_input_geometry_;
+    const bool confirm_wgc_target_changes_;
     const std::uint64_t diagnostic_id_;
     input_geometry_snapshot_store_t geometry_snapshot_;
     struct notifications_t {
@@ -45,6 +49,7 @@ namespace platf::dxgi {
       std::condition_variable_any cv;
     };
     std::shared_ptr<notifications_t> notifications_ = std::make_shared<notifications_t>();
+    std::atomic_bool target_mismatch_pending_ {false};
     std::jthread worker_;
 
     bool publish_input_geometry(const int offset_x, const int offset_y, const int desktop_width, const int desktop_height);

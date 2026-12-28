@@ -134,9 +134,14 @@ program += "capture_e descriptor(Ipc *_ipc_session) { int desc;\n"
 program += block(wgc, "if (!_ipc_session->peek_shared_texture_desc(desc))") + " return capture_e::ok; }\n"
 base = (root / "src/platform/windows/display_base.cpp").read_text()
 before = block(base, "if (output_monitor && output_monitor->reinit_requested())")
-after = block(base[base.index(before) + len(before):], "if (output_monitor && output_monitor->reinit_requested())")
+after = block(base[base.index(before) + len(before):], "if (output_monitor &&")
 program += r'''
-struct Monitor { bool requested; bool reinit_requested() { return requested; } unsigned diagnostic_id() { return 7; } };
+struct Monitor {
+  bool requested;
+  bool reinit_requested() { return requested; }
+  bool target_mismatch_pending() { return false; }
+  unsigned diagnostic_id() { return 7; }
+};
 unsigned releases = 0;
 void release_snapshot() { ++releases; }
 '''

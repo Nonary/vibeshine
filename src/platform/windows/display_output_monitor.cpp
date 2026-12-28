@@ -106,10 +106,11 @@ namespace platf::dxgi {
 
   display_output_monitor_t::display_output_monitor_t(LUID adapter, DXGI_OUTPUT_DESC output, bool hdr_valid, bool hdr,
                                                      int offset_x, int offset_y, int env_width, int env_height,
-                                                     bool preserve_capture_for_input_geometry):
+                                                     bool preserve_capture_for_input_geometry, bool confirm_wgc_target_changes):
       adapter_(adapter), output_(output), hdr_valid_(hdr_valid), hdr_(hdr),
       offset_x_(offset_x), offset_y_(offset_y), env_width_(env_width), env_height_(env_height),
       preserve_capture_for_input_geometry_(preserve_capture_for_input_geometry),
+      confirm_wgc_target_changes_(confirm_wgc_target_changes),
       diagnostic_id_(next_monitor_id.fetch_add(1, std::memory_order_relaxed)) {
     input_geometry_target_identity_t target;
     target.adapter_high_part = adapter_.HighPart;
@@ -188,7 +189,7 @@ namespace platf::dxgi {
           const auto notifications = notifications_;
           const auto monitor = output_.Monitor;
           const bool captured_hdr = hdr_;
-          const bool verify_target = preserve_capture_for_input_geometry_;
+          const bool verify_target = confirm_wgc_target_changes_;
           const auto observation_id = diagnostic_id_;
           if (controller.DispatcherQueue().TryEnqueue([subscription, notifications, monitor, captured_hdr, verify_target, observation_id, registration, messaging] {
                 try {
@@ -288,7 +289,8 @@ namespace platf::dxgi {
         // restarting. Keep the absolute-input mapping invalid while settling.
         if (!sample || target_matches) {
           target_mismatch_since.reset();
-        } else if (preserve_capture_for_input_geometry_ && !target_mismatch_since) {
+          target_mismatch_pending_.store(false, std::memory_order_release);
+        } else if (confirm_wgc_target_changes_ && !target_mismatch_since) {
           target_mismatch_since = observed_at;
         }
         const bool awaiting_confirmation = target_mismatch_since &&
@@ -304,6 +306,9 @@ namespace platf::dxgi {
             // Fail closed for absolute input while the bounded retry continues.
             BOOST_LOG(debug) << "Selected target geometry is unverified; invalidated absolute-input mapping before retrying output observation. monitor_id="
                              << diagnostic_id_;
+          }
+          if (awaiting_confirmation) {
+            target_mismatch_pending_.store(true, std::memory_order_release);
           }
           if (!sample_failure_since) {
             sample_failure_since = observed_at;

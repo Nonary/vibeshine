@@ -620,7 +620,9 @@ namespace platf::dxgi {
         }
       }
 
-      if (output_monitor && output_monitor->reinit_requested()) {
+      // A failed snapshot cannot continue through WGC target confirmation.
+      if (output_monitor && ((status == capture_e::error && output_monitor->target_mismatch_pending()) ||
+                             output_monitor->reinit_requested())) {
         BOOST_LOG(debug) << "Capture restart: source=output-monitor phase=after-snapshot backend_status=" << static_cast<int>(status)
                          << " monitor_id=" << output_monitor->diagnostic_id();
         release_snapshot();
@@ -774,7 +776,8 @@ namespace platf::dxgi {
     const std::string &display_name,
     const bool skip_dd_test,
     const std::optional<LUID> &required_adapter_luid,
-    const bool preserve_capture_for_input_geometry
+    const bool preserve_capture_for_input_geometry,
+    const bool confirm_wgc_target_changes
   ) {
     static std::once_flag windows_cpp_once_flag;
 
@@ -1211,7 +1214,7 @@ namespace platf::dxgi {
 
     output_monitor = std::make_unique<display_output_monitor_t>(captured_adapter_luid, captured_output_desc,
       captured_hdr_state_valid, captured_hdr_state, offset_x, offset_y, env_width, env_height,
-      preserve_capture_for_input_geometry);
+      preserve_capture_for_input_geometry, confirm_wgc_target_changes);
 
     return 0;
   }

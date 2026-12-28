@@ -225,7 +225,8 @@ namespace platf::dxgi {
       const std::string &display_name,
       bool skip_dd_test = false,
       const std::optional<LUID> &required_adapter_luid = std::nullopt,
-      bool preserve_capture_for_input_geometry = false
+      bool preserve_capture_for_input_geometry = false,
+      bool confirm_wgc_target_changes = false
     );
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
