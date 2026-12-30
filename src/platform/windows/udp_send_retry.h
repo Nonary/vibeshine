@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 
 #include <WinSock2.h>
 
@@ -13,6 +14,7 @@ namespace platf::udp_send_retry {
     bool cancelled = false;
     bool timed_out = false;
     unsigned retries = 0;
+    std::optional<std::chrono::steady_clock::time_point> successful_retry_start;
   };
 
   inline bool segmented_send_would_block(const result_t &result, bool segmented) {
@@ -54,12 +56,16 @@ namespace platf::udp_send_retry {
         result.cancelled = true;
         return result;
       }
-      if (result.retries != 0 && now() >= deadline) {
+      const auto retry_start = result.retries != 0 ? std::optional {now()} : std::nullopt;
+      if (retry_start && *retry_start >= deadline) {
         result.timed_out = true;
         return result;
       }
       result.error = attempt();
       if (!pressure_error(result.error)) {
+        if (result.error == 0) {
+          result.successful_retry_start = retry_start;
+        }
         return result;
       }
       const auto remaining = deadline - now();

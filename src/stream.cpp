@@ -2987,7 +2987,7 @@ namespace stream {
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+              if (pyrowave_session || pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
                   ratecontrol_frame_packets_sent == 0) {
                 auto due = ratecontrol_frame_start + frame_pacing_delay(ratecontrol_frame_packets_sent);
 
@@ -2996,9 +2996,11 @@ namespace stream {
                   auto sleep_time = due - now;
                   ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
                   const auto sleep_start = std::chrono::steady_clock::now();
-                  if (pacing_ceiling > 0) {
+                  if (pyrowave_session || pacing_ceiling > 0) {
+                    // Reserve a short polling window for PyroWave's sub-ms deadlines.
+                    const auto spin_window = pyrowave_session ? 64us : 0us;
                     if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
-                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
+                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled, spin_window)) {
                       throw video_send_failed_t {true, unsigned(blockIndex), 0};
                     }
                   } else {
@@ -3030,6 +3032,10 @@ namespace stream {
                 batch_info.allow_fallback,
                 [&] {
                   const bool sent = platf::send_batch(batch_info);
+                  if (pyrowave_session && sent) {
+                    const auto accepted_start = batch_info.successful_retry_start.value_or(send_start);
+                    ratecontrol_frame_start = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent);
+                  }
 #ifdef _WIN32
                   segmented_would_block = batch_info.segmented_send_would_block;
 #endif
@@ -3048,7 +3054,15 @@ namespace stream {
                   };
                   send_info.send_cancelled = send_cancelled;
                   send_info.retry_on_pressure = !send_individually;
+                  const auto datagram_start = pyrowave_session ? std::chrono::steady_clock::now() : send_start;
                   const bool sent = platf::send(send_info);
+                  if (pyrowave_session && sent) {
+                    // Preserve the accepted prefix's pacing credit when a
+                    // stall delays submission of the remaining datagrams.
+                    const auto accepted_start = send_info.successful_retry_start.value_or(datagram_start);
+                    const auto accepted_origin = accepted_start - frame_pacing_delay(ratecontrol_frame_packets_sent + y);
+                    ratecontrol_frame_start = std::max(ratecontrol_frame_start, accepted_origin);
+                  }
                   datagram_error = send_info.socket_error;
                   return sent;
                 },

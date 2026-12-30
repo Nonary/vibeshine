@@ -99,6 +99,8 @@ TEST(WindowsUdpSendRetry, TemporaryPressureRetainsTheMessageUntilAccepted) {
     EXPECT_EQ(sender.calls, 2u);
     EXPECT_EQ(sender.waits, 1u);
     EXPECT_FALSE(result.timed_out);
+    ASSERT_TRUE(result.successful_retry_start);
+    EXPECT_EQ(result.successful_retry_start->time_since_epoch(), 1ms);
   }
 }
 
@@ -109,6 +111,7 @@ TEST(WindowsUdpSendRetry, PersistentPressureStopsAtTheBudgetWithoutAnotherSend) 
   EXPECT_TRUE(result.timed_out);
   EXPECT_EQ(sender.time.time_since_epoch(), retry::retry_budget);
   EXPECT_EQ(sender.calls, 2u);
+  EXPECT_FALSE(result.successful_retry_start);
 }
 
 TEST(WindowsUdpSendRetry, CancellationBeforeSendingAndWhileWaitingStopsFurtherAttempts) {
@@ -121,6 +124,7 @@ TEST(WindowsUdpSendRetry, CancellationBeforeSendingAndWhileWaitingStopsFurtherAt
   EXPECT_TRUE(result.cancelled);
   EXPECT_EQ(result.error, WSAEINTR);
   EXPECT_EQ(stopped_during_wait.calls, 1u);
+  EXPECT_FALSE(result.successful_retry_start);
 }
 
 TEST(WindowsUdpSendRetry, PermanentSendAndSocketWaitErrorsAreNotRetried) {

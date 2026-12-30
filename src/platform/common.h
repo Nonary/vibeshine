@@ -1070,6 +1070,8 @@ namespace platf {
     bool segmented_send_would_block {false};
     // Native error from the failed batch (zero when no socket error is available).
     int socket_error {0};
+    // Windows only: start of the accepted socket attempt after temporary pressure.
+    std::optional<std::chrono::steady_clock::time_point> successful_retry_start {};
 
     /**
      * @brief Returns a payload buffer descriptor for the given payload offset.
@@ -1108,6 +1110,8 @@ namespace platf {
     bool retry_on_pressure {true};
     // Native error from the failed datagram.
     int socket_error {0};
+    // Windows only: start of the accepted socket attempt after temporary pressure.
+    std::optional<std::chrono::steady_clock::time_point> successful_retry_start {};
   };
 
   bool send(send_info_t &send_info);

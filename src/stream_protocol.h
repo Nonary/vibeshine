@@ -24,15 +24,19 @@ namespace stream {
   std::uint64_t video_pacing_delay_ns(std::uint64_t packets, std::size_t datagram_bytes, int ceiling_kbps);
 
   template<class Now, class Sleep, class Cancelled>
-  bool wait_for_video_pacing(std::chrono::steady_clock::time_point due, Now now, Sleep sleep, Cancelled cancelled) {
+  bool wait_for_video_pacing(std::chrono::steady_clock::time_point due, Now now, Sleep sleep, Cancelled cancelled,
+                             std::chrono::steady_clock::duration spin_window = {}) {
     while (!cancelled()) {
       const auto current = now();
       if (current >= due) {
         return true;
       }
-      // Explicit low caps can need long packet intervals. Keep media stop
-      // responsive without changing the uncapped timer's existing behavior.
-      sleep(std::min(due - current, std::chrono::steady_clock::duration(std::chrono::milliseconds(1))));
+      // Sleep in bounded steps, then poll the clock within the optional final
+      // window so timer overshoot does not accumulate at every batch.
+      const auto sleep_time = due - current - spin_window;
+      if (sleep_time > decltype(sleep_time)::zero()) {
+        sleep(std::min(sleep_time, std::chrono::steady_clock::duration(std::chrono::milliseconds(1))));
+      }
     }
     return false;
   }

@@ -629,6 +629,7 @@ if(SUNSHINE_TEST_ENABLE_COMPONENT)
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream.h"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.h"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/udp_send_retry.h"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrowave_policy.h"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video_policy.h"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/video.cpp"
@@ -637,7 +638,7 @@ if(SUNSHINE_TEST_ENABLE_COMPONENT)
             VERBATIM)
         sunshine_add_test_target(NAME test_component_video_pacing_admission CATEGORY component
             TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp" "${_pacing_fixture_dir}/video_pacing_integration.cpp"
-            PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp"
+            PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/stream_protocol.cpp" "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrowave_policy.cpp"
             INCLUDE_DIRECTORIES "${_pacing_fixture_dir}" "${SUNSHINE_TEST_REPOSITORY_ROOT}/src"
             DEFINITIONS SUNSHINE_TESTS LINK_LIBRARIES GTest::gtest)
     endif()
