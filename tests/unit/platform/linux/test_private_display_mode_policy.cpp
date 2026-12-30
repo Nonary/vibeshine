@@ -7,11 +7,13 @@
 #include <src/platform/linux/private_display_configuration_policy.h>
 #include <src/platform/linux/private_display_diagnostic_policy.h>
 #include <src/platform/linux/private_display_mode_policy.h>
+#include <src/platform/linux/private_display_snapshot_policy.h>
 #include <src/video_framerate_policy.h>
 
 namespace policy = platf::linux_private_display::mode_policy;
 namespace configuration = platf::linux_private_display::configuration_policy;
 namespace diagnostic = platf::linux_private_display::diagnostic_policy;
+namespace snapshot_policy = platf::linux_private_display::snapshot_policy;
 
 TEST(VideoFrameratePolicy, ReportsTheEffectiveRateAfterProductionFallbackNormalization) {
   EXPECT_EQ(video::framerate_policy::effective_encoding_framerate_milli_fps(120000, 60), 120000);
@@ -58,6 +60,49 @@ TEST(LinuxPrivateDisplayDiagnosticPolicy, TreatsMalformedModeSizeAsUnobserved) {
   ASSERT_EQ(diagnostic::current_mode_size(output, "mode-1"), expected_size);
   output["modes"][1]["size"]["width"] = std::numeric_limits<std::uint64_t>::max();
   EXPECT_FALSE(diagnostic::current_mode_size(output, "mode-1").has_value());
+}
+
+TEST(LinuxPrivateDisplayConfigurationPolicy, CapturesPlasma68DesktopBeforePrivateDisplayHotplug) {
+  using json = nlohmann::json;
+  auto current = json::parse(R"({"outputs":[
+    {"name":"DP-1","connected":true,"currentModeId":"25","priority":1},
+    {"name":"eDP-1","connected":true,"enabled":false},
+    {"name":"HDMI-A-1","connected":false},
+    {"name":"Virtual-1","connected":false}
+  ]})");
+  EXPECT_FALSE(snapshot_policy::valid(current));
+  configuration::normalize_kscreen_outputs(current["outputs"]);
+
+  std::optional<json> snapshot;
+  json persisted;
+  ASSERT_TRUE(snapshot_policy::capture(snapshot, current, {"Virtual-1"}, false, [&](const json &saved) {
+    persisted = saved;
+    return true;
+  }));
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(*snapshot, persisted);
+  ASSERT_EQ(persisted["outputs"].size(), 3U);
+  EXPECT_EQ(persisted["outputs"][0]["enabled"], true);
+  EXPECT_EQ(persisted["outputs"][1]["enabled"], false);
+  EXPECT_EQ(persisted["outputs"][2]["enabled"], false);
+
+  auto published = json::parse(R"({"outputs":[{"name":"Virtual-1","connected":true}]})");
+  configuration::normalize_kscreen_outputs(published["outputs"]);
+  EXPECT_EQ(published["outputs"][0]["enabled"], true);
+}
+
+TEST(LinuxPrivateDisplayConfigurationPolicy, DoesNotRepairMalformedKScreenFlags) {
+  for (const auto text : {
+         R"({"outputs":[{"name":"DP-1","connected":true,"enabled":null}]})",
+         R"({"outputs":[{"name":"DP-1","connected":"true"}]})",
+         R"({"outputs":[{"name":"DP-1"}]})",
+       }) {
+    auto current = nlohmann::json::parse(text);
+    const auto original = current;
+    configuration::normalize_kscreen_outputs(current["outputs"]);
+    EXPECT_EQ(current, original);
+    EXPECT_FALSE(snapshot_policy::valid(current));
+  }
 }
 
 TEST(LinuxPrivateDisplayConfigurationPolicy, RejectsKScreenFailureWithSuccessfulExit) {
