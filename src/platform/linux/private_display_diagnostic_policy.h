@@ -108,6 +108,26 @@ namespace platf::linux_private_display::diagnostic_policy {
     return std::nullopt;
   }
 
+  // KScreen can publish a connected output before it has a valid QSize.
+  // Check both dimensions before converting them to unsigned pixel counts.
+  [[nodiscard]] inline std::optional<std::pair<std::uint32_t, std::uint32_t>> pixel_size(const nlohmann::json &output) {
+    const auto size = output.find("size");
+    if (size == output.end() || !size->is_object()) {
+      return std::nullopt;
+    }
+    const auto width = size->find("width");
+    const auto height = size->find("height");
+    if (width == size->end() || height == size->end()) {
+      return std::nullopt;
+    }
+    const auto width_value = nonnegative_u32(*width);
+    const auto height_value = nonnegative_u32(*height);
+    if (!width_value || !height_value) {
+      return std::nullopt;
+    }
+    return std::pair {*width_value, *height_value};
+  }
+
   [[nodiscard]] inline std::optional<std::pair<std::uint32_t, std::uint32_t>> current_mode_size(
     const nlohmann::json &output,
     const std::string_view mode_id
@@ -115,24 +135,6 @@ namespace platf::linux_private_display::diagnostic_policy {
     if (!output.is_object() || mode_id.empty()) {
       return std::nullopt;
     }
-
-    const auto read_size = [](const nlohmann::json &size)
-      -> std::optional<std::pair<std::uint32_t, std::uint32_t>> {
-      if (!size.is_object()) {
-        return std::nullopt;
-      }
-      const auto width = size.find("width");
-      const auto height = size.find("height");
-      if (width == size.end() || height == size.end()) {
-        return std::nullopt;
-      }
-      const auto width_value = nonnegative_u32(*width);
-      const auto height_value = nonnegative_u32(*height);
-      if (!width_value || !height_value) {
-        return std::nullopt;
-      }
-      return std::pair {*width_value, *height_value};
-    };
 
     const auto modes = output.find("modes");
     if (modes != output.end() && modes->is_array()) {
@@ -144,13 +146,11 @@ namespace platf::linux_private_display::diagnostic_policy {
         if (id == mode.end() || !id->is_string() || id->get_ref<const std::string &>() != mode_id) {
           continue;
         }
-        const auto size = mode.find("size");
-        return size == mode.end() ? std::nullopt : read_size(*size);
+        return pixel_size(mode);
       }
     }
 
-    const auto size = output.find("size");
-    return size == output.end() ? std::nullopt : read_size(*size);
+    return pixel_size(output);
   }
 
   inline void record_configuration_result(

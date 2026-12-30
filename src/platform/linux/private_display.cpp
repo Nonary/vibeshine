@@ -303,11 +303,7 @@ namespace platf::linux_private_display {
         return std::nullopt;
       }
       try {
-        auto value = json::parse(result.stdout_text);
-        if (!value.contains("outputs") || !value["outputs"].is_array()) {
-          throw std::runtime_error("KScreen response has no outputs array");
-        }
-        return value;
+        return std::make_optional(configuration_policy::parse_kscreen_configuration(result.stdout_text));
       } catch (const std::exception &error) {
         BOOST_LOG(warning) << "Linux private display: invalid KScreen JSON: " << error.what();
         return std::nullopt;
@@ -708,14 +704,8 @@ namespace platf::linux_private_display {
     }
 
     std::pair<std::uint32_t, std::uint32_t> mode_size(const json &output, const std::string &mode_id) {
-      for (const auto &mode : output.value("modes", json::array())) {
-        if (mode.value("id", std::string {}) == mode_id) {
-          const auto size = mode.value("size", json::object());
-          return {size.value("width", 0u), size.value("height", 0u)};
-        }
-      }
-      const auto size = output.value("size", json::object());
-      return {size.value("width", 0u), size.value("height", 0u)};
+      const auto size = mode_id.empty() ? diagnostic_policy::pixel_size(output) : diagnostic_policy::current_mode_size(output, mode_id);
+      return size.value_or(std::pair {0u, 0u});
     }
 
     bool mode_matches_refresh(
@@ -3915,11 +3905,8 @@ namespace platf::linux_private_display {
       device.m_monitor_device_path = connector_sysfs_path(device.m_device_id);
       if (detail == display_device::DeviceEnumerationDetail::Full && enabled(output)) {
         display_device::EnumeratedDevice::Info info;
-        const auto size = output.value("size", json::object());
-        info.m_resolution = {
-          size.value("width", 0u),
-          size.value("height", 0u),
-        };
+        const auto [width, height] = diagnostic_policy::pixel_size(output).value_or(std::pair {0u, 0u});
+        info.m_resolution = {width, height};
         info.m_resolution_scale = output.value("scale", 1.0);
         info.m_refresh_rate = output_refresh(output);
         info.m_primary = output.value("priority", 0) == 1;
