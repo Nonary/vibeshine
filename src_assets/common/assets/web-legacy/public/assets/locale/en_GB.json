@@ -363,7 +363,6 @@
     "app_focus_timeout_secs_desc": "Wait for the game window and reapply focus within this time (0 disables automatic focus).",
     "app_focus_exit_on_first": "Stop after the first successful focus",
     "app_focus_exit_on_first_desc": "Stop once a game window reaches the foreground; otherwise continue until the focus count or timeout is reached.",
-
     "adapter_name": "Adapter Name",
     "adapter_name_default": "Automatic (recommended)",
     "adapter_name_desc_linux_1": "Manually specify a GPU to use for capture.",
@@ -991,7 +990,9 @@
     "dd_validation_mixed_final_required": "For mixed mappings, specify at least one Final field.",
     "dd_validation_resolution": "Invalid format. Use WIDTHxHEIGHT, e.g., {example} (x or ×).",
     "dd_validation_refresh_rate": "Invalid refresh rate. Use a positive number, e.g., 60 or 59.94.",
-    "dd_manual_enforcement_notice": "Manual values take priority over remapping for that value. Values set to Match the client keep their rules unless a client's Display mode override is active; that override bypasses all remapping and takes priority over manual values."
+    "dd_manual_enforcement_notice": "Manual values take priority over remapping for that value. Values set to Match the client keep their rules unless a client's Display mode override is active; that override bypasses all remapping and takes priority over manual values.",
+    "adapter_physical_display": "Physical display",
+    "adapter_unknown_display": "Unknown display device"
   },
   "index": {
     "description": "Vibeshine is a self-hosted game stream host for Moonlight.",

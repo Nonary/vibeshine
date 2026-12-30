@@ -960,7 +960,9 @@
     "dd_validation_mixed_final_required": "對於混合對應，請至少指定一個最終欄位。",
     "dd_validation_resolution": "格式無效。請使用「寬度x高度」，例如 {example}（x 或 ×）。",
     "dd_validation_refresh_rate": "更新率無效。請輸入正數，例如 60 或 59.94。",
-    "dd_manual_enforcement_notice": "強制使用手動解析度或更新率時，以下覆寫設定將停用。手動更新率會被強制套用，並覆寫虛擬顯示器上依遊戲切換更新率的行為。"
+    "dd_manual_enforcement_notice": "強制使用手動解析度或更新率時，以下覆寫設定將停用。手動更新率會被強制套用，並覆寫虛擬顯示器上依遊戲切換更新率的行為。",
+    "adapter_physical_display": "實體顯示器",
+    "adapter_unknown_display": "未知顯示裝置"
   },
   "index": {
     "description": "Vibeshine 是 Moonlight 的自架遊戲串流主機。",

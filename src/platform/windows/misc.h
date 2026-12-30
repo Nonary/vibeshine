@@ -199,6 +199,8 @@ namespace platf {
     // Persistent Windows device-instance identity. Empty means the identity
     // could not be queried; the GPU remains usable through legacy name matching.
     std::string pnp_id;
+    // Friendly name of the Windows display device associated with this DXGI adapter.
+    std::string device_name;
     std::uint32_t vendor_id = 0;
     std::uint32_t device_id = 0;
     std::uint64_t dedicated_video_memory = 0;

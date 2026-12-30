@@ -343,6 +343,20 @@ TEST(HardwareMetrics, QualifiedCountersNeverAttributeOtherAdaptersOrMissingValue
   EXPECT_EQ(counters.value(100), 30);
   counters.add(L"pid_9_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D", 80);
   EXPECT_EQ(counters.value(100), 100);
+
+  // PDH returns instance names with uppercase hexadecimal LUIDs on some systems.
+  hardware_metrics::qualified_counter_t lowercase_adapter {L"luid_0x00000000_0x0000cbbe"};
+  lowercase_adapter.add(L"pid_10_luid_0x00000000_0x0000CBBE_phys_0_eng_0_engtype_3D", 42);
+  EXPECT_EQ(lowercase_adapter.value(100), 42);
+
+  hardware_metrics::qualified_counter_t uppercase_adapter {L"luid_0x00000000_0x0000CBBE"};
+  uppercase_adapter.add(L"pid_11_luid_0x00000000_0x0000cbbe_phys_0_eng_0_engtype_3d", 24);
+  EXPECT_EQ(uppercase_adapter.value(100), 24);
+
+  // Case folding must not weaken adapter identity matching.
+  lowercase_adapter.add(L"pid_12_luid_0x00000000_0x0000F400_phys_0_eng_0_engtype_3D", 80);
+  EXPECT_EQ(lowercase_adapter.value(100), 42);
+
   hardware_metrics::qualified_counter_t unidentified {L""};
   unidentified.add(L"anything", 50);
   EXPECT_EQ(unidentified.value(100), -1);

@@ -961,7 +961,9 @@
     "dd_validation_mixed_final_required": "Para mapeamentos mistos, especifique pelo menos um campo final.",
     "dd_validation_resolution": "Formato inválido. Use LARGURAxALTURA, por exemplo, {example} (x ou ×).",
     "dd_validation_refresh_rate": "Taxa de atualização inválida. Use um número positivo, por exemplo, 60 ou 59.94.",
-    "dd_manual_enforcement_notice": "As substituições abaixo ficam desativadas enquanto uma resolução ou taxa de atualização manual estiver sendo forçada. As taxas manuais são aplicadas à força e substituem a mudança de taxa baseada no jogo em telas virtuais."
+    "dd_manual_enforcement_notice": "As substituições abaixo ficam desativadas enquanto uma resolução ou taxa de atualização manual estiver sendo forçada. As taxas manuais são aplicadas à força e substituem a mudança de taxa baseada no jogo em telas virtuais.",
+    "adapter_physical_display": "Tela física",
+    "adapter_unknown_display": "Dispositivo de vídeo desconhecido"
   },
   "index": {
     "description": "O Vibeshine é um host de fluxo de jogos auto-hospedado para o Moonlight.",

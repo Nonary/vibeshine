@@ -961,7 +961,9 @@
     "dd_validation_mixed_final_required": "Dla mapowań mieszanych podaj co najmniej jedno pole końcowe.",
     "dd_validation_resolution": "Nieprawidłowy format. Użyj SZEROKOŚĆxWYSOKOŚĆ, np. {example} (x lub ×).",
     "dd_validation_refresh_rate": "Nieprawidłowa częstotliwość odświeżania. Użyj liczby dodatniej, np. 60 lub 59.94.",
-    "dd_manual_enforcement_notice": "Poniższe nadpisania są wyłączone, gdy wymuszona jest ręczna rozdzielczość lub częstotliwość odświeżania. Ręczne częstotliwości odświeżania są stosowane wymuszenie i zastępują zależne od gry przełączanie odświeżania na ekranach wirtualnych."
+    "dd_manual_enforcement_notice": "Poniższe nadpisania są wyłączone, gdy wymuszona jest ręczna rozdzielczość lub częstotliwość odświeżania. Ręczne częstotliwości odświeżania są stosowane wymuszenie i zastępują zależne od gry przełączanie odświeżania na ekranach wirtualnych.",
+    "adapter_physical_display": "Wyświetlacz fizyczny",
+    "adapter_unknown_display": "Nieznane urządzenie wyświetlające"
   },
   "index": {
     "description": "Vibeshine jest samodzielnym hostem strumienia gry dla Moonlight.",

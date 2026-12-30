@@ -960,7 +960,9 @@
     "dd_validation_mixed_final_required": "Vegyes leképezésnél adjon meg legalább egy végső mezőt.",
     "dd_validation_resolution": "Érvénytelen formátum. Használja a SZÉLESSÉGxMAGASSÁG formátumot, pl. {example} (x vagy ×).",
     "dd_validation_refresh_rate": "Érvénytelen frissítési gyakoriság. Használjon pozitív számot, pl. 60 vagy 59.94.",
-    "dd_manual_enforcement_notice": "Az alábbi felülbírálások le vannak tiltva, amíg kézi felbontás vagy frissítési gyakoriság van kikényszerítve. A kézi frissítési gyakoriságok kényszerítve kerülnek alkalmazásra, és felülírják a játékhoz igazodó frissítésváltást a virtuális kijelzőkön."
+    "dd_manual_enforcement_notice": "Az alábbi felülbírálások le vannak tiltva, amíg kézi felbontás vagy frissítési gyakoriság van kikényszerítve. A kézi frissítési gyakoriságok kényszerítve kerülnek alkalmazásra, és felülírják a játékhoz igazodó frissítésváltást a virtuális kijelzőkön.",
+    "adapter_physical_display": "Fizikai kijelző",
+    "adapter_unknown_display": "Ismeretlen kijelzőeszköz"
   },
   "index": {
     "description": "A Vibeshine saját üzemeltetésű játékstream-host a Moonlight-hoz.",
