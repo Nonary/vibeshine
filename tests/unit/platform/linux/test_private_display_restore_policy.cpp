@@ -8,10 +8,11 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include <src/input_geometry_policy.h>
+#include <src/platform/linux/private_display_configuration_policy.h>
 #include <src/platform/linux/private_display_encoded_frame.h>
+#include <src/platform/linux/private_display_handoff_policy.h>
 #include <src/platform/linux/private_display_input_geometry.h>
 #include <src/platform/linux/private_display_restore_policy.h>
-#include <src/platform/linux/private_display_handoff_policy.h>
 #include <src/platform/linux/private_display_snapshot_policy.h>
 #include <vector>
 
@@ -1232,6 +1233,34 @@ TEST(LinuxPrivateDisplayHandoff, PendingBaselineSurvivesOrphanDisappearanceBefor
                                       [&](const json &) { ++writes; return true; }));
   EXPECT_EQ(writes, 1u);
   EXPECT_EQ(*snapshot, current);
+}
+
+TEST(LinuxPrivateDisplayHandoff, Plasma68LoginReplacesGreeterIntentOnlyAfterPhysicalActivation) {
+  using platf::linux_private_display::configuration_policy::parse_kscreen_configuration;
+  const auto record = greeter_handoff_record();
+  auto reply = orphan_desktop();
+  reply["outputs"][1]["size"] = {{"width", -1}, {"height", -1}};
+  reply["outputs"][1]["currentModeId"] = "";
+  reply["outputs"][2].erase("enabled");
+  const auto streaming = parse_kscreen_configuration(reply.dump());
+  auto snapshot = adopt_greeter(record, streaming);
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(*snapshot, record["topology"]);
+
+  // After login the virtual connector retires and Plasma publishes a new physical layout.
+  reply["outputs"].erase(2);
+  reply["outputs"][1] = saved_mode_output();
+  reply["outputs"][1].erase("enabled");
+  reply["outputs"][1]["scale"] = 2.0;
+  const auto desktop = parse_kscreen_configuration(reply.dump());
+  EXPECT_FALSE(adopt_greeter(record, desktop));
+  json persisted;
+  ASSERT_TRUE(handoff_policy::capture(snapshot, desktop, {"Virtual-1"}, false, true, [&](const json &saved) {
+    persisted = saved;
+    return true;
+  }));
+  ASSERT_EQ(persisted, desktop);
+  EXPECT_EQ(persisted.at("outputs")[1].at("enabled"), true);
 }
 
 TEST(LinuxPrivateDisplayHandoff, ImmediateSameGreeterRebindPreservesIntentForNextDesktop) {
