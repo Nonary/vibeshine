@@ -6,6 +6,7 @@
 #include <limits>
 #include <src/platform/linux/private_display_configuration_policy.h>
 #include <src/platform/linux/private_display_diagnostic_policy.h>
+#include <src/platform/linux/private_display_handoff_policy.h>
 #include <src/platform/linux/private_display_mode_policy.h>
 #include <src/platform/linux/private_display_snapshot_policy.h>
 #include <src/video_framerate_policy.h>
@@ -13,6 +14,7 @@
 namespace policy = platf::linux_private_display::mode_policy;
 namespace configuration = platf::linux_private_display::configuration_policy;
 namespace diagnostic = platf::linux_private_display::diagnostic_policy;
+namespace handoff_policy = platf::linux_private_display::handoff_policy;
 namespace snapshot_policy = platf::linux_private_display::snapshot_policy;
 
 TEST(VideoFrameratePolicy, ReportsTheEffectiveRateAfterProductionFallbackNormalization) {
@@ -65,16 +67,16 @@ TEST(LinuxPrivateDisplayDiagnosticPolicy, TreatsMalformedModeSizeAsUnobserved) {
 TEST(LinuxPrivateDisplayConfigurationPolicy, CapturesPlasma68DesktopBeforePrivateDisplayHotplug) {
   using json = nlohmann::json;
   const auto current = configuration::parse_kscreen_configuration(R"({"outputs":[
-    {"name":"DP-1","connected":true,"currentModeId":"25","priority":1},
-    {"name":"eDP-1","connected":true,"enabled":false},
-    {"name":"HDMI-A-1","connected":false},
+    {"name":"DP-1","connected":true,"currentModeId":"25","priority":1,"size":{"width":2560,"height":1440}},
+    {"name":"eDP-1","connected":true,"enabled":false,"size":{"width":-1,"height":-1}},
+    {"name":"HDMI-A-1","connected":false,"size":{"width":-1,"height":-1}},
     {"name":"Virtual-1","connected":false}
   ]})");
   EXPECT_EQ(current["outputs"][2].at("enabled"), false);
 
   std::optional<json> snapshot;
   json persisted;
-  ASSERT_TRUE(snapshot_policy::capture(snapshot, current, {"Virtual-1"}, false, [&](const json &saved) {
+  ASSERT_TRUE(handoff_policy::capture(snapshot, current, {"Virtual-1"}, false, false, [&](const json &saved) {
     persisted = saved;
     return true;
   }));
@@ -82,11 +84,28 @@ TEST(LinuxPrivateDisplayConfigurationPolicy, CapturesPlasma68DesktopBeforePrivat
   EXPECT_EQ(*snapshot, persisted);
   ASSERT_EQ(persisted["outputs"].size(), 3U);
   EXPECT_EQ(persisted["outputs"][0]["enabled"], true);
+  EXPECT_EQ(persisted["outputs"][0]["size"]["width"], 2560);
   EXPECT_EQ(persisted["outputs"][1]["enabled"], false);
+  EXPECT_FALSE(persisted["outputs"][1].contains("size"));
   EXPECT_EQ(persisted["outputs"][2]["enabled"], false);
+  EXPECT_FALSE(persisted["outputs"][2].contains("size"));
 
   const auto published = configuration::parse_kscreen_configuration(R"({"outputs":[{"name":"Virtual-1","connected":true}]})");
   EXPECT_EQ(published["outputs"][0].at("enabled"), true);
+}
+
+TEST(LinuxPrivateDisplayConfigurationPolicy, LimitsUnknownSizeToInactiveLiveOutputs) {
+  for (const auto text : {
+         R"({"outputs":[{"name":"DP-1","connected":true,"size":{"width":-1,"height":-1}}]})",
+         R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-1,"height":1080}}]})",
+         R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-2,"height":-2}}]})",
+       }) {
+    EXPECT_FALSE(snapshot_policy::valid(configuration::parse_kscreen_configuration(text)));
+  }
+  const auto record = R"({"version":1,"owner":"1000:desktop","topology":{"outputs":[
+    {"name":"DP-1","connected":false,"enabled":false,"size":{"width":-1,"height":-1}}
+  ]}})";
+  EXPECT_FALSE(snapshot_policy::decode<nlohmann::json>(record, "1000:desktop"));
 }
 
 TEST(LinuxPrivateDisplayConfigurationPolicy, RequiresEnabledInSavedSnapshots) {

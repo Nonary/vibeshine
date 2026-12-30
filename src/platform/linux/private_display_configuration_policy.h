@@ -12,14 +12,19 @@ namespace platf::linux_private_display::configuration_policy {
       throw std::runtime_error("KScreen response has no outputs array");
     }
     for (auto &output : configuration["outputs"]) {
-      if (!output.contains("connected") || !output["connected"].is_boolean() ||
-          (output.contains("enabled") && !output["enabled"].is_boolean())) {
+      if (!output.contains("connected") || !output["connected"].is_boolean() || (output.contains("enabled") && !output["enabled"].is_boolean())) {
         throw std::runtime_error("KScreen output has an invalid connected or enabled flag");
       }
       // KScreen 6.8 omits "enabled" for outputs without the Disable capability.
       // Normalize live replies only. Persisted snapshots still require both flags.
+      const bool connected = output["connected"].get<bool>();
       if (!output.contains("enabled")) {
-        output["enabled"] = output["connected"].get<bool>();
+        output["enabled"] = connected;
+      }
+      // KScreen serializes an unset QSize as (-1, -1). An inactive output
+      // has no geometry to restore, so leave its unknown size absent.
+      if ((!connected || !output["enabled"].get<bool>()) && output.contains("size") && output["size"] == nlohmann::json {{"width", -1}, {"height", -1}}) {
+        output.erase("size");
       }
     }
     return configuration;
