@@ -303,12 +303,7 @@ namespace platf::linux_private_display {
         return std::nullopt;
       }
       try {
-        auto value = json::parse(result.stdout_text);
-        if (!value.contains("outputs") || !value["outputs"].is_array()) {
-          throw std::runtime_error("KScreen response has no outputs array");
-        }
-        configuration_policy::normalize_kscreen_outputs(value["outputs"]);
-        return value;
+        return std::make_optional(configuration_policy::parse_kscreen_configuration(result.stdout_text));
       } catch (const std::exception &error) {
         BOOST_LOG(warning) << "Linux private display: invalid KScreen JSON: " << error.what();
         return std::nullopt;

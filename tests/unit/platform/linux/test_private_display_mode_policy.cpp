@@ -64,14 +64,13 @@ TEST(LinuxPrivateDisplayDiagnosticPolicy, TreatsMalformedModeSizeAsUnobserved) {
 
 TEST(LinuxPrivateDisplayConfigurationPolicy, CapturesPlasma68DesktopBeforePrivateDisplayHotplug) {
   using json = nlohmann::json;
-  auto current = json::parse(R"({"outputs":[
+  const auto current = configuration::parse_kscreen_configuration(R"({"outputs":[
     {"name":"DP-1","connected":true,"currentModeId":"25","priority":1},
     {"name":"eDP-1","connected":true,"enabled":false},
     {"name":"HDMI-A-1","connected":false},
     {"name":"Virtual-1","connected":false}
   ]})");
-  EXPECT_FALSE(snapshot_policy::valid(current));
-  configuration::normalize_kscreen_outputs(current["outputs"]);
+  EXPECT_EQ(current["outputs"][2].at("enabled"), false);
 
   std::optional<json> snapshot;
   json persisted;
@@ -86,22 +85,24 @@ TEST(LinuxPrivateDisplayConfigurationPolicy, CapturesPlasma68DesktopBeforePrivat
   EXPECT_EQ(persisted["outputs"][1]["enabled"], false);
   EXPECT_EQ(persisted["outputs"][2]["enabled"], false);
 
-  auto published = json::parse(R"({"outputs":[{"name":"Virtual-1","connected":true}]})");
-  configuration::normalize_kscreen_outputs(published["outputs"]);
-  EXPECT_EQ(published["outputs"][0]["enabled"], true);
+  const auto published = configuration::parse_kscreen_configuration(R"({"outputs":[{"name":"Virtual-1","connected":true}]})");
+  EXPECT_EQ(published["outputs"][0].at("enabled"), true);
 }
 
-TEST(LinuxPrivateDisplayConfigurationPolicy, DoesNotRepairMalformedKScreenFlags) {
+TEST(LinuxPrivateDisplayConfigurationPolicy, RequiresEnabledInSavedSnapshots) {
+  const auto record = R"({"version":1,"owner":"1000:desktop","topology":{"outputs":[{"name":"DP-1","connected":true}]}})";
+  EXPECT_FALSE(snapshot_policy::decode<nlohmann::json>(record, "1000:desktop"));
+}
+
+TEST(LinuxPrivateDisplayConfigurationPolicy, RejectsMalformedKScreenRepliesBeforeReadback) {
   for (const auto text : {
+         R"({"outputs":{}})",
+         R"({"outputs":[null]})",
          R"({"outputs":[{"name":"DP-1","connected":true,"enabled":null}]})",
          R"({"outputs":[{"name":"DP-1","connected":"true"}]})",
          R"({"outputs":[{"name":"DP-1"}]})",
        }) {
-    auto current = nlohmann::json::parse(text);
-    const auto original = current;
-    configuration::normalize_kscreen_outputs(current["outputs"]);
-    EXPECT_EQ(current, original);
-    EXPECT_FALSE(snapshot_policy::valid(current));
+    EXPECT_THROW(configuration::parse_kscreen_configuration(text), std::runtime_error);
   }
 }
 
