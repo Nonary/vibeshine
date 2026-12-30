@@ -271,6 +271,7 @@ const gamepadOptions = [
   option('auto', '_common.auto'),
   option('x360', 'config.gamepad_x360'),
   option('xone', 'config.gamepad_xone'),
+  option('xseries', 'config.gamepad_xseries'),
   option('ds4', 'config.gamepad_ds4'),
   option('ds5', 'config.gamepad_ds5'),
   option('switch', 'config.gamepad_switch'),
@@ -301,7 +302,7 @@ export function gamepadOptionsForPlatform(platform: string): SettingsOption[] {
         'vhf_steam',
       ])
     : normalized.includes('linux')
-      ? new Set(['auto', 'xone', 'ds4', 'ds5', 'switch'])
+      ? new Set(['auto', 'xone', 'xseries', 'ds4', 'ds5', 'switch'])
       : new Set(['auto']);
   return gamepadOptions.filter((candidate) => supportedValues.has(candidate.value));
 }

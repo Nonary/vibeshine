@@ -14,6 +14,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/linux/input/inputtino_ds4.h"
+#include "src/platform/linux/input/inputtino_xbox_series.h"
 #include "src/platform/linux/input/inputtino_seat.h"
 #include "src/utility.h"
 
@@ -40,12 +41,13 @@ namespace platf {
     return name;
   }
 
-  using joypads_t = std::variant<inputtino::XboxOneJoypad, inputtino::SwitchJoypad, gamepad::ds4_joypad_t, inputtino::PS5Joypad>;
+  using joypads_t = std::variant<inputtino::XboxOneJoypad, inputtino::SwitchJoypad, gamepad::ds4_joypad_t, inputtino::PS5Joypad, gamepad::xbox_series_joypad_t>;
 
   struct joypad_state {
     std::unique_ptr<joypads_t> joypad;
     gamepad_feedback_msg_t last_rumble;
     gamepad_feedback_msg_t last_rgb_led;
+    gamepad_feedback_msg_t last_rumble_triggers;
   };
 
   struct input_raw_t {

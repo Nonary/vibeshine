@@ -155,6 +155,7 @@ export function getConfigSelectOptions(
         switch: 'config.gamepad_switch',
         x360: 'config.gamepad_x360',
         xone: 'config.gamepad_xone',
+        xseries: 'config.gamepad_xseries',
         vhf: 'config.gamepad_vhf',
         vhf_xbox: 'config.gamepad_vhf_xbox',
         vhf_xbox_one: 'config.gamepad_vhf_xbox_one',
@@ -166,7 +167,7 @@ export function getConfigSelectOptions(
       };
       const prioritizedByPlatform: Record<string, string[]> = {
         freebsd: ['switch', 'xone'],
-        linux: ['xone', 'ds4', 'ds5', 'switch'],
+        linux: ['xone', 'xseries', 'ds4', 'ds5', 'switch'],
         windows: [
           'x360',
           'ds4',

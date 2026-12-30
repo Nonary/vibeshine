@@ -736,6 +736,7 @@
     "gamepad_vhf_switch": "Vibeshine Virtual Gamepad (Switch Pro)",
     "gamepad_vhf_steam": "Vibeshine Virtual Gamepad (Steam Controller)",
     "gamepad_xone": "XOne (Xbox One)",
+    "gamepad_xseries": "Xbox Series (with Share button)",
     "vigem_missing_title": "Virtual Gamepad Driver (ViGEm) not installed",
     "vigem_missing_desc": "Vibeshine requires the ViGEmBus driver to emulate controllers on Windows. It is no longer bundled. Please download and install it manually:",
     "vigem_install": "Download ViGEmBus",
