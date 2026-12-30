@@ -73,6 +73,20 @@ namespace platf::dxgi {
       return a.origin_x == b.origin_x && a.origin_y == b.origin_y && a.width == b.width && a.height == b.height;
     }
 
+    [[maybe_unused]] void note_winrt_conflict(std::atomic_uint64_t &state) {
+      auto observed = state.load(std::memory_order_acquire);
+      while (!state.compare_exchange_weak(observed, (observed | std::uint64_t {2}) + 4,
+                                          std::memory_order_acq_rel, std::memory_order_acquire)) {}
+    }
+
+    void clear_winrt_conflict(std::atomic_uint64_t &state, std::uint64_t before_sample) {
+      if (before_sample & 2) {
+        // A newer event must be verified by a newer DXGI observation.
+        state.compare_exchange_strong(before_sample, (before_sample & ~std::uint64_t {2}) + 4,
+                                      std::memory_order_acq_rel, std::memory_order_acquire);
+      }
+    }
+
     std::optional<output_sample_t> sample_output(LUID luid, const wchar_t *name) {
       output_sample_t result;
       if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&result.factory)))) return std::nullopt;
@@ -106,10 +120,11 @@ namespace platf::dxgi {
 
   display_output_monitor_t::display_output_monitor_t(LUID adapter, DXGI_OUTPUT_DESC output, bool hdr_valid, bool hdr,
                                                      int offset_x, int offset_y, int env_width, int env_height,
-                                                     bool preserve_capture_for_input_geometry):
+                                                     bool preserve_capture_for_input_geometry, bool confirm_wgc_target_changes):
       adapter_(adapter), output_(output), hdr_valid_(hdr_valid), hdr_(hdr),
       offset_x_(offset_x), offset_y_(offset_y), env_width_(env_width), env_height_(env_height),
       preserve_capture_for_input_geometry_(preserve_capture_for_input_geometry),
+      confirm_wgc_target_changes_(confirm_wgc_target_changes),
       diagnostic_id_(next_monitor_id.fetch_add(1, std::memory_order_relaxed)) {
     input_geometry_target_identity_t target;
     target.adapter_high_part = adapter_.HighPart;
@@ -188,8 +203,9 @@ namespace platf::dxgi {
           const auto notifications = notifications_;
           const auto monitor = output_.Monitor;
           const bool captured_hdr = hdr_;
+          const bool verify_target = confirm_wgc_target_changes_;
           const auto observation_id = diagnostic_id_;
-          if (controller.DispatcherQueue().TryEnqueue([subscription, notifications, monitor, captured_hdr, observation_id, registration, messaging] {
+          if (controller.DispatcherQueue().TryEnqueue([subscription, notifications, monitor, captured_hdr, verify_target, observation_id, registration, messaging] {
                 try {
                   constexpr GUID iid {0x7449121c, 0x382b, 0x4705, {0x8d, 0xa7, 0xa7, 0x95, 0xba, 0x48, 0x20, 0x13}};
                   auto factory = winrt::get_activation_factory<winrt::Windows::Graphics::Display::DisplayInformation>();
@@ -200,14 +216,20 @@ namespace platf::dxgi {
                   // color API. Leave those runtimes on the DXGI polling fallback.
                   const auto initial_kind = subscription->info.GetAdvancedColorInfo().CurrentAdvancedColorKind();
                   const bool initial_hdr = initial_kind == winrt::Windows::Graphics::Display::AdvancedColorKind::HighDynamicRange;
-                  const auto color_changed = [notifications, captured_hdr, observation_id](auto const &sender) {
+                  const auto color_changed = [notifications, captured_hdr, verify_target, observation_id](auto const &sender) {
+                    // WGC uses the notification to resample the selected DXGI
+                    // output, which also supplied its startup color state.
                     try {
                       const auto kind = sender.GetAdvancedColorInfo().CurrentAdvancedColorKind();
                       const bool hdr = kind == winrt::Windows::Graphics::Display::AdvancedColorKind::HighDynamicRange;
-                      if (hdr != captured_hdr && !notifications->reinit.exchange(true, std::memory_order_release)) {
-                        BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=winrt-color-event captured_hdr="
-                                         << captured_hdr << " observed_hdr=" << hdr << " observed_kind=" << static_cast<int>(kind)
-                                         << " monitor_id=" << observation_id;
+                      if (hdr != captured_hdr) {
+                        if (verify_target) {
+                          note_winrt_conflict(notifications->target_mismatch_state);
+                        } else if (!notifications->reinit.exchange(true, std::memory_order_release)) {
+                          BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=winrt-color-event captured_hdr="
+                                           << captured_hdr << " observed_hdr=" << hdr << " observed_kind=" << static_cast<int>(kind)
+                                           << " monitor_id=" << observation_id;
+                        }
                       }
                     } catch (...) {
                       // Unknown color is not SDR; refresh the DXGI observation.
@@ -218,10 +240,16 @@ namespace platf::dxgi {
                   subscription->token = subscription->info.AdvancedColorInfoChanged(
                     [color_changed](auto const &sender, auto const &) { color_changed(sender); });
                   subscription->registered = true;
-                  if (initial_hdr != captured_hdr && !notifications->reinit.exchange(true, std::memory_order_release)) {
-                    BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=winrt-initial-color captured_hdr="
-                                     << captured_hdr << " observed_hdr=" << initial_hdr << " observed_kind=" << static_cast<int>(initial_kind)
-                                     << " monitor_id=" << observation_id;
+                  if (initial_hdr != captured_hdr) {
+                    if (verify_target) {
+                      note_winrt_conflict(notifications->target_mismatch_state);
+                      notifications->dirty.store(true, std::memory_order_release);
+                      notifications->cv.notify_all();
+                    } else if (!notifications->reinit.exchange(true, std::memory_order_release)) {
+                      BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=winrt-initial-color captured_hdr="
+                                       << captured_hdr << " observed_hdr=" << initial_hdr << " observed_kind=" << static_cast<int>(initial_kind)
+                                       << " monitor_id=" << observation_id;
+                    }
                   }
                   registration->set_value(true);
                 } catch (...) { registration->set_value(false); }
@@ -234,9 +262,12 @@ namespace platf::dxgi {
                      << " monitor_id=" << diagnostic_id_;
     auto next_poll = std::chrono::steady_clock::time_point::min();
     std::optional<std::chrono::steady_clock::time_point> sample_failure_since;
+    std::optional<std::chrono::steady_clock::time_point> target_mismatch_since;
     constexpr auto sample_retry_interval = 100ms;
+    constexpr auto target_confirmation_interval = 250ms;
     constexpr auto sample_failure_timeout = 2s;
     std::optional<output_sample_t> last_sample;
+    const auto captured_target = target_identity(adapter_, output_, hdr_valid_, hdr_);
     // Keep the last verified mapping separate from startup display fields so
     // geometry changes can be published without mutating the capture surface.
     wgc_policy::input_geometry_t policy_input_geometry {offset_x_, offset_y_, env_width_, env_height_};
@@ -266,47 +297,58 @@ namespace platf::dxgi {
             notified, stale, geometry_observation_needed, subscribed, sample_failure_since.has_value(),
             preserve_capture_for_input_geometry_, poll_due)) {
         next_poll = now + 1s;
+        const auto state_before_sample = target_mismatch_state();
         auto sample = sample_output(adapter_, output_.DeviceName);
-        const auto &a = output_.DesktopCoordinates;
-        if (!sample) {
+        const auto observed_at = std::chrono::steady_clock::now();
+        const bool target_matches = sample && wgc_policy::matches_captured_target(
+          captured_target, target_identity(sample->adapter_luid, sample->desc, sample->hdr_valid, sample->hdr));
+        if (target_matches) clear_winrt_conflict(notifications_->target_mismatch_state, state_before_sample);
+        // Topology changes can briefly return a populated but inconsistent
+        // DXGI description. For WGC require a later mismatching sample before
+        // restarting. Keep the absolute-input mapping invalid while settling.
+        if (!sample || target_matches) {
+          if (target_mismatch_since) {
+            notifications_->target_mismatch_state.fetch_add(3, std::memory_order_release);
+          }
+          target_mismatch_since.reset();
+        } else if (confirm_wgc_target_changes_ && !target_mismatch_since) {
+          target_mismatch_since = observed_at;
+          notifications_->target_mismatch_state.fetch_add(5, std::memory_order_release);
+        }
+        const bool awaiting_confirmation = target_mismatch_since &&
+          observed_at - *target_mismatch_since < target_confirmation_interval;
+        if (!sample || awaiting_confirmation) {
           const bool target_geometry_quarantined = wgc_policy::invalidate_unverified_target_geometry_before_retry(
             preserve_capture_for_input_geometry_,
             policy_mapping_valid,
             [this] { invalidate_input_geometry(); });
           if (target_geometry_quarantined) {
-            // A missing selected-output sample cannot rule out target movement
-            // or replacement inside an unchanged virtual-desktop envelope.
+            // An unverified output cannot rule out target movement or
+            // replacement inside an unchanged virtual-desktop envelope.
             // Fail closed for absolute input while the bounded retry continues.
             BOOST_LOG(debug) << "Selected target geometry is unverified; invalidated absolute-input mapping before retrying output observation. monitor_id="
                              << diagnostic_id_;
           }
-          // DXGI enumeration can be temporarily unavailable while a color or
-          // display notification settles, even while WGC still produces frames.
-          // Keep consuming capture until an observation verifies the selected
-          // target or the bounded retry window expires. Absolute input remains
-          // invalid while the target geometry cannot be verified.
-          const auto failed_at = std::chrono::steady_clock::now();
           if (!sample_failure_since) {
-            sample_failure_since = failed_at;
-            BOOST_LOG(debug) << "Display output observation unavailable; retrying without capture reinitialization.";
+            sample_failure_since = observed_at;
+            BOOST_LOG(debug) << "Display output observation unavailable or unsettled; retrying without capture reinitialization.";
           }
-          if (failed_at - *sample_failure_since >= sample_failure_timeout) {
-            BOOST_LOG(warning) << "Display output observation remained unavailable; requesting capture reinitialization.";
+          if (observed_at - *sample_failure_since >= sample_failure_timeout) {
+            BOOST_LOG(warning) << "Display output observation remained unavailable or unsettled; requesting capture reinitialization.";
             if (!notifications_->reinit.exchange(true, std::memory_order_release)) {
               BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=observation-timeout monitor_id=" << diagnostic_id_;
             }
             break;
           }
-          next_poll = failed_at + sample_retry_interval;
+          next_poll = observed_at + sample_retry_interval;
         } else {
-          const auto captured_target = target_identity(adapter_, output_, hdr_valid_, hdr_);
-          const auto observed_target = target_identity(sample->adapter_luid, sample->desc, sample->hdr_valid, sample->hdr);
-          if (!wgc_policy::matches_captured_target(captured_target, observed_target)) {
+          if (!target_matches) {
             wgc_policy::invalidate_changed_target_geometry_before_reinitialize(
               preserve_capture_for_input_geometry_,
               policy_mapping_valid,
               [this] { invalidate_input_geometry(); });
             if (!notifications_->reinit.exchange(true, std::memory_order_release)) {
+              const auto &a = output_.DesktopCoordinates;
               const auto &b = sample->desc.DesktopCoordinates;
               BOOST_LOG(debug) << "Capture restart request: source=output-monitor reason=output-state attached="
                                << sample->desc.AttachedToDesktop << " adapter_changed="

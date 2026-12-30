@@ -504,6 +504,7 @@ namespace platf::dxgi {
 
       platf::capture_e status = capture_e::ok;
       std::shared_ptr<img_t> img_out;
+      std::uint64_t target_mismatch_state_at_snapshot = 0;
 
       // Try to continue frame pacing group, snapshot() is called with zero timeout after waiting for client frame interval
       if (frame_pacing_group_start) {
@@ -531,6 +532,9 @@ namespace platf::dxgi {
             sleep_overshoot_logger.first_point(sleep_target);
             sleep_overshoot_logger.second_point_now_and_log();
 
+            if (output_monitor) {
+              target_mismatch_state_at_snapshot = output_monitor->target_mismatch_state();
+            }
             status = snapshot(pull_free_image_cb, img_out, 0ms, *cursor);
 
             if (status == capture_e::ok && img_out) {
@@ -547,6 +551,9 @@ namespace platf::dxgi {
 
       // Start new frame pacing group if necessary, snapshot() is called with non-zero timeout
       if (status == capture_e::timeout || (status == capture_e::ok && !frame_pacing_group_start)) {
+        if (output_monitor) {
+          target_mismatch_state_at_snapshot = output_monitor->target_mismatch_state();
+        }
         status = snapshot(pull_free_image_cb, img_out, 200ms, *cursor);
 
         if (status == capture_e::ok && img_out) {
@@ -620,7 +627,9 @@ namespace platf::dxgi {
         }
       }
 
-      if (output_monitor && output_monitor->reinit_requested()) {
+      // A failed snapshot cannot continue through WGC target confirmation.
+      if (output_monitor && ((status == capture_e::error && output_monitor->target_mismatch_during_snapshot(target_mismatch_state_at_snapshot)) ||
+                             output_monitor->reinit_requested())) {
         BOOST_LOG(debug) << "Capture restart: source=output-monitor phase=after-snapshot backend_status=" << static_cast<int>(status)
                          << " monitor_id=" << output_monitor->diagnostic_id();
         release_snapshot();
@@ -774,7 +783,8 @@ namespace platf::dxgi {
     const std::string &display_name,
     const bool skip_dd_test,
     const std::optional<LUID> &required_adapter_luid,
-    const bool preserve_capture_for_input_geometry
+    const bool preserve_capture_for_input_geometry,
+    const bool confirm_wgc_target_changes
   ) {
     static std::once_flag windows_cpp_once_flag;
 
@@ -1211,7 +1221,7 @@ namespace platf::dxgi {
 
     output_monitor = std::make_unique<display_output_monitor_t>(captured_adapter_luid, captured_output_desc,
       captured_hdr_state_valid, captured_hdr_state, offset_x, offset_y, env_width, env_height,
-      preserve_capture_for_input_geometry);
+      preserve_capture_for_input_geometry, confirm_wgc_target_changes);
 
     return 0;
   }
