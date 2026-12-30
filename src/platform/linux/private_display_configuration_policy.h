@@ -6,6 +6,21 @@
 #include <string_view>
 
 namespace platf::linux_private_display::configuration_policy {
+  // KScreen serializes an unset QSize as two signed integers. JSON equality
+  // alone would also match floating-point dimensions rejected by snapshot validation.
+  inline bool is_unset_kscreen_size(const nlohmann::json &size) {
+    if (!size.is_object() || size.size() != 2) {
+      return false;
+    }
+    for (const auto key : {"width", "height"}) {
+      const auto dimension = size.find(key);
+      if (dimension == size.end() || dimension->type() != nlohmann::json::value_t::number_integer || *dimension != -1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   inline nlohmann::json parse_kscreen_configuration(std::string_view response) {
     auto configuration = nlohmann::json::parse(response);
     if (!configuration.contains("outputs") || !configuration["outputs"].is_array()) {
@@ -21,10 +36,10 @@ namespace platf::linux_private_display::configuration_policy {
       if (!output.contains("enabled")) {
         output["enabled"] = connected;
       }
-      // KScreen serializes an unset QSize as (-1, -1). An inactive output
-      // has no geometry to restore, so leave its unknown size absent.
-      if ((!connected || !output["enabled"].get<bool>()) && output.contains("size") && output["size"] == nlohmann::json {{"width", -1}, {"height", -1}}) {
-        output.erase("size");
+      // An inactive output has no geometry to restore.
+      const auto size = output.find("size");
+      if ((!connected || !output["enabled"].get<bool>()) && size != output.end() && is_unset_kscreen_size(*size)) {
+        output.erase(size);
       }
     }
     return configuration;

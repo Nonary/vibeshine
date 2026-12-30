@@ -98,9 +98,11 @@ TEST(LinuxPrivateDisplayConfigurationPolicy, LimitsUnknownSizeToInactiveLiveOutp
   for (const auto text : {
          R"({"outputs":[{"name":"DP-1","connected":true,"size":{"width":-1,"height":-1}}]})",
          R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-1,"height":1080}}]})",
+         R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-1.0,"height":-1}}]})",
+         R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-1,"height":-1,"extra":0}}]})",
          R"({"outputs":[{"name":"DP-1","connected":false,"size":{"width":-2,"height":-2}}]})",
        }) {
-    EXPECT_FALSE(snapshot_policy::valid(configuration::parse_kscreen_configuration(text)));
+    EXPECT_FALSE(snapshot_policy::valid(configuration::parse_kscreen_configuration(text))) << text;
   }
   const auto record = R"({"version":1,"owner":"1000:desktop","topology":{"outputs":[
     {"name":"DP-1","connected":false,"enabled":false,"size":{"width":-1,"height":-1}}
