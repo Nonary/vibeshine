@@ -110,6 +110,45 @@ TEST(LinuxPrivateDisplayConfigurationPolicy, LimitsUnknownSizeToInactiveLiveOutp
   EXPECT_FALSE(snapshot_policy::decode<nlohmann::json>(record, "1000:desktop"));
 }
 
+TEST(LinuxPrivateDisplayConfigurationPolicy, PublishedOutputWithUnsetSizeHasNoUnsignedPixelDimensions) {
+  const auto current = configuration::parse_kscreen_configuration(R"({"outputs":[
+    {"name":"Virtual-1","connected":true,"currentModeId":"","size":{"width":-1,"height":-1}},
+    {"name":"DP-1","connected":true,"currentModeId":"25","size":{"width":1920,"height":1080}}
+  ]})");
+  const auto &published = current["outputs"][0];
+  EXPECT_TRUE(published.at("enabled").get<bool>());
+  EXPECT_FALSE(diagnostic::pixel_size(published));
+  EXPECT_FALSE(snapshot_policy::valid(current));
+  const std::pair<std::uint32_t, std::uint32_t> expected {1920, 1080};
+  EXPECT_EQ(diagnostic::pixel_size(current["outputs"][1]), expected);
+  EXPECT_EQ(diagnostic::current_mode_size(current["outputs"][1], "25"), expected);
+}
+
+TEST(LinuxPrivateDisplayConfigurationPolicy, HeadlessPlasma68AcquisitionKeepsThePreHotplugBaseline) {
+  using json = nlohmann::json;
+  const auto idle = configuration::parse_kscreen_configuration(R"({"outputs":[
+    {"name":"Virtual-1","connected":false,"size":{"width":-1,"height":-1}}
+  ]})");
+  std::optional<json> snapshot;
+  EXPECT_FALSE(handoff_policy::capture(snapshot, idle, {"Virtual-1"}, false, false, [](const json &) {
+    return false;
+  }));
+  EXPECT_FALSE(snapshot);
+  ASSERT_TRUE(handoff_policy::capture(snapshot, idle, {"Virtual-1"}, false, false, [](const json &saved) {
+    return saved.at("outputs").empty();
+  }));
+  ASSERT_TRUE(snapshot);
+
+  const auto active = configuration::parse_kscreen_configuration(R"({"outputs":[
+    {"name":"Virtual-1","connected":true,"size":{"width":1920,"height":1080}}
+  ]})");
+  EXPECT_TRUE(handoff_policy::capture(snapshot, active, {"Virtual-1"}, true, false, [](const json &) {
+    ADD_FAILURE() << "A shared reservation must retain the original desktop";
+    return false;
+  }));
+  EXPECT_TRUE(snapshot->at("outputs").empty());
+}
+
 TEST(LinuxPrivateDisplayConfigurationPolicy, RequiresEnabledInSavedSnapshots) {
   const auto record = R"({"version":1,"owner":"1000:desktop","topology":{"outputs":[{"name":"DP-1","connected":true}]}})";
   EXPECT_FALSE(snapshot_policy::decode<nlohmann::json>(record, "1000:desktop"));
