@@ -1760,6 +1760,32 @@ resumable to that paired client, allowing Moonlight to show its native close-app
 warning on the next attempt. The confirmation window is 60 seconds. Disable
 this option to replace the running app immediately. The default is `true`.
 
+### app_resume_terminate
+
+While one client owns the running game, show other paired clients a **Resume**
+control, a resume-only copy of the running game at the top of their app list,
+and a **Terminate** control that ends the game while keeping Remote Input and
+Remote Monitor connected. To show these entries, the host reports itself as
+available to those clients. The default is `true`.
+
+When `false`, the host hides those entries and refuses launches from cached
+**Resume** and **Terminate** tiles. Every client sees the running game and can
+use Moonlight's own Resume and Quit actions, as before Vibeshine 1.19. A cached
+copy of the running game still resumes it. Moonlight asks to quit the game
+before launching Remote Input or Remote Monitor from another device.
+
+While Remote Input or Remote Monitor is in use, only the game's owner can use
+Moonlight's Quit because it would also end those sessions. The entries return
+for other devices, including Remote Input clients. On a Remote Monitor client,
+**Resume** reconnects the monitor, the configured game entry resumes the game,
+and **Terminate** ends the other device's game. The
+[termination confirmation setting](#remote_monitor_terminate_on_first_request)
+still applies. The entries disappear again when the last remote session ends.
+A retained Remote Monitor counts as in use until it is released.
+
+To hide the Remote Input or Remote Monitor entries themselves, remove them from
+the Applications page. You can restore them there too.
+
 ### dd_configuration_option
 
 <table>

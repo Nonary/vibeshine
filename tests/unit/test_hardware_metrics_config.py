@@ -40,13 +40,13 @@ def function(source, first):
 state = between(config, "    hardware_metrics_config_t g_hardware_metrics_config;", "\n\n")
 getter = function(config, "  hardware_metrics_settings_t get_hardware_metrics_settings() {")
 reset = function(config, "    void reset_runtime_config_to_defaults() {")
-entry = between(config, "  void apply_config(std::unordered_map<std::string, std::string> &&vars) {", "#ifndef __ANDROID__")
+entry = between(config, "  remote_control_settings_t apply_config(std::unordered_map<std::string, std::string> &&vars) {", "#ifndef __ANDROID__")
 # Independently published timeout is tested by its own production-boundary fixture.
 entry = entry.replace("    std::chrono::milliseconds control_peer_timeout {0};\n", "")
 parser = between(config, '    bool_f(vars, "hardware_metrics",', '    bool_f(vars, "realtime_stats_enabled",')
 publication = between(config, "    g_hardware_metrics_config.publish(", "\n") + "\n"
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
-hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
+hot_install = between(config, "      remote_control_settings_t remote_controls;", "        if (sunshine.session_history_enabled")
 hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 access = between(nvhttp, "  hardware_metrics::access_t hardware_metrics_access(", "  void write_hardware_metrics(")
 defaults = between(config_header, "    bool hardware_metrics {", "    bool realtime_stats_enabled {")
@@ -76,6 +76,7 @@ std::function<void(int)> apply_test_hook = [](int) {};
 namespace display_transition { using before_mutation_f = std::function<void()>; }
 namespace proc::catalog { struct config_apply_scope { ~config_apply_scope() {} }; }
 namespace config {
+struct remote_control_settings_t {};
 std::shared_mutex g_apply_gate;
 std::mutex g_apply_mutex;
 std::unordered_map<std::string, std::string> fixture_vars;
@@ -95,6 +96,7 @@ constexpr int default_video = 0, default_audio = 0, default_stream = 0,
   apply_test_hook(3); // omitted unrelated parse/platform side effects may fail
 ''' + publication + r'''
   apply_test_hook(4); // real publication complete; writer gate still held
+  return {};
 }
 ''' + hot_entry + r'''
     (void) before_display_mutation;

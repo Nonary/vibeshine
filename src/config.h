@@ -174,8 +174,6 @@ namespace config {
     bool remote_monitor_mute_audio;  ///< Do not capture or transmit audio for Remote Monitor sessions.
     bool remote_monitor_disconnect_on_stream_end;  ///< Release a Remote Monitor when its RTSP stream ends.
     bool remote_monitor_disconnect_on_client_disconnect;  ///< Release a Remote Monitor when its paired client transport disconnects.
-    bool remote_monitor_terminate_on_first_request;  ///< Let extra clients terminate the active game with one Terminate request.
-    bool remote_monitor_confirm_app_replacement;  ///< Require confirmation before an ungated launch replaces the active game.
 
     struct dd_t {
       struct workarounds_t {
@@ -517,6 +515,14 @@ namespace config {
   extern stream_t stream;
   // One snapshot of the last completed apply; 0 preserves ENet defaults.
   std::chrono::milliseconds get_control_peer_timeout();
+  // Keep the controls and their confirmation rules in one atomic word.
+  // HTTP requests can run while a hot apply resets and rewrites video.
+  struct alignas(std::uint32_t) remote_control_settings_t {
+    bool app_resume_terminate {true};
+    bool terminate_on_first_request {false};
+    bool confirm_app_replacement {true};
+  };
+  remote_control_settings_t get_remote_control_settings();
   // Last completed apply, sampled when a PyroWave session creates its encoder.
   bool get_pyrowave_high_priority();
   extern nvhttp_t nvhttp;
@@ -560,6 +566,8 @@ namespace config {
   // and before this apply dispatches REVERT. It cannot veto REVERT and must not
   // recursively enter the configuration gate.
   void apply_config_now(const display_transition::before_mutation_f &before_display_mutation = {});
+  // Publish a visibility-only save without installing deferred stream settings.
+  void apply_app_resume_terminate_now(std::string_view saved_config);
   void mark_deferred_reload();
   void maybe_apply_deferred();
 

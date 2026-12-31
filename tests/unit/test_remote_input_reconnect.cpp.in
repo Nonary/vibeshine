@@ -75,6 +75,11 @@ namespace config {
     std::chrono::seconds ping_timeout {30};
   } stream;
 
+  struct settings_t { bool app_resume_terminate = true; };
+  settings_t get_remote_control_settings() {
+    return {};
+  }
+
   std::unordered_map<std::string, std::string> runtime_overrides;
   int sets = 0;
   std::atomic<int> applies {0};

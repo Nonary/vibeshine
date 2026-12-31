@@ -4428,26 +4428,26 @@ namespace nvhttp {
       .generation = active_session_generation(active_session),
       .app = current_app ? remote_session::app_t {static_cast<std::int32_t>(util::from_view(current_app->id)), current_app->uuid, current_app->name, false} : remote_session::app_t {},
     };
+    const auto remote_controls = config::get_remote_control_settings();
     bool replacement_confirmation_active = false;
     if (caller.paired) {
       if (remote_gate.active) {
         remote_session::clear_app_replacement_confirmation(caller.uuid);
-      } else if (config::video.remote_monitor_confirm_app_replacement) {
+      } else if (remote_controls.confirm_app_replacement) {
         replacement_confirmation_active = remote_session::app_replacement_confirmation_active(caller.uuid, game.generation);
       }
     }
     tree.put("root.PairStatus", pair_status);
-    // Before a special owner exists, advertise the host as free so selecting
-    // Remote Input or Remote Monitor does not trigger Moonlight's generic
-    // replace-running-app warning. The launch handler distinguishes attach,
-    // resume, and normal-app replacement from the requested catalogue entry.
-    // Once a special owner exists, restore owner-aware busy reporting.
+    // Secondary clients normally see a free host so Input and Monitor can
+    // attach without a replacement warning. When the synthetic controls are
+    // hidden, report the game so Moonlight offers its own Resume and Quit.
     const bool expose_active_game = remote_session::exposes_active_game(
       caller,
       game,
       remote_gate.owner,
       remote_gate.active,
-      replacement_confirmation_active
+      replacement_confirmation_active,
+      remote_controls.app_resume_terminate
     );
     tree.put("root.currentgame", expose_active_game ? current_appid : 0);
     tree.put("root.currentgameuuid", expose_active_game && current_app ? current_app->uuid : "");
@@ -4625,7 +4625,14 @@ namespace nvhttp {
       .app = current_app ? remote_session::app_t {static_cast<std::int32_t>(util::from_view(current_app->id)), current_app->uuid, current_app->name, false} : remote_session::app_t {},
     };
     const auto remote_gate = remote_role_gate_snapshot_for_client(identity.uuid);
-    auto projection = remote_session::project(caller, game, remote_gate.owner, remote_configured_apps, remote_gate.active);
+    auto projection = remote_session::project(
+      caller,
+      game,
+      remote_gate.owner,
+      remote_configured_apps,
+      remote_gate.active,
+      config::get_remote_control_settings().app_resume_terminate
+    );
     // An existing input owner retains its reconnect tile; disconnect and
     // resume controls remain independent of launch tile visibility.
     const bool input_removed = system_remote_app_removed(remote_session::control_e::input);
@@ -4804,13 +4811,23 @@ namespace nvhttp {
         .may_launch = !identity.uuid.empty(),
         .may_terminate = !identity.uuid.empty(),
       };
-      const auto owner = remote_role_gate_snapshot_for_client(identity.uuid).owner;
+      const auto remote_gate = remote_role_gate_snapshot_for_client(identity.uuid);
+      const auto &owner = remote_gate.owner;
       if (removed_builtin && !((synthetic_control == remote_session::control_e::input && owner.role == remote_session::role_e::input) ||
                                (synthetic_control == remote_session::control_e::monitor && owner.role == remote_session::role_e::monitor))) {
         tree.put("root.resume", 0);
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", 404);
         tree.put("root.<xmlattr>.status_message", "This system application has been removed");
+        return;
+      }
+      // Cached Resume and Terminate tiles follow the setting that hides them.
+      const auto remote_controls = config::get_remote_control_settings();
+      if (!remote_session::control_enabled(synthetic_control, owner.role, remote_controls.app_resume_terminate, remote_gate.active)) {
+        tree.put("root.resume", 0);
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", 404);
+        tree.put("root.<xmlattr>.status_message", "This app has been turned off on the host");
         return;
       }
       const auto decision = remote_session::dispatch(caller, game, owner, synthetic_control);
@@ -4832,7 +4849,7 @@ namespace nvhttp {
       if (decision.terminate) {
         const bool caller_owns_active_game = !game.owner_uuid.empty() && identity.uuid == game.owner_uuid;
         if (remote_session::requires_termination_confirmation(
-              config::video.remote_monitor_terminate_on_first_request,
+              remote_controls.terminate_on_first_request,
               caller_owns_active_game
             )) {
           const auto confirmation = remote_session::arm_or_confirm_termination(identity.uuid, game.generation, game.app.id);
@@ -5256,7 +5273,7 @@ launch_session->exact_target_hold.reset();
         return;
       }
 
-      if (config::video.remote_monitor_confirm_app_replacement) {
+      if (config::get_remote_control_settings().confirm_app_replacement) {
         const auto active_session = proc::proc.active_session_guard();
         const auto confirmation = remote_session::arm_or_confirm_app_replacement(
           request_identity.uuid,

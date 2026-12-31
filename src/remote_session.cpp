@@ -267,18 +267,21 @@ namespace remote_session {
     const game_t &game,
     const owner_t &owner,
     const bool remote_sessions_active,
-    const bool replacement_confirmation_active
+    const bool replacement_confirmation_active,
+    const bool resume_terminate
   ) {
-    if (!game.running) return false;
+    if (!game.running || !caller.paired) return false;
     if (replacement_confirmation_active) return true;
-    return owner.role == role_e::none && owns_game(caller, game);
+    // Every client sees the busy game when Resume/Terminate is off, unless
+    // remote sessions are active and Moonlight's Quit would be refused.
+    return owner.role == role_e::none && (!resume_terminate_enabled(resume_terminate, remote_sessions_active) || owns_game(caller, game));
   }
 
   bool allows_normal_game_cancel(const caller_t &caller, const game_t &game, const bool remote_sessions_active) {
     return game.running && caller.paired && caller.may_terminate && (!remote_sessions_active || owns_game(caller, game));
   }
 
-  projection_t project(const caller_t &caller, const game_t &game, const owner_t &owner, const std::vector<app_t> &configured, const bool remote_sessions_active) {
+  projection_t project(const caller_t &caller, const game_t &game, const owner_t &owner, const std::vector<app_t> &configured, const bool remote_sessions_active, const bool resume_terminate) {
     projection_t result;
     std::vector<app_t> visible_configured;
     std::copy_if(configured.begin(), configured.end(), std::back_inserter(visible_configured), [&](const app_t &app) {
@@ -287,8 +290,9 @@ namespace remote_session {
         for (const auto &configured_app : configured) uuids.push_back(configured_app.uuid);
         if (!monitor_profile_uuid_error(app.uuid, uuids).empty()) return false;
       }
-      const auto control = identify(0, app.uuid);
-      return app.catalogue_visible && control != control_e::input && control != control_e::monitor &&
+      // Launch resolves fixed control UUIDs before configured applications.
+      // Only the projection below may add these actions to the catalogue.
+      return app.catalogue_visible && identify(0, app.uuid) == control_e::none &&
              (app.monitor_profile || !reserved_name(app.title));
     });
     if (owner.role == role_e::monitor) {
@@ -298,6 +302,12 @@ namespace remote_session {
       // still decides what may start while the Monitor is kept. Other Monitor
       // profiles conflict until Disconnect Monitor, so they stay hidden here.
       result.catalogue = {synthetic(control_e::resume), synthetic(control_e::disconnect_monitor)};
+      // Resume belongs to the Monitor. Quit is blocked for a secondary
+      // client, so keep the separate game-only Terminate action available.
+      if (game.running && !owns_game(caller, game) && caller.may_terminate &&
+          control_enabled(control_e::terminate, owner.role, resume_terminate, remote_sessions_active)) {
+        result.catalogue.push_back(synthetic(control_e::terminate));
+      }
       if (owner.builtin_monitor && caller.may_launch) {
         result.catalogue.push_back(synthetic(control_e::monitor));
       }
@@ -306,24 +316,8 @@ namespace remote_session {
       });
       return result;
     }
-    // Moonlight refreshes the catalogue before asynchronous input teardown
-    // completes, then caches it. Keep the owner's Remote Input tile visible
-    // so leaving a stream does not remove its reconnect entry.
-    if (!game.running && !remote_sessions_active && owner.role == role_e::none) {
-      result.catalogue = std::move(visible_configured);
-      result.catalogue.push_back(synthetic(control_e::input));
-      result.catalogue.push_back(synthetic(control_e::monitor));
-      return result;
-    }
-    if (owns_game(caller, game)) {
-      result.free = false;
-      result.current_game = game.app.id;
-      result.catalogue = visible_configured;
-      result.catalogue.push_back(synthetic(control_e::input));
-      result.catalogue.push_back(synthetic(control_e::monitor));
-      return result;
-    }
-    if (game.running) {
+    const bool secondary = game.running && !owns_game(caller, game);
+    if (secondary && resume_terminate_enabled(resume_terminate, remote_sessions_active)) {
       // Secondary clients are told the host is free so they can choose any
       // configured app. Keep that complete catalogue, but add a distinct,
       // resume-only copy of the active game at the front. The configured copy
@@ -334,13 +328,16 @@ namespace remote_session {
         prioritized_secondary_control(control_e::terminate),
       };
       result.catalogue.insert(result.catalogue.end(), visible_configured.begin(), visible_configured.end());
-      result.catalogue.push_back(prioritized_secondary_control(control_e::input));
-      result.catalogue.push_back(prioritized_secondary_control(control_e::monitor));
-      return result;
+    } else {
+      result.free = !game.running;
+      if (game.running) result.current_game = game.app.id;
+      result.catalogue = std::move(visible_configured);
     }
-    result.catalogue = visible_configured;
-    result.catalogue.push_back(synthetic(control_e::input));
-    result.catalogue.push_back(synthetic(control_e::monitor));
+    // Moonlight can cache the list before asynchronous input teardown ends.
+    // Keep the reconnect IDs and sort order stable when the pair disappears.
+    const auto remote_tile = secondary ? prioritized_secondary_control : synthetic;
+    result.catalogue.push_back(remote_tile(control_e::input));
+    result.catalogue.push_back(remote_tile(control_e::monitor));
     return result;
   }
 
@@ -388,6 +385,18 @@ namespace remote_session {
       default: break;
     }
     return result;
+  }
+
+  bool resume_terminate_enabled(const bool resume_terminate, const bool remote_sessions_active) {
+    return resume_terminate || remote_sessions_active;
+  }
+
+  bool control_enabled(const control_e control, const role_e owner_role, const bool resume_terminate, const bool remote_sessions_active) {
+    switch (control) {
+      case control_e::resume: return resume_terminate_enabled(resume_terminate, remote_sessions_active) || owner_role == role_e::monitor;
+      case control_e::terminate: return resume_terminate_enabled(resume_terminate, remote_sessions_active);
+      default: return true;
+    }
   }
 
   bool joins_existing_game_output(
