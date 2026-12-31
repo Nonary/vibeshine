@@ -3452,6 +3452,13 @@ namespace config {
         before_display_mutation,
         revert_after_configuration
       );
+      // A live setting batched with the visibility toggle reloads the whole
+      // file. Keep deferred confirmation changes out of the active stream.
+      if (g_deferred_reload.load(std::memory_order_acquire) && has_active_stream_sessions()) {
+        const auto live = get_remote_control_settings();
+        remote_controls.terminate_on_first_request = live.terminate_on_first_request;
+        remote_controls.confirm_app_replacement = live.confirm_app_replacement;
+      }
       g_remote_controls.store(remote_controls, std::memory_order_release);
     } catch (const std::exception &e) {
       BOOST_LOG(warning) << "Hot apply_config_now failed: "sv << e.what();

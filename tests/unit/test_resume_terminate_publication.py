@@ -60,6 +60,8 @@ startup = between(config, "      const auto remote_controls = apply_config(", " 
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
 hot_install = between(config, "      remote_control_settings_t remote_controls;", "        if (sunshine.session_history_enabled")
 hot_finish = between(config, "      display_transition::apply(", "    } catch")
+deferred_state = between(config, "    std::atomic<bool> g_deferred_reload", "\n") + "\n"
+deferred_reload = function(config, "  void mark_deferred_reload(") + function(config, "  void maybe_apply_deferred(")
 toggle_apply = function(config, "  void apply_app_resume_terminate_now(")
 assert config.count("g_remote_controls.store(") == 3
 assert startup.count("g_remote_controls.store(") == hot_finish.count("g_remote_controls.store(") == 1
@@ -111,7 +113,7 @@ namespace config {
 std::shared_mutex g_apply_gate;
 std::mutex g_apply_mutex;
 std::unordered_map<std::string, std::string> fixture_hot_vars;
-''' + publication_state + getter + r'''
+''' + publication_state + getter + deferred_state + r'''
 video_t video {}, default_video {};
 audio_t audio {}, default_audio {};
 stream_t stream {}, default_stream {};
@@ -138,7 +140,7 @@ bool has_active_stream_sessions() { return active_stream; }
 // Only the idle display-recovery case reaches the revert callback. Failures
 // propagate to the fixture in place of the production logging handler.
 ''' + hot_entry + r'''
-    auto vars = std::move(fixture_hot_vars);
+    auto vars = fixture_hot_vars; // each reload reads the same saved file until the next write
 ''' + hot_install + r'''
         apply_test_hook(4); // settings reload after apply_config returns
         return display_transition::state_t {!active_stream, true, true, false};
@@ -147,8 +149,7 @@ bool has_active_stream_sessions() { return active_stream; }
 ''' + hot_finish + r'''
     apply_test_hook(6); // published while the writer still holds the gate
   }
-bool deferred = false;
-void mark_deferred_reload() { deferred = true; }
+''' + deferred_reload + r'''
 std::unordered_map<std::string, std::string> command_line_overrides;
 void merge_config_overrides(std::unordered_map<std::string, std::string> &vars,
                             const std::unordered_map<std::string, std::string> &overrides) {
@@ -416,11 +417,13 @@ int main() {
 
   // A previously deferred save is on disk, but must not become live just
   // because the user toggles catalogue entries in a separate PATCH.
-  const std::string pending = "remote_monitor_terminate_on_first_request = true\n";
+  const std::string pending = "remote_monitor_terminate_on_first_request = true\n"
+                              "remote_monitor_confirm_app_replacement = false\n";
   const std::string enabled = "app_resume_terminate = true\n";
   const std::string disabled = "app_resume_terminate = false\n";
   const std::set<std::string> toggle {"app_resume_terminate"};
-  assert(save_settings({"remote_monitor_terminate_on_first_request"}, pending).at("deferred"));
+  assert(save_settings({"remote_monitor_terminate_on_first_request", "remote_monitor_confirm_app_replacement"},
+                       pending + disabled).at("deferred"));
   config::video.qp = 42;
   file_handler::fail_write = true;
   assert(!save_settings(toggle, pending + enabled).at("status"));
@@ -437,15 +440,41 @@ int main() {
   assert(save_settings(toggle, pending + enabled).at("appliedNow"));
   check(scenarios.front(), false);
   config::command_line_overrides.clear();
-  assert(config::video.qp == 42 && config::deferred);
+  assert(save_settings(toggle, pending + disabled).at("appliedNow"));
+  assert(config::video.qp == 42 && config::g_deferred_reload.load());
   assert(!config::get_remote_control_settings().terminate_on_first_request);
 
-  // Replacing the file also removes a deferred setting, so the toggle must
+  // Both settings UIs can batch the toggle with another live key. A full
+  // reload for that key must leave both deferred confirmation rules alone.
+  const std::string stats = "realtime_stats_enabled = true\n";
+  const auto mixed = save_settings({"app_resume_terminate", "realtime_stats_enabled"}, pending + enabled + stats);
+  assert(mixed.at("appliedNow") && !mixed.at("deferred"));
+  config::maybe_apply_deferred();
+  assert(config::g_deferred_reload.load());
+  check(scenarios.front(), true);
+  assert(!config::get_remote_control_settings().terminate_on_first_request);
+  assert(config::get_remote_control_settings().confirm_app_replacement);
+  config::active_stream = false;
+  config::maybe_apply_deferred();
+  assert(!config::g_deferred_reload.load());
+  assert(config::get_remote_control_settings().terminate_on_first_request);
+  assert(!config::get_remote_control_settings().confirm_app_replacement);
+  config::active_stream = true;
+  assert(save_settings(toggle, pending + disabled + stats).at("appliedNow"));
+  check(scenarios.front(), false);
+
+  // Replacing the file also removes the confirmation rules, so the toggle must
   // wait for the full reload. Dropping just the toggle restores its default.
   assert(save_settings(toggle, enabled, true).at("deferred"));
   check(scenarios.front(), false);
   assert(save_settings({}, "", true).at("appliedNow"));
   check(scenarios.front(), true);
+  assert(config::get_remote_control_settings().terminate_on_first_request);
+  assert(!config::get_remote_control_settings().confirm_app_replacement);
+  config::active_stream = false;
+  config::maybe_apply_deferred();
+  check_snapshot(true);
+  config::active_stream = true;
   assert(save_settings({"port", "app_resume_terminate"}, disabled + "port = 1234\n").at("restartRequired"));
   check(scenarios.front(), true);
 
