@@ -174,8 +174,6 @@ namespace config {
     bool remote_monitor_mute_audio;  ///< Do not capture or transmit audio for Remote Monitor sessions.
     bool remote_monitor_disconnect_on_stream_end;  ///< Release a Remote Monitor when its RTSP stream ends.
     bool remote_monitor_disconnect_on_client_disconnect;  ///< Release a Remote Monitor when its paired client transport disconnects.
-    bool remote_monitor_terminate_on_first_request;  ///< Let extra clients terminate the active game with one Terminate request.
-    bool remote_monitor_confirm_app_replacement;  ///< Require confirmation before an ungated launch replaces the active game.
 
     struct dd_t {
       struct workarounds_t {
@@ -517,9 +515,14 @@ namespace config {
   extern stream_t stream;
   // One snapshot of the last completed apply; 0 preserves ENet defaults.
   std::chrono::milliseconds get_control_peer_timeout();
-  // app_resume_terminate from the last completed apply. Request handlers read
-  // this instead of `video`, which a hot apply resets and rewrites.
-  bool get_app_resume_terminate();
+  // Keep the controls and their confirmation rules in one atomic word.
+  // HTTP requests can run while a hot apply resets and rewrites video.
+  struct alignas(std::uint32_t) remote_control_settings_t {
+    bool app_resume_terminate {true};
+    bool terminate_on_first_request {false};
+    bool confirm_app_replacement {true};
+  };
+  remote_control_settings_t get_remote_control_settings();
   // Last completed apply, sampled when a PyroWave session creates its encoder.
   bool get_pyrowave_high_priority();
   extern nvhttp_t nvhttp;

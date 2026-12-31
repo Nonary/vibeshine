@@ -43,10 +43,10 @@ getter = function(config, "  std::chrono::milliseconds get_control_peer_timeout(
 publication = between(config, "    g_control_peer_timeout_ms.store(", "\n") + "\n"
 hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
-hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
+hot_install = between(config, "      remote_control_settings_t remote_controls;", "        if (sunshine.session_history_enabled")
 default_stream = between(config, "    const stream_t default_stream =", "    const input_t default_input =")
 reset = function(config, "    void reset_runtime_config_to_defaults() {")
-apply_entry = between(config, "  void apply_config(std::unordered_map<std::string, std::string> &&vars) {", "#ifndef __ANDROID__")
+apply_entry = between(config, "  remote_control_settings_t apply_config(std::unordered_map<std::string, std::string> &&vars) {", "#ifndef __ANDROID__")
 helpers = between(config, "  void string_f(", "  void string_restricted_f(")
 parse = between(config, '    generic_f(vars, "control_peer_timeout",', '    int_between_f(vars, "lan_encryption_mode",')
 iterate = between(stream, "  void control_server_t::iterate(", "  namespace fec {")
@@ -82,6 +82,7 @@ std::function<void(int)> apply_test_hook = [](int) {};
 namespace display_transition { using before_mutation_f = std::function<void()>; }
 namespace proc::catalog { struct config_apply_scope { ~config_apply_scope() {} }; }
 namespace config {
+struct remote_control_settings_t {};
 std::shared_mutex g_apply_gate;
 std::mutex g_apply_mutex;
 std::unordered_map<std::string, std::string> fixture_hot_vars;
@@ -107,6 +108,7 @@ const sunshine_t default_sunshine;
   apply_test_hook(3); // stand-in for the omitted unrelated parse/side effects
 ''' + publication + r'''
   apply_test_hook(4); // store completed; hold writer/gate while CONNECT runs
+  return {};
 }
 // Compile the real hot-apply lock entry and effective-install call. File I/O,
 // override merges, display side effects and the outer error handler are omitted.

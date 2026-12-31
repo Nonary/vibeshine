@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Run request reads of app_resume_terminate against concurrent config applies.
 
-Compiles the production reset helper, apply_config entry, app_resume_terminate
-parse and publication, the hot-apply lock entry, the real remote_session
-decisions, and the three nvhttp statements that read the setting: serverinfo's
-busy state, applist's projection and the launch gate for cached tiles.
+Compiles the production reset helper, remote control parser and publication,
+hot-apply lock entry, display transition, and remote_session decisions. Runs
+the nvhttp busy-state check, catalogue projection and cached-tile launch gate.
 HTTP transport, the rest of configuration parsing, file I/O and display side
-effects are not compiled. Unrelated config objects are stand-ins.
+effects are not compiled. Unrelated config fields are value-initialized.
 
 Deterministic pauses check every stage of an apply that overlaps a request:
 requests never wait for the apply write gate and never see the reset default
@@ -40,33 +39,35 @@ def function(source, first):
     raise ValueError("unterminated function")
 
 
-publication_state = between(config, "    std::atomic<bool> g_app_resume_terminate", "\n") + "\n"
-getter = function(config, "  bool get_app_resume_terminate() {")
+publication_state = between(config, "    std::atomic<remote_control_settings_t> g_remote_controls", "\n") + "\n"
+getter = function(config, "  remote_control_settings_t get_remote_control_settings() {")
 reset = function(config, "    void reset_runtime_config_to_defaults() {")
-apply_entry = between(config, "  void apply_config(std::unordered_map<std::string, std::string> &&vars) {", "#ifndef __ANDROID__")
+apply_entry = between(config, "  remote_control_settings_t apply_config(", "#ifndef __ANDROID__")
 helpers = between(config, "  void string_f(", "  void string_restricted_f(")
 to_bool = function(config, "  bool to_bool(std::string &boolean) {")
 bool_f = function(config, "  void bool_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, bool &input) {")
-parse = between(config, "    bool app_resume_terminate = true;", '    generic_f(vars, "dd_configuration_option"')
-publication = between(config, "    g_app_resume_terminate.store(", "\n") + "\n"
-# The fixture injects failure before publication. Verify that the production
-# apply cannot run another fallible step (such as Linux HDR notification) after it.
-apply_body = between(config, apply_entry, "\n  }")
-assert apply_body.rstrip().endswith(publication.rstrip()), "publish only after apply_config side effects"
+parse = between(config, "    remote_control_settings_t remote_controls;", '    generic_f(vars, "dd_configuration_option"')
+apply_return = between(config, "    return remote_controls;", "\n  }")
+startup = between(config, "      const auto remote_controls = apply_config(", "      config_loaded = true;")
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
-hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
+hot_install = between(config, "      remote_control_settings_t remote_controls;", "        if (sunshine.session_history_enabled")
+hot_finish = between(config, "      display_transition::apply(", "    } catch")
+assert config.count("g_remote_controls.store(") == 2
+assert startup.count("g_remote_controls.store(") == hot_finish.count("g_remote_controls.store(") == 1
 
-serverinfo = between(nvhttp, "    const bool expose_active_game = remote_session::exposes_active_game(", '    tree.put("root.currentgame"')
+serverinfo = between(nvhttp, "    const auto remote_controls = config::get_remote_control_settings();", '    tree.put("root.currentgame"')
 applist = between(nvhttp, "    auto projection = remote_session::project(", "\n") + "\n"
 launch_gate = between(nvhttp, "      // Cached Resume and Terminate tiles follow the setting that hides them.", "      const auto decision = remote_session::dispatch(")
+terminate_check = between(nvhttp, "remote_session::requires_termination_confirmation(", ") {")
 for name, statement in {"serverinfo": serverinfo, "applist": applist, "launch": launch_gate}.items():
     # Each request path must read the published value, never the reset-in-progress config objects.
-    assert "config::get_app_resume_terminate()" in statement, name
+    assert statement.count("config::get_remote_control_settings()") == 1, name
     assert "config::video" not in statement, name
 assert launch_gate.count("        return;\n") == 1
 launch_gate = launch_gate.replace("        return;\n", "        return false;\n")
 
 program = r'''
+#include "src/config.h"
 #include "src/remote_session.h"
 #include <algorithm>
 #include <atomic>
@@ -88,19 +89,20 @@ program = r'''
 using namespace std::literals;
 // Scheduling hooks are fixture-only. Production has no hooks or extra locks.
 std::function<void(int)> apply_test_hook = [](int) {};
-namespace display_transition { using before_mutation_f = std::function<void()>; }
 namespace proc::catalog { struct config_apply_scope { ~config_apply_scope() {} }; }
 namespace config {
 std::shared_mutex g_apply_gate;
 std::mutex g_apply_mutex;
 std::unordered_map<std::string, std::string> fixture_hot_vars;
 ''' + publication_state + getter + r'''
-// Unrelated config objects only satisfy the production reset helper's interface.
-int video, audio, stream, input, frame_limiter, rtss, lossless_scaling;
-constexpr int default_video = 0, default_audio = 0, default_stream = 0, default_input = 0,
-  default_frame_limiter = 0, default_rtss = 0, default_lossless_scaling = 0;
-struct sunshine_t { std::string username, password, salt, config_file, cmd; } sunshine;
-const sunshine_t default_sunshine;
+video_t video {}, default_video {};
+audio_t audio {}, default_audio {};
+stream_t stream {}, default_stream {};
+input_t input {}, default_input {};
+frame_limiter_t frame_limiter {}, default_frame_limiter {};
+rtss_t rtss {}, default_rtss {};
+lossless_scaling_t lossless_scaling {}, default_lossless_scaling {};
+sunshine_t sunshine {}, default_sunshine {};
 ''' + reset + helpers + to_bool + bool_f + r'''
 // The production entry calls the full production reset before this option block.
 ''' + apply_entry + r'''
@@ -109,17 +111,24 @@ const sunshine_t default_sunshine;
 ''' + parse + r'''
   apply_test_hook(2); // actual parse completed; not yet published
   apply_test_hook(3); // stand-in for the omitted unrelated parse/side effects
-''' + publication + r'''
-  apply_test_hook(4); // store completed; the writer still holds the apply gate
+''' + apply_return + r'''
 }
-// Compile the real hot-apply lock entry and effective-install call. File I/O,
-// override merges, display side effects and the outer error handler are omitted.
+void load_at_startup(std::unordered_map<std::string, std::string> vars) {
+''' + startup + r'''
+}
+bool active_stream = true;
+bool has_active_stream_sessions() { return active_stream; }
+// Only the idle display-recovery case reaches the revert callback. Failures
+// propagate to the fixture in place of the production logging handler.
 ''' + hot_entry + r'''
-    (void) before_display_mutation;
     auto vars = std::move(fixture_hot_vars);
 ''' + hot_install + r'''
+        apply_test_hook(4); // settings reload after apply_config returns
+        return display_transition::state_t {!active_stream, true, true, false};
       };
-    install_effective_configuration();
+      auto revert_after_configuration = [](const auto &) { apply_test_hook(5); };
+''' + hot_finish + r'''
+    apply_test_hook(6); // published while the writer still holds the gate
   }
 }
 
@@ -172,7 +181,8 @@ view_t summarize(const remote_session::projection_t &projection) {
 bool serverinfo_busy(const remote_role_gate_snapshot_t &remote_gate) {
   const auto &caller = viewer;
   const auto &game = running_game;
-  const bool replacement_confirmation_active = false;
+  const int pair_status = 1;
+  tree_t tree;
 ''' + serverinfo + r'''
   return expose_active_game;
 }
@@ -183,10 +193,15 @@ view_t applist_view(const remote_role_gate_snapshot_t &remote_gate) {
 ''' + applist + r'''
   return summarize(projection);
 }
-bool launch_allowed(remote_session::control_e synthetic_control, const remote_role_gate_snapshot_t &remote_gate) {
+bool launch_allowed(remote_session::control_e synthetic_control, const remote_role_gate_snapshot_t &remote_gate,
+                    bool *confirmation = nullptr) {
   const auto &owner = remote_gate.owner;
   tree_t tree;
 ''' + launch_gate + r'''
+  if (synthetic_control == remote_session::control_e::terminate && confirmation) {
+    const bool caller_owns_active_game = false;
+    *confirmation = ''' + terminate_check + r''';
+  }
   return true;
 }
 
@@ -227,15 +242,32 @@ void check_either(const scenario_t &scenario) {
   }
 }
 
-void apply(std::optional<std::string> value) {
+void prepare_settings(const std::optional<std::string> &value) {
   config::fixture_hot_vars = {{"realtime_stats_enabled", "true"}};
-  if (value) config::fixture_hot_vars.emplace("app_resume_terminate", *value);
+  if (value) {
+    config::fixture_hot_vars.emplace("app_resume_terminate", *value);
+    config::fixture_hot_vars.emplace("remote_monitor_confirm_app_replacement", *value);
+    config::fixture_hot_vars.emplace("remote_monitor_terminate_on_first_request", *value == "true" ? "false" : "true");
+  }
+}
+
+void check_snapshot(std::optional<bool> expected_value = {}) {
+  const auto settings = config::get_remote_control_settings();
+  if (expected_value) assert(settings.app_resume_terminate == *expected_value);
+  // The fixture alternates two policies. No request may observe a mix.
+  assert(settings.confirm_app_replacement == settings.app_resume_terminate);
+  assert(settings.terminate_on_first_request != settings.app_resume_terminate);
+}
+
+void apply(const std::optional<std::string> &value) {
+  prepare_settings(value);
   config::apply_config_now({});
 }
 
 // Pause a real apply at `stage` while requests run against it.
 void overlap(int stage, bool before, const std::optional<std::string> &next, bool expected_before,
              bool expected_after, bool fail = false) {
+  config::active_stream = stage != 5;
   apply(before ? "true" : "false");
   check(scenarios.front(), before);
   std::mutex mutex;
@@ -250,8 +282,7 @@ void overlap(int stage, bool before, const std::optional<std::string> &next, boo
     if (fail) throw std::runtime_error("fixture late apply failure");
   };
   // An unrelated key comes along so a save that leaves the setting alone is covered too.
-  config::fixture_hot_vars = {{"realtime_stats_enabled", "true"}};
-  if (next) config::fixture_hot_vars.emplace("app_resume_terminate", *next);
+  prepare_settings(next);
   std::thread writer([&] {
     try { config::apply_config_now({}); }
     catch (const std::runtime_error &) { caught = true; }
@@ -262,6 +293,7 @@ void overlap(int stage, bool before, const std::optional<std::string> &next, boo
   }
   // The writer owns the apply gate; requests neither wait for it nor see a partial value.
   assert(!config::g_apply_gate.try_lock_shared());
+  check_snapshot(expected_before);
   for (const auto &scenario : scenarios) check(scenario, expected_before);
   {
     std::lock_guard lock(mutex);
@@ -271,6 +303,7 @@ void overlap(int stage, bool before, const std::optional<std::string> &next, boo
   writer.join();
   apply_test_hook = [](int) {};
   assert(caught == fail);
+  check_snapshot(expected_after);
   for (const auto &scenario : scenarios) check(scenario, expected_after);
 }
 
@@ -286,6 +319,7 @@ std::uint64_t hammer(const std::vector<std::string> &values, bool either, int ap
       bool counted = false;
       for (std::size_t i = r; run.load(std::memory_order_acquire); ++i) {
         const auto &scenario = scenarios[i % scenarios.size()];
+        check_snapshot();
         if (either) check_either(scenario);
         else check(scenario, false);
         reads.fetch_add(1, std::memory_order_relaxed);
@@ -306,8 +340,32 @@ std::uint64_t hammer(const std::vector<std::string> &values, bool either, int ap
 
 int main() {
   // Before the first apply the setting reads as its default.
-  assert(config::get_app_resume_terminate());
+  check_snapshot(true);
   check(scenarios.front(), true);
+  config::load_at_startup({{"app_resume_terminate", "false"}});
+  check(scenarios.front(), false);
+
+  // Confirmation rules can also be configured independently of visibility.
+  const auto &gate = scenarios.front().remote_gate;
+  assert(remote_session::arm_or_confirm_app_replacement(viewer.uuid, running_game.generation, 77) ==
+         remote_session::app_replacement_confirmation_e::prompt);
+  config::fixture_hot_vars = {{"remote_monitor_confirm_app_replacement", "false"},
+                              {"remote_monitor_terminate_on_first_request", "true"}};
+  config::apply_config_now({});
+  assert(!serverinfo_busy(gate));
+  bool confirm = true;
+  assert(launch_allowed(remote_session::control_e::terminate, gate, &confirm) && !confirm);
+  remote_session::clear_app_replacement_confirmation(viewer.uuid);
+  config::fixture_hot_vars = {{"app_resume_terminate", "false"}};
+  config::apply_config_now({});
+  for (const auto &scenario : scenarios) check(scenario, false);
+  assert(launch_allowed(remote_session::control_e::terminate, scenarios[1].remote_gate, &confirm) && confirm);
+  assert(remote_session::arm_or_confirm_app_replacement(viewer.uuid, running_game.generation, 77) ==
+         remote_session::app_replacement_confirmation_e::prompt);
+  apply(std::nullopt);
+  assert(serverinfo_busy(gate));
+  assert(launch_allowed(remote_session::control_e::terminate, gate, &confirm) && confirm);
+  remote_session::clear_app_replacement_confirmation(viewer.uuid);
 
   // The setting must change what a second device sees when no remote session
   // is active, or the race checks below could not tell the values apart.
@@ -323,7 +381,7 @@ int main() {
     assert(expected(scenarios[i], true) == expected(scenarios[i], false));
   }
 
-  for (int stage : {1, 2, 3}) {
+  for (int stage : {1, 2, 3, 4, 5}) {
     // A save that keeps the setting off never shows the reset default (on).
     overlap(stage, false, "false", false, false);
     overlap(stage, false, std::nullopt, false, true);  // removing the key restores the default
@@ -335,9 +393,9 @@ int main() {
     overlap(stage, true, "false", true, true, true);
   }
   // The release store is the cutover, even before the writer releases the gate.
-  overlap(4, false, "true", true, true);
-  overlap(4, true, "false", false, false);
-  overlap(4, false, "false", false, false);
+  overlap(6, false, "true", true, true);
+  overlap(6, true, "false", false, false);
+  overlap(6, false, "false", false, false);
 
   apply("false");
   const auto steady = hammer({"false", "no"}, false, 5000);

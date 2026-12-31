@@ -922,8 +922,6 @@ namespace config {
     false,  // remote_monitor_mute_audio
     false,  // remote_monitor_disconnect_on_stream_end
     false,  // remote_monitor_disconnect_on_client_disconnect
-    false,  // remote_monitor_terminate_on_first_request
-    true,  // remote_monitor_confirm_app_replacement
 
     {
       video_t::dd_t::config_option_e::verify_only,  // configuration_option
@@ -1109,9 +1107,7 @@ namespace config {
     // Only completed applies publish this setting; the control thread never
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
-    // Serverinfo, applist and launch read this from HTTP threads while a
-    // configuration save may be resetting and rewriting `video`.
-    std::atomic<bool> g_app_resume_terminate {true};
+    std::atomic<remote_control_settings_t> g_remote_controls {};
     std::atomic<bool> g_pyrowave_high_priority {true};
 
     hardware_metrics_config_t g_hardware_metrics_config;
@@ -1156,8 +1152,8 @@ namespace config {
     return std::chrono::milliseconds {g_control_peer_timeout_ms.load(std::memory_order_acquire)};
   }
 
-  bool get_app_resume_terminate() {
-    return g_app_resume_terminate.load(std::memory_order_acquire);
+  remote_control_settings_t get_remote_control_settings() {
+    return g_remote_controls.load(std::memory_order_acquire);
   }
 
   bool get_pyrowave_high_priority() {
@@ -1710,7 +1706,8 @@ namespace config {
     }
   }
 
-  void apply_config(std::unordered_map<std::string, std::string> &&vars) {
+  // Return the controls so a hot apply can finish its work before publication.
+  remote_control_settings_t apply_config(std::unordered_map<std::string, std::string> &&vars) {
     reset_runtime_config_to_defaults();
     std::chrono::milliseconds control_peer_timeout {0};
 #ifndef __ANDROID__
@@ -1903,11 +1900,10 @@ namespace config {
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
     bool_f(vars, "remote_monitor_disconnect_on_client_disconnect", video.remote_monitor_disconnect_on_client_disconnect);
-    bool_f(vars, "remote_monitor_terminate_on_first_request", video.remote_monitor_terminate_on_first_request);
-    bool_f(vars, "remote_monitor_confirm_app_replacement", video.remote_monitor_confirm_app_replacement);
-    // Kept out of `video` and published at the end, like control_peer_timeout.
-    bool app_resume_terminate = true;
-    bool_f(vars, "app_resume_terminate", app_resume_terminate);
+    remote_control_settings_t remote_controls;
+    bool_f(vars, "remote_monitor_terminate_on_first_request", remote_controls.terminate_on_first_request);
+    bool_f(vars, "remote_monitor_confirm_app_replacement", remote_controls.confirm_app_replacement);
+    bool_f(vars, "app_resume_terminate", remote_controls.app_resume_terminate);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
@@ -2391,8 +2387,7 @@ namespace config {
 #ifdef __linux__
     platf::rtx_hdr::notify_live_settings_changed();
 #endif
-    // Keep the previous value visible until all apply_config side effects succeed.
-    g_app_resume_terminate.store(app_resume_terminate, std::memory_order_release);
+    return remote_controls;
   }
 
   int parse(int argc, char *argv[]) {
@@ -2477,7 +2472,8 @@ namespace config {
       // Apply the config. Note: This will try to create any paths
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
-      apply_config(std::move(vars));
+      const auto remote_controls = apply_config(std::move(vars));
+      g_remote_controls.store(remote_controls, std::memory_order_release);
       config_loaded = true;
 
       // Persist snapshot exclusion devices to vibeshine_state.json on startup so the display
@@ -3354,8 +3350,9 @@ namespace config {
       const int old_min_level = sunshine.min_log_level;
       const std::string old_log_file = sunshine.log_file;
 
+      remote_control_settings_t remote_controls;
       auto install_effective_configuration = [&] {
-        apply_config(std::move(vars));
+        remote_controls = apply_config(std::move(vars));
         if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
           BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
           sunshine.session_history_enabled = prev_session_history_enabled;
@@ -3441,6 +3438,7 @@ namespace config {
         before_display_mutation,
         revert_after_configuration
       );
+      g_remote_controls.store(remote_controls, std::memory_order_release);
     } catch (const std::exception &e) {
       BOOST_LOG(warning) << "Hot apply_config_now failed: "sv << e.what();
     }

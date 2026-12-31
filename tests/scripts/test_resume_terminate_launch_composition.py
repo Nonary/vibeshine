@@ -13,6 +13,7 @@ import tempfile
 
 
 PREAMBLE = r'''
+#include "src/config.h"
 #include "src/remote_session.h"
 #include <algorithm>
 #include <cassert>
@@ -30,8 +31,8 @@ std::string get_arg(const args_t &args, const char *key, const char *fallback = 
 }
 namespace util { int from_view(const std::string &value) { return std::stoi(value); } }
 namespace config {
-  bool app_resume_terminate = true;
-  bool get_app_resume_terminate() { return app_resume_terminate; }
+  remote_control_settings_t settings;
+  remote_control_settings_t get_remote_control_settings() { return settings; }
 }
 namespace proc {
   struct resolved_t : remote_session::app_t { bool remote_monitor_profile; };
@@ -96,7 +97,7 @@ int main() {
   }
 
   // With the setting off, cached Resume and Terminate tiles are refused.
-  config::app_resume_terminate = false;
+  config::settings.app_resume_terminate = false;
   for (const auto id : {remote_session::secondary_resume_id, remote_session::resume_id,
                         remote_session::secondary_terminate_id, remote_session::terminate_id,
                         2147483601, 2147483604}) {  // Legacy Resume and Terminate IDs.
