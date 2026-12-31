@@ -13,16 +13,43 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace platf::steam {
 
+  struct vdf_child;
+
   struct vdf_node {
     std::string value;
-    std::vector<std::pair<std::string, vdf_node>> children;
+    std::vector<vdf_child> children;
+
+    vdf_node() noexcept;
+    vdf_node(std::string value, std::vector<vdf_child> children);
+    ~vdf_node();
+    vdf_node(const vdf_node &);
+    vdf_node &operator=(const vdf_node &);
+    vdf_node(vdf_node &&) noexcept;
+    vdf_node &operator=(vdf_node &&) noexcept;
 
     const vdf_node *find(const std::string &key) const;
   };
+
+  struct vdf_child {
+    std::string first;
+    vdf_node second;
+  };
+
+  // Define the special members after the vector's element type is complete.
+  inline vdf_node::vdf_node() noexcept = default;
+  inline vdf_node::vdf_node(std::string value, std::vector<vdf_child> children):
+      value(std::move(value)),
+      children(std::move(children)) {}
+  inline vdf_node::~vdf_node() = default;
+  inline vdf_node::vdf_node(const vdf_node &) = default;
+  inline vdf_node &vdf_node::operator=(const vdf_node &) = default;
+  inline vdf_node::vdf_node(vdf_node &&) noexcept = default;
+  inline vdf_node &vdf_node::operator=(vdf_node &&) noexcept = default;
 
   // Parse Valve's quoted-key/quoted-value format. Comments and escaped quotes
   // are accepted; malformed trailing input is ignored after valid entries.
@@ -68,7 +95,13 @@ namespace platf::steam {
     std::uint64_t last_updated = 0;
   };
 
-  // Discover installed games from the supplied Steam roots. A root may be a
+  // Steam marks non-store shortcut IDs with the high bit. Keep the 32-bit ID
+  // for catalog identity, grid files and exclusions, not the 64-bit launch ID.
+  constexpr bool is_shortcut(std::uint32_t app_id) {
+    return (app_id & 0x80000000U) != 0;
+  }
+
+  // Discover installed games and non-Steam shortcuts. A root may be a
   // Steam installation directory or a steamapps directory. Duplicate app IDs
   // are collapsed deterministically. If roots is empty, common OS locations
   // are searched.
@@ -115,10 +148,10 @@ namespace platf::steam {
     bool playstation_controller_attached = false;
   };
 
-  // Build and recognize the one canonical machine-host command that delegates
-  // Steam metadata parsing and direct launch to the selected desktop UID. The
-  // returned argv never contains a path or shell fragment from Steam metadata.
+  // Delegate direct launches of store games to the selected desktop UID.
   std::string session_launch_command(std::uint32_t app_id, const session_launch_policy_t &policy);
+  // Recognize canonical direct-launch and Steam client handoff commands. The
+  // returned argv never contains a path or shell fragment from Steam metadata.
   std::optional<std::vector<std::string>> session_launch_arguments(std::string_view command);
 #endif
 

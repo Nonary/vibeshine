@@ -30,7 +30,7 @@ extern "C" {
 #include "wgc_capture_policy.h"
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
   #include "game_activity.h"
-  #include "nv_truehdr.h"
+  #include "hdr_converter.h"
   #include "rtx_hdr_runtime.h"
 #endif
 #include "src/amf/amf_d3d11.h"
@@ -679,9 +679,9 @@ namespace platf::dxgi {
         return -1;
       }
 
-      // Draw captured frame. When RTX HDR (NVIDIA TrueHDR) is active and the target
+      // Draw captured frame. When SDR to HDR conversion is active and the target
       // colorspace is HDR but the captured frame is still in a supported SDR-compatible
-      // format, run it through the TrueHDR model first, yielding an FP16 scRGB texture
+      // format, run it through the selected provider first, yielding an FP16 scRGB texture
       // the existing PQ convert path consumes.
       auto *encode_input_res = &img_ctx.encoder_input_res;
       DXGI_FORMAT encode_input_format = img.format;
@@ -705,7 +705,7 @@ namespace platf::dxgi {
           display->offset_x + display->width,
           display->offset_y + display->height
         };
-        truehdr_frame_state = rtx_hdr_runtime.update_for_frame(capture_rect);
+        truehdr_frame_state = rtx_hdr_runtime.update_for_frame(capture_rect, device.get());
         encode_input_sdr_white_nits = platf::rtx_hdr::sdr_brightness_to_white_nits(truehdr_frame_state.sdr_brightness);
         truehdr_should_convert = truehdr_frame_state.enabled;
         if (truehdr_should_convert && update_truehdr_native_hdr_detector(img_ctx.encoder_texture.get(), img.format)) {
@@ -714,19 +714,23 @@ namespace platf::dxgi {
         } else if (!truehdr_should_convert) {
           reset_truehdr_native_hdr_detector();
         }
-        const auto transition_key = std::string(platf::rtx_hdr::source_name(truehdr_frame_state.source)) +
+        const auto *provider = platf::rtx_hdr::provider_name(truehdr_frame_state.provider);
+        const auto transition_key = std::string(provider) + ":" + platf::rtx_hdr::source_name(truehdr_frame_state.source) +
                                     (truehdr_native_hdr_bypass ? ":native-hdr" : (truehdr_should_convert ? ":convert" : ":bypass")) +
                                     ":" + truehdr_frame_state.foreground_source;
         if (transition_key != truehdr_last_transition_key) {
           truehdr_last_transition_key = transition_key;
           if (truehdr_native_hdr_bypass) {
             if (!truehdr_native_hdr_logged) {
-              BOOST_LOG(info) << "RTX HDR: native HDR content detected; not enabling RTX HDR because the source is not SDR.";
+              BOOST_LOG(info) << "HDR conversion: bypassing native HDR content.";
               truehdr_native_hdr_logged = true;
             }
+          } else if (truehdr_should_convert && truehdr_frame_state.provider == platf::rtx_hdr::provider_e::auto_hdr) {
+            BOOST_LOG(info) << "Auto HDR: selected for " << truehdr_frame_state.foreground_source
+                            << " at " << truehdr_frame_state.peak_brightness << " nits.";
           } else if (truehdr_should_convert) {
-            BOOST_LOG(info) << "RTX HDR: applying " << platf::rtx_hdr::source_name(truehdr_frame_state.source)
-                            << " TrueHDR conversion"
+            BOOST_LOG(info) << provider << ": applying " << platf::rtx_hdr::source_name(truehdr_frame_state.source)
+                            << " conversion"
                             << " (contrast=" << truehdr_frame_state.contrast
                             << ", saturation=" << truehdr_frame_state.saturation
                             << ", middleGray=" << truehdr_frame_state.middle_gray
@@ -735,7 +739,7 @@ namespace platf::dxgi {
           } else {
             const char *bypass_reason = nullptr;
             if (truehdr_frame_state.foreground_matches) {
-              bypass_reason = " because RTX HDR is disabled for the visible app/runtime override.";
+              bypass_reason = " because HDR conversion is disabled for the visible app/runtime override.";
             } else if (truehdr_frame_state.foreground_source == "desktop-visible") {
               bypass_reason = " because desktop or unrelated UI is visible above the fullscreen game.";
             } else if (truehdr_frame_state.foreground_source == "visibility-unknown") {
@@ -743,7 +747,7 @@ namespace platf::dxgi {
             } else {
               bypass_reason = " because the visible content does not match the streamed app.";
             }
-            BOOST_LOG(info) << "RTX HDR: bypassing TrueHDR conversion"
+            BOOST_LOG(info) << provider << ": bypassing conversion"
                             << bypass_reason
                             << " Encoding through neutral SDR-to-PQ path"
                             << " (SDR white=" << encode_input_sdr_white_nits << " nits).";
@@ -759,35 +763,24 @@ namespace platf::dxgi {
             truehdr_input_texture = img_ctx.truehdr_input_texture.get();
             truehdr_private_input_ready = release_encoder_mutex_now();
           } else if (!truehdr_failure_logged) {
-            BOOST_LOG(warning) << "RTX HDR: streaming unconverted frame because private TrueHDR input setup failed.";
+            BOOST_LOG(warning) << "HDR conversion: streaming unconverted frame because private SDR input setup failed.";
             truehdr_failure_logged = true;
           }
 
           bool truehdr_converted = false;
           bool truehdr_peak_compensated = false;
-          // Creating the NGX feature is the one part of this path that can block on the
-          // display stack, so keep it out of a mode change we started ourselves. The
-          // frame just takes the SDR-to-PQ path and the next one retries.
-          if (truehdr_private_input_ready && !truehdr_engine &&
-              !platf::game_activity::display_mode_change_in_flight()) {
-            truehdr_engine = std::make_unique<nv_truehdr_t>();
-          }
-          if (truehdr_private_input_ready && truehdr_engine &&
-              !truehdr_engine->available() &&
-              !platf::game_activity::display_mode_change_in_flight()) {
-            (void) truehdr_engine->init(device.get());
-          }
-          if (truehdr_private_input_ready && truehdr_engine && truehdr_engine->available()) {
+          // Existing providers can keep running during a mode change. Defer new device work.
+          if (truehdr_private_input_ready && truehdr_engine.prepare(
+                device.get(), truehdr_frame_state.provider, !platf::game_activity::display_mode_change_in_flight()
+              )) {
             truehdr_params_t p;
             p.contrast = truehdr_frame_state.contrast;
             p.saturation = truehdr_frame_state.saturation;
             p.middle_gray = truehdr_frame_state.middle_gray;
             p.peak_brightness = std::clamp(truehdr_frame_state.peak_brightness, 400, 2000);
 
-            // The public RTX Video SDK accepts MaxLuminance up to 2000, but its TrueHDR
-            // output texture hard-clips near 1000 nits. Preserve the requested tone curve
-            // by evaluating NGX at 1000 nits with a proportionally lower middle-gray, then
-            // restore the requested scRGB headroom immediately before PQ encoding.
+            // Both providers top out near 1000 nits. Expand scRGB before PQ encoding.
+            // Only RTX HDR uses the compensating middle-gray parameter.
             if (p.peak_brightness > TRUEHDR_NGX_OUTPUT_CEILING_NITS) {
               const int requested_peak_nits = p.peak_brightness;
               const float luminance_scale = static_cast<float>(requested_peak_nits) /
@@ -804,22 +797,21 @@ namespace platf::dxgi {
 
                 if (truehdr_last_compensated_peak_nits != requested_peak_nits ||
                     truehdr_last_compensated_middle_gray != requested_middle_gray) {
-                  BOOST_LOG(info) << "RTX HDR: compensating for the NGX 1000-nit output ceiling"
+                  BOOST_LOG(info) << "HDR conversion: scaling above the 1000-nit output ceiling"
                                   << " (requested peak=" << requested_peak_nits
-                                  << " nits, NGX middleGray=" << requested_middle_gray << "->" << p.middle_gray
-                                  << ", post-scale=" << luminance_scale << "x).";
+                                  << " nits, post-scale=" << luminance_scale << "x).";
                   truehdr_last_compensated_peak_nits = requested_peak_nits;
                   truehdr_last_compensated_middle_gray = requested_middle_gray;
                 }
               } else if (!truehdr_peak_compensation_failure_logged) {
-                BOOST_LOG(warning) << "RTX HDR: failed to create the peak compensation buffer; output above 1000 nits may clip.";
+                BOOST_LOG(warning) << "HDR conversion: failed to create the peak compensation buffer; output above 1000 nits may clip.";
                 truehdr_peak_compensation_failure_logged = true;
               }
             } else {
               truehdr_last_compensated_peak_nits = 0;
               truehdr_last_compensated_middle_gray = 0;
             }
-            auto *hdr_tex = truehdr_engine->convert(truehdr_input_texture, p);
+            auto *hdr_tex = truehdr_engine.convert(truehdr_input_texture, img_ctx.truehdr_input_res.get(), p);
             if (hdr_tex) {
               if (hdr_tex != truehdr_srv_texture) {
                 truehdr_srv.reset();
@@ -832,7 +824,7 @@ namespace platf::dxgi {
               }
               if (truehdr_srv) {
                 if (!truehdr_conversion_logged) {
-                  BOOST_LOG(info) << "RTX HDR: converting capture format " << display->dxgi_format_to_string(img.format)
+                  BOOST_LOG(info) << "HDR conversion: converting capture format " << display->dxgi_format_to_string(img.format)
                                   << " to FP16 scRGB HDR.";
                   truehdr_conversion_logged = true;
                 }
@@ -842,11 +834,11 @@ namespace platf::dxgi {
                 encode_input_truehdr_converted = true;
                 truehdr_converted = true;
               } else if (!truehdr_failure_logged) {
-                BOOST_LOG(warning) << "RTX HDR: failed to create shader resource view for TrueHDR output; streaming unconverted frame.";
+                BOOST_LOG(warning) << "HDR conversion: failed to create shader resource view for HDR output; streaming unconverted frame.";
                 truehdr_failure_logged = true;
               }
             } else if (!truehdr_failure_logged) {
-              BOOST_LOG(warning) << "RTX HDR: TrueHDR conversion failed; streaming unconverted frame.";
+              BOOST_LOG(warning) << "HDR conversion: SDR to HDR conversion failed; streaming unconverted frame.";
               truehdr_failure_logged = true;
             }
           }
@@ -854,14 +846,14 @@ namespace platf::dxgi {
             encode_input_sdr_to_pq = true;
           }
         } else if (!truehdr_unsupported_format_logged) {
-          BOOST_LOG(warning) << "RTX HDR: capture format " << display->dxgi_format_to_string(img.format)
-                             << " is not supported for TrueHDR conversion; streaming unconverted frame.";
+          BOOST_LOG(warning) << "HDR conversion: capture format " << display->dxgi_format_to_string(img.format)
+                             << " is not supported for HDR conversion; streaming unconverted frame.";
           truehdr_unsupported_format_logged = true;
         }
       } else if (truehdr_active && truehdr_output_hdr && truehdr_supported_sdr_input) {
         encode_input_sdr_to_pq = true;
       } else if (truehdr_active && !truehdr_output_hdr && !truehdr_not_hdr_stream_logged) {
-        BOOST_LOG(info) << "RTX HDR: stream is not HDR; TrueHDR conversion inactive.";
+        BOOST_LOG(info) << "HDR conversion: stream is not HDR; conversion inactive.";
         truehdr_not_hdr_stream_logged = true;
       }
 #endif
@@ -1004,7 +996,7 @@ namespace platf::dxgi {
         const HRESULT create_status = device->CreateTexture2D(&readback_desc, nullptr, &readback_p);
         if (FAILED(create_status)) {
           if (!truehdr_live_readback_failure_logged) {
-            BOOST_LOG(warning) << "RTX HDR live readback: failed to create P010 staging texture: " << util::log_hex(create_status);
+            BOOST_LOG(warning) << "HDR conversion live readback: failed to create P010 staging texture: " << util::log_hex(create_status);
             truehdr_live_readback_failure_logged = true;
           }
           return;
@@ -1020,7 +1012,7 @@ namespace platf::dxgi {
       const HRESULT map_status = device_ctx->Map(truehdr_live_readback_texture.get(), 0, D3D11_MAP_READ, 0, &mapped);
       if (FAILED(map_status)) {
         if (!truehdr_live_readback_failure_logged) {
-          BOOST_LOG(warning) << "RTX HDR live readback: failed to map P010 staging texture: " << util::log_hex(map_status);
+          BOOST_LOG(warning) << "HDR conversion live readback: failed to map P010 staging texture: " << util::log_hex(map_status);
           truehdr_live_readback_failure_logged = true;
         }
         return;
@@ -1075,7 +1067,7 @@ namespace platf::dxgi {
       const double over_1000_percent = pixel_count == 0 ? 0.0 : 100.0 * static_cast<double>(over_1000) / static_cast<double>(pixel_count);
       const double over_target_percent = pixel_count == 0 ? 0.0 : 100.0 * static_cast<double>(over_90_percent_target) / static_cast<double>(pixel_count);
 
-      BOOST_LOG(info) << "RTX HDR live P010 readback"
+      BOOST_LOG(info) << "HDR conversion live P010 readback"
                       << " (peak=" << request->peak_brightness
                       << " nits, middleGray=" << request->middle_gray
                       << ", contrast=" << request->contrast
@@ -1688,13 +1680,13 @@ namespace platf::dxgi {
 
       auto status = device->CreateTexture2D(&desc, nullptr, &img_ctx.truehdr_input_texture);
       if (FAILED(status)) {
-        BOOST_LOG(warning) << "RTX HDR: failed to create private TrueHDR input texture [0x"sv << util::hex(status).to_string_view() << ']';
+        BOOST_LOG(warning) << "HDR conversion: failed to create private SDR input texture [0x"sv << util::hex(status).to_string_view() << ']';
         return false;
       }
 
       status = device->CreateShaderResourceView(img_ctx.truehdr_input_texture.get(), nullptr, &img_ctx.truehdr_input_res);
       if (FAILED(status)) {
-        BOOST_LOG(warning) << "RTX HDR: failed to create private TrueHDR input view [0x"sv << util::hex(status).to_string_view() << ']';
+        BOOST_LOG(warning) << "HDR conversion: failed to create private SDR input view [0x"sv << util::hex(status).to_string_view() << ']';
         img_ctx.truehdr_input_texture.reset();
         return false;
       }
@@ -1728,7 +1720,7 @@ namespace platf::dxgi {
       auto status = device->CreateTexture2D(&desc, nullptr, &truehdr_native_hdr_readback_texture);
       if (FAILED(status)) {
         if (!truehdr_native_hdr_readback_failure_logged) {
-          BOOST_LOG(warning) << "RTX HDR: failed to create native HDR detector readback texture [0x"sv << util::hex(status).to_string_view() << ']';
+          BOOST_LOG(warning) << "HDR conversion: failed to create native HDR detector readback texture [0x"sv << util::hex(status).to_string_view() << ']';
           truehdr_native_hdr_readback_failure_logged = true;
         }
         return false;
@@ -1795,7 +1787,7 @@ namespace platf::dxgi {
       const auto status = device_ctx->Map(truehdr_native_hdr_readback_texture.get(), 0, D3D11_MAP_READ, 0, &mapped);
       if (FAILED(status)) {
         if (!truehdr_native_hdr_readback_failure_logged) {
-          BOOST_LOG(warning) << "RTX HDR: failed to read native HDR detector samples [0x"sv << util::hex(status).to_string_view() << ']';
+          BOOST_LOG(warning) << "HDR conversion: failed to read native HDR detector samples [0x"sv << util::hex(status).to_string_view() << ']';
           truehdr_native_hdr_readback_failure_logged = true;
         }
         reset_truehdr_native_hdr_detector();
@@ -1894,8 +1886,7 @@ namespace platf::dxgi {
     device_ctx_t device_ctx;
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
-    // NVIDIA TrueHDR (RTX HDR) SDR->HDR. Lazily created on the first HDR frame.
-    std::unique_ptr<nv_truehdr_t> truehdr_engine;
+    hdr_converter_t truehdr_engine;
     shader_res_t truehdr_srv;
     ID3D11Texture2D *truehdr_srv_texture = nullptr;
     bool truehdr_active = false;

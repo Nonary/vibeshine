@@ -25,17 +25,13 @@ extern "C" {
 #include "globals.h"
 #include "input.h"
 #include "input_geometry_policy.h"
+#include "input_scroll_policy.h"
 #include "input_validation_policy.h"
 #include "logging.h"
 #include "mouse_input.h"
 #include "platform/common.h"
 #include "thread_pool.h"
 #include "utility.h"
-
-// Win32 WHEEL_DELTA constant
-#ifndef WHEEL_DELTA
-constexpr int WHEEL_DELTA = 120;
-#endif
 
 using namespace std::literals;
 
@@ -134,7 +130,7 @@ namespace input {
     }
 
     void move_absolute(const mouse_input::viewport_t &viewport, mouse_input::absolute_position_t position) override {
-      const platf::touch_port_t port {viewport.offset_x, viewport.offset_y, viewport.width, viewport.height};
+      const platf::touch_port_t port {viewport.offset_x, viewport.offset_y, viewport.width, viewport.height, 0, 0, viewport.output_name};
       platf::abs_mouse(_input, port, position.x, position.y);
     }
 
@@ -170,8 +166,14 @@ namespace input {
 
     platf::gamepad_state_t gamepad_state;
     bool guide_key_down = false;
+    bool synthetic_home_down = false;
 
     thread_pool_util::ThreadPool::task_id_t back_timeout_id;
+    thread_pool_util::ThreadPool::task_id_t home_release_id {};
+    // Cancellation cannot recall a callback already dequeued by the worker.
+    // Invalidate it when a timer is replaced or its controller is retired.
+    std::uint64_t back_timeout_generation {};
+    std::uint64_t home_release_generation {};
 
     int id;
     bool alloc_failed {};
@@ -197,13 +199,19 @@ namespace input {
   // Controller packets and timer releases must not release a held bound key.
   void send_gamepad_state(const gamepad_t &gamepad) {
     auto state = gamepad.gamepad_state;
-    if (gamepad.guide_key_down) {
+    if (gamepad.guide_key_down || gamepad.synthetic_home_down) {
       state.buttonFlags |= platf::HOME;
     }
     platf::gamepad_update(platf_input, gamepad.id, state);
   }
 
   void reset_gamepad(gamepad_t &gamepad) {
+    ++gamepad.back_timeout_generation;
+    ++gamepad.home_release_generation;
+    if (gamepad.home_release_id) {
+      task_pool.cancel(gamepad.home_release_id);
+      gamepad.home_release_id = nullptr;
+    }
     if (gamepad.back_timeout_id) {
       task_pool.cancel(gamepad.back_timeout_id);
       gamepad.back_timeout_id = nullptr;
@@ -218,6 +226,7 @@ namespace input {
     gamepad.pending_steam_attributes.reset();
     gamepad.gamepad_state = {};
     gamepad.guide_key_down = false;
+    gamepad.synthetic_home_down = false;
     gamepad.back_button_state = button_state_e::NONE;
   }
 
@@ -759,7 +768,7 @@ namespace input {
     };
 
     mouse_controller->move_absolute(
-      {abs_port.offset_x, abs_port.offset_y, abs_port.width, abs_port.height},
+      {abs_port.offset_x, abs_port.offset_y, abs_port.width, abs_port.height, touch_port.output_name},
       {tpcoords->first, tpcoords->second}
     );
   }
@@ -961,7 +970,14 @@ namespace input {
     const auto &host = host_keys.at(host_keycode(held.host_key));
     held.host_key = host.key;
     held.flags = host.flags;
-    send_key_and_modifiers(held, input->shortcutFlags);
+    // A HID keyboard repeats held keys in Windows. Sending repeated identical
+    // HID downs has no effect, and re-sending temporary modifier transitions
+    // around them would instead pulse those modifiers on every timer tick.
+    bool native_repeat = false;
+#ifdef _WIN32
+    native_repeat = platf::keyboard_uses_native_repeat(platf_input, host.key);
+#endif
+    if (!native_repeat) send_key_and_modifiers(held, input->shortcutFlags);
     input->key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_period, input, key_code).task_id;
   }
 
@@ -1056,7 +1072,14 @@ namespace input {
     task_pool.cancel(input->key_press_repeat_id);
     input->key_press_repeat_id = nullptr;
     input->repeating_key = key_code;
-    if (config::input.key_repeat_delay.count() > 0) {
+    bool native_repeat = false;
+#ifdef _WIN32
+    // The platform pins each held key to its initial route until release,
+    // including when a failed VHF child is removed. Windows already repeats
+    // VHF keys, so do not create a periodic no-op timer for those keys.
+    native_repeat = platf::keyboard_uses_native_repeat(platf_input, host.key);
+#endif
+    if (!native_repeat && config::input.key_repeat_delay.count() > 0) {
       input->key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_delay, input, key_code).task_id;
     }
   }
@@ -1071,16 +1094,16 @@ namespace input {
       return;
     }
 
-    if (config::input.high_resolution_scrolling) {
-      platf::scroll(platf_input, util::endian::big(packet->scrollAmt1));
+    bool full_ticks_only = !config::input.high_resolution_scrolling;
+#ifdef _WIN32
+    full_ticks_only = full_ticks_only || platf::mouse_requires_scroll_ticks(platf_input);
+#endif
+    if (!full_ticks_only) {
+      const auto delta = scroll_policy::pass_through(input->accumulated_vscroll_delta, util::endian::big(packet->scrollAmt1));
+      platf::scroll(platf_input, delta);
     } else {
-      input->accumulated_vscroll_delta += util::endian::big(packet->scrollAmt1);
-      auto full_ticks = input->accumulated_vscroll_delta / WHEEL_DELTA;
-      if (full_ticks) {
-        // Send any full ticks that have accumulated and store the rest
-        platf::scroll(platf_input, full_ticks * WHEEL_DELTA);
-        input->accumulated_vscroll_delta -= full_ticks * WHEEL_DELTA;
-      }
+      const auto full_ticks = scroll_policy::accumulate(input->accumulated_vscroll_delta, util::endian::big(packet->scrollAmt1));
+      if (full_ticks) platf::scroll(platf_input, full_ticks);
     }
   }
 
@@ -1094,16 +1117,16 @@ namespace input {
       return;
     }
 
-    if (config::input.high_resolution_scrolling) {
-      platf::hscroll(platf_input, util::endian::big(packet->scrollAmount));
+    bool full_ticks_only = !config::input.high_resolution_scrolling;
+#ifdef _WIN32
+    full_ticks_only = full_ticks_only || platf::mouse_requires_scroll_ticks(platf_input);
+#endif
+    if (!full_ticks_only) {
+      const auto delta = scroll_policy::pass_through(input->accumulated_hscroll_delta, util::endian::big(packet->scrollAmount));
+      platf::hscroll(platf_input, delta);
     } else {
-      input->accumulated_hscroll_delta += util::endian::big(packet->scrollAmount);
-      auto full_ticks = input->accumulated_hscroll_delta / WHEEL_DELTA;
-      if (full_ticks) {
-        // Send any full ticks that have accumulated and store the rest
-        platf::hscroll(platf_input, full_ticks * WHEEL_DELTA);
-        input->accumulated_hscroll_delta -= full_ticks * WHEEL_DELTA;
-      }
+      const auto full_ticks = scroll_policy::accumulate(input->accumulated_hscroll_delta, util::endian::big(packet->scrollAmount));
+      if (full_ticks) platf::hscroll(platf_input, full_ticks);
     }
   }
 
@@ -1613,33 +1636,37 @@ namespace input {
       if (platf::BACK & bf_new) {
         // Don't emulate home button if timeout < 0
         if (config::input.back_button_timeout >= 0ms) {
-          auto f = [input, controller = packet->controllerNumber]() {
+          const auto generation = ++gamepad.back_timeout_generation;
+          auto f = [input, controller = packet->controllerNumber, generation]() {
             auto &gamepad = input->gamepads[controller];
-
-            auto &state = gamepad.gamepad_state;
-
-            // Force the back button up
-            gamepad.back_button_state = button_state_e::UP;
-            state.buttonFlags &= ~platf::BACK;
-            send_gamepad_state(gamepad);
-
-            // Press Home button
-            state.buttonFlags |= platf::HOME;
-            send_gamepad_state(gamepad);
-
-            // Sleep for a short time to allow the input to be detected
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-            // Release Home button
-            state.buttonFlags &= ~platf::HOME;
-            send_gamepad_state(gamepad);
-
+            if (gamepad.id < 0 || generation != gamepad.back_timeout_generation) return;
             gamepad.back_timeout_id = nullptr;
+
+            // Force Back up without changing the client's native Home state.
+            gamepad.back_button_state = button_state_e::UP;
+            gamepad.gamepad_state.buttonFlags &= ~platf::BACK;
+            send_gamepad_state(gamepad);
+
+            gamepad.synthetic_home_down = true;
+            send_gamepad_state(gamepad);
+            if (gamepad.home_release_id) task_pool.cancel(gamepad.home_release_id);
+            const auto release_generation = ++gamepad.home_release_generation;
+            auto release = [input, controller, release_generation]() {
+              auto &gamepad = input->gamepads[controller];
+              if (gamepad.id < 0 || release_generation != gamepad.home_release_generation) return;
+              gamepad.home_release_id = nullptr;
+              gamepad.synthetic_home_down = false;
+              send_gamepad_state(gamepad);
+            };
+            // The shared input worker must continue servicing mouse, keyboard,
+            // controller packets and disconnects throughout the Home pulse.
+            gamepad.home_release_id = task_pool.pushDelayed(std::move(release), 100ms).task_id;
           };
 
           gamepad.back_timeout_id = task_pool.pushDelayed(std::move(f), config::input.back_button_timeout).task_id;
         }
       } else if (gamepad.back_timeout_id) {
+        ++gamepad.back_timeout_generation;
         task_pool.cancel(gamepad.back_timeout_id);
         gamepad.back_timeout_id = nullptr;
       }
@@ -1666,10 +1693,10 @@ namespace input {
     short deltaY;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
       return batch_result_e::terminate_batch;
     }
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1706,7 +1733,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1726,7 +1753,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 

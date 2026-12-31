@@ -20,9 +20,12 @@
 #include <winsock2.h>
 #include <windows.h>
 
+struct ID3D11Device;
+
 namespace platf::rtx_hdr {
 
   struct frame_state_t: runtime_values_t {
+    provider_e provider {provider_e::rtx};
     bool has_active_app {false};
     bool foreground_matches {false};
     bool lookup_available {false};
@@ -66,7 +69,7 @@ namespace platf::rtx_hdr {
     runtime_t(runtime_t &&) = delete;
     runtime_t &operator=(runtime_t &&) = delete;
 
-    frame_state_t update_for_frame(const std::optional<RECT> &capture_rect);
+    frame_state_t update_for_frame(const std::optional<RECT> &capture_rect, ID3D11Device *device);
 
 #ifdef SUNSHINE_TESTS
     void poll_foreground_for_tests();

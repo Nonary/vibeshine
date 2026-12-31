@@ -32,6 +32,10 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build_archlinux:
@@ -47,6 +51,7 @@ jobs:
       VALIDATION_ONLY: ${{ inputs.validation_only }}
       BRANCH: ${{ github.head_ref || github.ref_name }}
       BUILD_VERSION: ${{ inputs.release_version }}
+      BUILD_CHANNEL: ${{ inputs.release_channel }}
       CLONE_URL: ${{ github.event.repository.clone_url }}
       COMMIT: ${{ inputs.release_commit }}
     permissions:
@@ -121,8 +126,8 @@ jobs:
         # Native container Git does not retain checkout's temporary HOME/config.
         # Trust only this verified checkout for this invocation, never all repos.
         run: |
-          git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay third-party/libvirtualgamepad
-          test -s third-party/libvirtualdisplay/linux/vibeshine-drm/Makefile
+          git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay-linux third-party/libvirtualgamepad
+          test -s third-party/libvirtualdisplay-linux/linux/vibeshine-drm/Makefile
           test -s third-party/libvirtualgamepad/linux/vibeshine-ds5/Makefile
           test -s third-party/libvirtualgamepad/linux/vibeshine-ds5/dkms.conf.in
 
@@ -136,6 +141,8 @@ jobs:
           # Ninja links do not carry GNU make's jobserver. Keep each link's
           # LTO pool bounded instead of spawning nproc workers per link.
           echo 'LTOFLAGS="-flto=1"' >> /etc/makepkg.conf
+          # A longer window retains shared data between host binaries and libraries.
+          echo 'COMPRESSZST=(zstd -c -z -q -T2 -15 --long=27)' >> /etc/makepkg.conf
 
       - name: Verify CUDA release policy
         if: inputs.build_tests
@@ -165,7 +172,7 @@ jobs:
           }
 
           module_build_dir="${RUNNER_TEMP}/vibeshine-drm-${kernel_release}"
-          cp -a third-party/libvirtualdisplay/linux/vibeshine-drm "${module_build_dir}"
+          cp -a third-party/libvirtualdisplay-linux/linux/vibeshine-drm "${module_build_dir}"
           write_drm_version_header "${module_build_dir}" "0.0.0"
           # The exact pinned helper was audited: it only compiles modules and
           # selects LLVM when required by the kernel; no signing or installation.
@@ -198,7 +205,7 @@ jobs:
 
           dkms_ci_version=0.0.1
           dkms_source="/usr/src/vibeshine-drm-${dkms_ci_version}"
-          cp -a third-party/libvirtualdisplay/linux/vibeshine-drm "${dkms_source}"
+          cp -a third-party/libvirtualdisplay-linux/linux/vibeshine-drm "${dkms_source}"
           write_drm_version_header "${dkms_source}" "${dkms_ci_version}"
           sed "s/@PROJECT_VERSION_NUMERIC@/${dkms_ci_version}/g" \
             "${dkms_source}/dkms.conf.in" >"${dkms_source}/dkms.conf"
@@ -276,6 +283,20 @@ jobs:
           cd ..
           tar -czf vibeshine.pkg.tar.gz -C pkg .
 
+      - name: Stage exact source for Arch validation
+        if: inputs.validation_only || github.event_name == 'pull_request'
+        id: package-source
+        shell: bash
+        working-directory: pkg
+        run: |
+          set -euo pipefail
+          # A PR's synthetic merge commit may exist in the checkout but be
+          # absent from an ordinary clone of the public repository.
+          sudo -u builder bash "$GITHUB_WORKSPACE/scripts/seed-linux-package-source.sh" \
+            "$GITHUB_WORKSPACE" "$PWD/vibeshine" "$CLONE_URL" "$COMMIT"
+          tree=$(sudo -u builder git --git-dir="$PWD/vibeshine" rev-parse --verify "$COMMIT^{tree}")
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
       - name: Install exact package build dependencies
         shell: bash
         run: |
@@ -331,6 +352,7 @@ jobs:
         working-directory: pkg
         env:
           _build_tests: ${{ inputs.build_tests && 'ON' || 'OFF' }}
+          PACKAGE_SOURCE_TREE: ${{ steps.package-source.outputs.tree }}
         run: |
           # Add problem matcher
           echo "::add-matcher::.github/matchers/gcc.json"
@@ -346,14 +368,13 @@ jobs:
           # Build the package as builder user (pass through environment variables)
           chown -R builder:builder . "$CCACHE_DIR" "$CUDA_CACHE_DIR"
           package_options=(-si)
-          validation_tree=""
           compiler_log=""
           if [[ "$VALIDATION_ONLY" == "true" ]]; then
-            validation_tree=$(git -c safe.directory="$GITHUB_WORKSPACE" -C "$GITHUB_WORKSPACE" rev-parse "$COMMIT^{tree}")
-            sudo -u builder bash "$GITHUB_WORKSPACE/scripts/seed-linux-package-source.sh" \
-              "$GITHUB_WORKSPACE" "$PWD/vibeshine" "$CLONE_URL" "$COMMIT"
             compiler_log="$PWD/compiler-cache.log"
-            package_options=(-s --holdver)
+            package_options=(-s)
+          fi
+          if [[ -n "$PACKAGE_SOURCE_TREE" ]]; then
+            package_options+=(--holdver)
           fi
           sudo -u builder env \
             CCACHE_DIR="$CCACHE_DIR" \
@@ -363,7 +384,7 @@ jobs:
             CUDA_CACHE_DIR="$CUDA_CACHE_DIR" \
             _use_cuda="${_use_cuda}" \
             _build_tests="${_build_tests}" \
-            _validation_expected_tree="$validation_tree" \
+            _validation_expected_tree="$PACKAGE_SOURCE_TREE" \
             BUILD_JOBS="$BUILD_JOBS" \
             CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL}" \
             makepkg "${package_options[@]}" --noconfirm
@@ -390,6 +411,11 @@ jobs:
           package="${packages[0]}"
           package_info="$(bsdtar -xOf "${package}" .PKGINFO)"
           package_files="$(bsdtar -tf "${package}")"
+          grep -Fxq 'usr/libexec/vibeshine/vibeshine-truehdr-runtime' <<< "${package_files}"
+          if grep -Fq 'usr/lib/vibeshine/truehdr/' <<< "${package_files}"; then
+            echo '::error::The package unexpectedly contains the on-demand TrueHDR runtime.'
+            exit 1
+          fi
           grep -qx 'pkgname = vibeshine' <<< "${package_info}"
           grep -qx 'provides = sunshine' <<< "${package_info}"
           grep -qx 'conflict = sunshine' <<< "${package_info}"
@@ -397,12 +423,14 @@ jobs:
           grep -qx 'depend = mokutil>=0.7.2' <<< "${package_info}"
           grep -qx 'depend = wayland-utils' <<< "${package_info}"
           grep -qx 'depend = xorg-xdpyinfo' <<< "${package_info}"
+          for bridge_dep in gcc binutils pkgconf vulkan-headers; do
+            grep -qx "depend = ${bridge_dep}" <<< "${package_info}"
+          done
           grep -qx $'\tmakedepends = nodejs' .SRCINFO
           grep -qx $'\tmakedepends = npm' .SRCINFO
           grep -qx $'\tmakedepends = ninja' .SRCINFO
           grep -qx $'\tmakedepends = kwin' .SRCINFO
           grep -qx $'\tmakedepends = qt6-base' .SRCINFO
-          grep -qx $'\tmakedepends = vulkan-headers' .SRCINFO
           grep -qx 'usr/bin/vibeshine' <<< "${package_files}"
           if grep -qx 'usr/bin/sunshine' <<< "${package_files}"; then
             echo "::error::The Vibeshine package unexpectedly contains the legacy Sunshine executable."
@@ -417,7 +445,20 @@ jobs:
           grep -qx 'usr/libexec/vibeshine/vibeshine-session-broker' <<< "${package_files}"
           grep -qx 'usr/libexec/vibeshine/vibeshine-provider-scan' <<< "${package_files}"
           grep -qx 'usr/libexec/vibeshine/vibeshine-profile-import' <<< "${package_files}"
-          grep -qx 'usr/lib/libvibeshine-kwin-gpu.so' <<< "${package_files}"
+          bridge_candidate='usr/lib/vibeshine/kwin-bridge/libvibeshine-kwin-gpu.so'
+          grep -qx "${bridge_candidate}" <<< "${package_files}"
+          if grep -Eq '^usr/lib/libvibeshine-kwin-gpu(-local)?\.so$' <<< "${package_files}"; then
+            echo "::error::The package contains an active KWin preload before ABI validation."
+            exit 1
+          fi
+          grep -qx 'usr/libexec/vibeshine/vibeshine-kwin-bridge-rebuild' <<< "${package_files}"
+          grep -qx 'usr/lib/sysusers.d/vibeshine-kwin-build.conf' <<< "${package_files}"
+          grep -qx 'usr/share/libalpm/hooks/00-vibeshine-kwin-bridge-deactivate.hook' <<< "${package_files}"
+          grep -qx 'usr/share/libalpm/hooks/95-vibeshine-kwin-bridge.hook' <<< "${package_files}"
+          grep -qx 'usr/lib/vibeshine/kwin-bridge/kwin_bridge_abi.h' <<< "${package_files}"
+          for kwin_unit in plasma-kwin_wayland plasma-login-kwin_wayland; do
+            grep -qx "usr/lib/systemd/user/${kwin_unit}.service.d/vibeshine-kwin-local-gpu.conf" <<< "${package_files}"
+          done
           grep -qx 'usr/lib/sysusers.d/vibeshine.conf' <<< "${package_files}"
 
           # Extract the bridge and the two network-facing execution-chain
@@ -428,18 +469,16 @@ jobs:
           bsdtar --xattrs -xpf "${package}" -C "${capability_check_root}" \
             usr/bin/vibeshine \
             usr/libexec/vibeshine/vibeshine-session-exec \
-            usr/lib/libvibeshine-kwin-gpu.so
-          # Matching KWin 6.8 builds must include both native hooks, not just
-          # the legacy bridge that silently leaves these outputs on CPU copies.
-          if [[ "$(readlink -f /usr/lib/libkwin.so)" == /usr/lib/libkwin.so.6.8.* ]]; then
-            readelf --dyn-syms --wide \
-              "${capability_check_root}/usr/lib/libvibeshine-kwin-gpu.so" \
-              > "${capability_check_root}/kwin-bridge-symbols.txt"
-            grep -q ' _ZN4KWin26GbmGraphicsBufferAllocator8allocateERKNS_21GraphicsBufferOptionsE$' \
+            "${bridge_candidate}"
+          test "$(stat -c '%a' "${capability_check_root}/${bridge_candidate}")" = 644
+          readelf --dyn-syms --wide \
+            "${capability_check_root}/${bridge_candidate}" \
+            > "${capability_check_root}/kwin-bridge-symbols.txt"
+          for symbol in gbm_bo_create gbm_bo_create_with_modifiers gbm_bo_create_with_modifiers2 \
+            _ZNK4KWin10GpuManager26findCompatibleRenderDeviceEP10_drmDevice; do
+            awk -v symbol="$symbol" '$7 != "UND" && $8 == symbol { found=1 } END { exit !found }' \
               "${capability_check_root}/kwin-bridge-symbols.txt"
-            grep -q ' _ZNK4KWin10GpuManager26findCompatibleRenderDeviceEP10_drmDevice$' \
-              "${capability_check_root}/kwin-bridge-symbols.txt"
-          fi
+          done
           for capability_path in \
             "${capability_check_root}/usr/bin/vibeshine" \
             "${capability_check_root}/usr/libexec/vibeshine/vibeshine-session-exec"; do
@@ -553,3 +592,34 @@ jobs:
           # must be able to clean its workspace and temporary files after a job.
           runner_owner="$(stat -c '%u:%g' "${RUNNER_TEMP}/..")"
           chown -R "${runner_owner}" "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+
+  verify_drm_upgrade:
+    name: Arch package and kernel-only DKMS upgrade
+    needs: build_archlinux
+    permissions:
+      contents: read
+    # Keep untrusted packages and the throwaway DKMS key off persistent runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: archlinux/archlinux:base-devel
+    env:
+      DRM_DISPOSABLE_ROOT: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.release_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: build-Archlinux
+          path: packages
+      - name: Install matching LTS and earlier rolling headers
+        run: bash scripts/prepare-drm-kernels.sh
+      - name: Install the built package and upgrade just the rolling kernel and headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(packages/*.pkg.tar.zst)
+          test "${#packages[@]}" = 1
+          bash scripts/check-drm-upgrade.sh "${packages[0]}" kernels/new/*.pkg.tar.zst

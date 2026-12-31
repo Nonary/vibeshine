@@ -366,6 +366,8 @@ namespace display_helper::v2 {
     /// True when a disconnect must retain/enter recovery because this helper
     /// may have changed the desktop or is actively applying/restoring it.
     bool requires_disconnect_recovery() const;
+    /// Whether an IPC reconnect timeout can retire this helper safely.
+    bool can_exit_while_disconnected() const;
     /// v1 treats a pipe break immediately after APPLY as startup churn: retain
     /// the session and run its bounded disconnect checks instead of restoring
     /// the desktop just as Windows is activating it.

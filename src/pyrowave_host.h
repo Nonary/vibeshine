@@ -34,10 +34,12 @@ namespace pyrowave::host {
     bool yuv444 = false;
     video::sunshine_colorspace_t colorspace {};
     bool rtx_hdr = false;
+    bool high_queue_priority = false;
     int framerate = 0;
     int bitrate_kbps = 0;  ///< Video wire budget (audio and control overhead removed).
     policy::framing_e framing = policy::framing_e::records;
     int packetsize = 0;  ///< Negotiated RTP packet size, for record alignment.
+    std::size_t frame_header_bytes = protocol::FRAME_HEADER_BYTES;
     int critical_fec_percentage = 0;
     std::size_t min_parity_shards = 2;
     bool critical_fec = false;  ///< Adds critical FEC; record framing also keeps a stable image budget for adaptive detail FEC.
@@ -47,13 +49,14 @@ namespace pyrowave::host {
     if (params.framing != policy::framing_e::records) {
       return std::nullopt;
     }
-    return policy::wire_budget_t {params.packetsize, params.critical_fec_percentage, params.min_parity_shards, 0u};
+    return policy::wire_budget_t {params.packetsize, params.critical_fec_percentage, params.min_parity_shards,
+                                 params.frame_header_bytes - protocol::FRAME_HEADER_BYTES};
   }
 
   /// Maximum native bitstream size allowed by the negotiated transport.
   inline std::size_t bitstream_capacity(const session_params_t &params) {
     return policy::max_bitstream_bytes(params.packetsize,
-      params.framing == policy::framing_e::length_prefixed, params.critical_fec);
+      params.framing == policy::framing_e::length_prefixed, params.critical_fec, params.frame_header_bytes);
   }
 
   class encoder_t {
@@ -82,6 +85,11 @@ namespace pyrowave::host {
    * @return nullptr when PyroWave encoding is unavailable on this platform or build.
    */
   std::unique_ptr<encoder_t> make_encoder(const session_params_t &params, std::shared_ptr<platf::display_t> display);
+
+#if defined(_WIN32) && defined(SUNSHINE_ENABLE_PYROWAVE)
+  /// Initialize a probe encoder from a dummy GPU image on the candidate display.
+  std::unique_ptr<encoder_t> make_capture_probe_encoder(const session_params_t &params, const std::shared_ptr<platf::display_t> &display);
+#endif
 
   /**
    * @brief Whether this build can encode PyroWave on the given capture adapter.

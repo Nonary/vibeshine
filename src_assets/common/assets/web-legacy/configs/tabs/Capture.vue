@@ -88,6 +88,14 @@ const hasNvidia = computed(() => {
   return true;
 });
 
+// Encoder settings remain editable when enumeration fails. Show RTX tuning only
+// when Windows has positively identified an NVIDIA adapter.
+const showRtxTuning = computed(
+  () =>
+    hasNvidia.value &&
+    (platform.value !== 'windows' || metadata.value?.has_nvidia_gpu === true || gpuList.value.length > 0),
+);
+
 const hasIntel = computed(() => {
   const metaFlag = (metadata.value as any)?.has_intel_gpu;
   if (typeof metaFlag === 'boolean') return metaFlag;
@@ -445,25 +453,30 @@ const shouldShowSoftware = computed(() => showAll() || props.currentTab === 'sw'
       <ConfigFieldRenderer setting-key="encoder" v-model="config.encoder" />
 
       <section
-        v-if="['windows', 'linux'].includes(platform) && hasNvidia && (platform !== 'linux' || rtxHdrSupported)"
+        v-if="platform === 'windows' || (platform === 'linux' && hasNvidia && rtxHdrSupported)"
         class="space-y-4 rounded-xl border border-dark/35 p-4 dark:border-light/25"
       >
         <div class="space-y-1">
-          <h3 class="text-sm font-medium">{{ $t('config.rtx_hdr_title') }}</h3>
-          <p class="text-[11px] opacity-70">{{ $t('config.rtx_hdr_intro') }}</p>
+          <h3 class="text-sm font-medium">{{ $t(platform === 'windows' ? 'config.hdr_conversion' : 'config.rtx_hdr_title') }}</h3>
+          <p class="text-[11px] opacity-70">{{ $t(platform === 'windows' ? 'config.hdr_conversion_defaults' : 'config.rtx_hdr_intro') }}</p>
         </div>
         <div class="grid gap-4">
           <div class="grid gap-3 md:grid-cols-2">
             <ConfigFieldRenderer
               setting-key="rtx_hdr_peak_brightness"
               v-model="config.rtx_hdr_peak_brightness"
-              :desc="t('config.rtx_hdr_peak_brightness_desc')"
+              :desc="t(platform === 'windows' ? 'config.hdr_conversion_peak_desc' : 'config.rtx_hdr_peak_brightness_desc')"
             />
             <ConfigFieldRenderer
               setting-key="rtx_hdr_sdr_brightness"
               v-model="config.rtx_hdr_sdr_brightness"
-              :desc="t('config.rtx_hdr_sdr_brightness_desc')"
+              :desc="t(platform === 'windows' ? 'config.hdr_conversion_sdr_desc' : 'config.rtx_hdr_sdr_brightness_desc')"
             />
+          </div>
+          <div v-if="showRtxTuning" class="grid gap-3 md:grid-cols-2">
+            <h4 v-if="platform === 'windows'" class="md:col-span-2 text-sm font-medium">
+              {{ t('config.hdr_conversion_rtx_tuning') }}
+            </h4>
             <ConfigFieldRenderer
               setting-key="rtx_hdr_middle_gray"
               v-model="config.rtx_hdr_middle_gray"

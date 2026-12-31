@@ -326,3 +326,65 @@ TEST(SteamSync, RecentLimitAppliesAfterExclusionsAndToolFiltering) {
   ASSERT_EQ(selected.size(), 1);
   EXPECT_EQ(selected[0].app_id, 3);
 }
+
+TEST(SteamSync, ShortcutsParticipateInRecentInstalledAndExclusionPolicyById) {
+  using namespace platf::steam::sync::policy;
+  platf::steam::game_t shortcut;
+  shortcut.app_id = 0xf1234567U;
+  shortcut.app_type = "shortcut";
+  shortcut.name = "Same title";
+  shortcut.installed = true;
+  shortcut.last_played = 199999;
+  auto store = shortcut;
+  store.app_id = 42;
+  store.app_type = "game";
+  store.last_played = 199980;
+  auto unplayed = shortcut;
+  unplayed.app_id = 0x8000002aU;
+  unplayed.name = "Unplayed";
+  unplayed.last_played = 0;
+  const std::vector games {store, shortcut, unplayed};
+  const auto recent = select_games(games, false, 1, 1, {}, false, 200000);
+  ASSERT_EQ(recent.size(), 1U);
+  EXPECT_EQ(recent.front().app_id, shortcut.app_id);
+  EXPECT_EQ(select_games(games, false, 10, 0).size(), 2U);
+  EXPECT_EQ(select_games(games, true, 0, 0).size(), 3U);
+  const std::vector<config::id_name_t> exclusions {{"4045620583", "Same title"}};
+  EXPECT_EQ(filter_games(games, exclusions).size(), 2U);
+  EXPECT_EQ(filter_games(games, {{"", "same title"}}).size(), 1U);
+
+  nlohmann::json root;
+  ASSERT_TRUE(reconcile(root, games));
+  EXPECT_FALSE(reconcile(root, games));
+  const auto &app = root["apps"][1];
+  EXPECT_EQ(app["steam-app-type"], "shortcut");
+  EXPECT_EQ(app["steam-id"], "4045620583");
+  EXPECT_EQ(app["uuid"], canonical_steam_app_uuid(shortcut.app_id));
+  EXPECT_EQ(app["cmd"], platf::steam::launch_command(shortcut.app_id));
+  ASSERT_TRUE(reconcile(root, games, false, exclusions));
+  ASSERT_EQ(root["apps"].size(), 2U);
+  EXPECT_EQ(root["apps"][0]["steam-id"], "42");
+  ASSERT_TRUE(reconcile(root, {store}, true));
+  ASSERT_EQ(root["apps"].size(), 1U);
+  EXPECT_EQ(root["apps"][0]["steam-id"], "42");
+}
+
+TEST(SteamSync, ShortcutArtworkRefreshRespectsUserSelectedCover) {
+  using namespace platf::steam::sync::policy;
+  platf::steam::game_t game;
+  game.app_id = 0xf1234567U;
+  game.app_type = "shortcut";
+  game.name = "Custom image";
+  nlohmann::json root;
+  ASSERT_TRUE(reconcile(root, {game}));
+  auto &app = root["apps"][0];
+  EXPECT_EQ(app["image-path"], "./assets/steam.png");
+  game.artwork_client_path = "/cached/name-match.png";
+  ASSERT_TRUE(reconcile(root, {game}));
+  EXPECT_EQ(app["image-path"], "/cached/name-match.png");
+  app["image-path"] = "/custom/image.png";
+  game.artwork_client_path = "/cached/grid.png";
+  ASSERT_TRUE(reconcile(root, {game}));
+  EXPECT_EQ(app["image-path"], "/custom/image.png");
+  EXPECT_FALSE(reconcile(root, {game}));
+}

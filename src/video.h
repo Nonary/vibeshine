@@ -18,6 +18,7 @@
 #include <atomic>
 #include <optional>
 #include <functional>
+#include <memory>
 #include <string>
 
 extern "C" {
@@ -28,6 +29,12 @@ extern "C" {
 struct AVPacket;
 
 namespace video {
+  struct encoder_t;
+
+#ifdef _WIN32
+  using encoder_probe_adapter_hint_lease_t = std::uint64_t;
+#endif
+
   /* Encoding configuration requested by remote client */
   struct config_t {
     int width;  // Video width in pixels
@@ -72,6 +79,23 @@ namespace video {
     // Input-only sessions use an in-memory black producer without desktop capture.
     capture_source_e capture_source {capture_source_e::active_output};
     std::optional<std::string> capture_output;
+    // The adapter that validated the encoder at startup. Windows can refresh
+    // the binding for a persistent device identity or a software encoder.
+    std::optional<platf::adapter_id_t> required_capture_adapter;
+    std::string required_capture_adapter_pnp_id {};
+    // Keep a verified private producer on its startup encoder through a shared handoff.
+    const encoder_t *private_capture_encoder = nullptr;
+#ifdef _WIN32
+    // The producer can confirm a same-device restart between ANNOUNCE
+    // and the video ping. Access the identity under the probe cache lock.
+    std::shared_ptr<const platf::adapter_id_t> private_renderer {};
+    // The underlying encoder objects are shared across probes. Freeze only
+    // the negotiated codec, including a possible native AMF rollback.
+    unsigned long private_codec_flags = 0;
+    unsigned long private_legacy_amf_flags = 0;
+    std::optional<encoder_probe_adapter_hint_lease_t> capture_adapter_hint_lease;
+    bool deferred_virtual_capture = false;
+#endif
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.
     std::function<bool()> capture_target_valid;
@@ -86,6 +110,7 @@ namespace video {
     // framing aligns to, and the framing the client asked for in ANNOUNCE.
     int packetsize = 0;
     pyrowave::policy::framing_e pyrowave_framing = pyrowave::policy::framing_e::records;
+    std::size_t pyrowave_frame_header_bytes = pyrowave::protocol::FRAME_HEADER_BYTES;
     std::size_t pyrowave_min_parity_shards = 2;
     std::uint64_t pyrowave_peer_link_bps = 0;
     // Highest loss-free frame pace the client calibrated (0 = not calibrated).
@@ -94,6 +119,10 @@ namespace video {
     // is PyroWave, which pins and reads each capture image's own texture and
     // keyed mutex, so the capture must give every image a stable copy.
     bool shared_capture_pyrowave = false;
+    // Route/peer link ceiling, independent of the initial PyroWave wire budget.
+    int pyrowave_link_bitrate_limit_kbps = 0;
+    // Permission for this negotiated encoder to qualify the pending display transaction.
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
@@ -236,6 +265,8 @@ namespace video {
 
     const std::unique_ptr<const encoder_platform_formats_t> platform_formats;
 
+    using codec_flags_t = std::bitset<MAX_FLAGS>;
+
     struct codec_t {
       std::vector<option_t> common_options;
       std::vector<option_t> sdr_options;
@@ -245,14 +276,14 @@ namespace video {
       std::vector<option_t> fallback_options;
 
       std::string name;
-      std::bitset<MAX_FLAGS> capabilities;
+      std::atomic_ulong capabilities {0};
 
-      bool operator[](flag_e flag) const {
-        return capabilities[(std::size_t) flag];
+      codec_flags_t capability_flags() const {
+        return codec_flags_t {capabilities.load(std::memory_order_relaxed)};
       }
 
-      std::bitset<MAX_FLAGS>::reference operator[](flag_e flag) {
-        return capabilities[(std::size_t) flag];
+      bool operator[](flag_e flag) const {
+        return capability_flags()[(std::size_t) flag];
       }
     };
 
@@ -450,6 +481,10 @@ namespace video {
 
   extern int active_hevc_mode;
   extern int active_av1_mode;
+#ifdef __linux__
+  // The current probe's requested mode on its own thread, or the completed mode.
+  int hevc_mode_for_capture();
+#endif
   /**
    * PyroWave encoding on the probed capture adapter: 0 - not probed, 1 - disabled
    * or unsupported, 2 - available (advertised). PyroWave bypasses the encoder_t
@@ -483,15 +518,27 @@ namespace video {
   );
 
 #ifdef _WIN32
+  // Look up the full cache key without probing or changing the shared adapter
+  // hint. An existing hint takes precedence over the idle display preference.
+  advertised_encoder_capabilities_t cached_encoder_capabilities(
+    const std::optional<LUID> &idle_virtual_adapter,
+    bool *probe_complete,
+    std::string *adapter_identity
+  );
+
   // Bridge the interval between selecting a virtual-display render adapter and
   // Windows publishing its replacement output. The lease prevents an older
   // request from clearing a newer session's identity.
-  using encoder_probe_adapter_hint_lease_t = std::uint64_t;
-  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const LUID &adapter_luid);
+  encoder_probe_adapter_hint_lease_t set_pending_virtual_display_adapter_hint(const std::optional<LUID> &adapter_luid, bool handoff_pending = false);
+  bool capture_adapter_handoff_pending(std::optional<encoder_probe_adapter_hint_lease_t> lease = std::nullopt);
+  bool bind_verified_input_encoder(config_t &config, bool handoff_restricted);
   // Once the replacement output is published, capability identity must agree
   // with its WGC/DXGI adapter before a successful probe can remain cached.
   bool mark_pending_virtual_display_adapter_hint_ready_for_verification(encoder_probe_adapter_hint_lease_t lease);
   bool clear_pending_virtual_display_adapter_hint(encoder_probe_adapter_hint_lease_t lease);
+
+  // Use the target already materialized by virtual-display startup.
+  int probe_encoders_on_adapter(const std::string &output, const platf::adapter_id_t &adapter);
 #endif
 
   void capture(

@@ -3,6 +3,53 @@
 
 #include <gtest/gtest.h>
 
+#ifdef __linux__
+  #include "packaging/linux/desktop_game.h"
+  #include <sstream>
+  #include <unistd.h>
+
+TEST(DesktopRtxHdr, ChecksStreamOutputAndLaunchWatermark) {
+  EXPECT_TRUE(desktop_game::on_capture("Virtual-1", "Virtual-1", false));
+  EXPECT_FALSE(desktop_game::on_capture("Virtual-1", "DP-1", true));
+  EXPECT_FALSE(desktop_game::on_capture("-", "DP-1", false));
+  EXPECT_TRUE(desktop_game::on_capture("-", "DP-1", true));
+  EXPECT_FALSE(desktop_game::started_during_session(100, 0));
+  EXPECT_FALSE(desktop_game::started_during_session(99, 100));
+  EXPECT_TRUE(desktop_game::started_during_session(101, 100));
+  const auto self = platf::steam::lifecycle::snapshot_process(getpid());
+  ASSERT_TRUE(self);
+  EXPECT_GT(self->start_time_ticks, 0U);
+  EXPECT_LE(self->start_time_ticks, platf::steam::lifecycle::current_boot_ticks());
+}
+
+TEST(DesktopRtxHdr, RecognizesProviderGamesWithoutALaunchIdentity) {
+  using namespace std::string_literals;
+  auto game = [](const std::string &data) {
+    std::istringstream env(data);
+    return desktop_game::game_environment(env);
+  };
+  EXPECT_TRUE(game("OTHER=x\0SteamAppId=1234\0"s));
+  EXPECT_TRUE(game("SteamGameId=12345678912345678"));
+  EXPECT_TRUE(game("STEAM_COMPAT_APP_ID=423"));
+  EXPECT_TRUE(game("GAME_DIRECTORY=/games/foo\0GAME_NAME=foo"s));
+  EXPECT_FALSE(game("SteamAppId=0\0SteamGameId=23invalid\0GAME_NAME=bar"s));
+  EXPECT_FALSE(game("NOT_SteamAppId=1234"));
+}
+
+TEST(DesktopRtxHdr, FullscreenAloneIsNotGameEvidence) {
+  auto game = [](const std::string &data, bool fullscreen) {
+    std::istringstream maps(data);
+    return desktop_game::game_libraries(maps, fullscreen);
+  };
+  EXPECT_FALSE(game("/usr/lib/libvulkan.so.1", true));
+  EXPECT_FALSE(game("/opt/not-UnityPlayer.so", true));
+  EXPECT_TRUE(game("/games/standalone/UnityPlayer.so", false));
+  const std::string libraries = "/usr/lib/libSDL2-2.0.so.0\n/usr/lib/libvulkan.so.1";
+  EXPECT_FALSE(game(libraries, false));
+  EXPECT_TRUE(game(libraries, true));
+}
+#endif
+
 TEST(ManagedAppFocus, LegacyAliasesAndExplicitSharedPrecedence) {
   std::unordered_map<std::string, std::string> vars {
     {"playnite_focus_attempts", "7"},

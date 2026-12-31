@@ -25,6 +25,10 @@
 #include "nvhttp_server.h"
 #include "thread_safe.h"
 
+namespace rtsp_stream {
+  struct launch_session_t;
+}
+
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -70,7 +74,11 @@ namespace nvhttp {
   // Remote Input has no retained resource; its catalogue ownership ends with
   // the exact transport generation that created it.
   void notify_remote_input_transport_lost(std::string_view client_uuid, std::uint64_t generation);
-  void notify_remote_monitor_released(std::string_view client_uuid, std::uint64_t generation);
+  bool can_start_remote_monitor(std::string_view client_uuid, std::uint64_t generation, bool session_ids);
+  void notify_remote_monitor_started(std::string_view client_uuid, std::uint64_t generation, bool session_ids);
+  void notify_remote_monitor_stopping(std::string_view client_uuid, std::uint64_t generation);
+  // Called under the lifecycle gate after capture drains, or for unpublished startup.
+  bool end_remote_monitor_transport(std::string_view client_uuid, std::uint64_t generation, std::string_view release_reason = {});
   void reconcile_remote_monitor_owners();
   // Conservative ownership observation for automatic display recovery. Call
   // under stream_lifecycle_mutex() so a fresh remote-role launch cannot enter
@@ -261,6 +269,7 @@ namespace nvhttp {
    * @brief Get a copy of a client's runtime config overrides.
    */
   std::unordered_map<std::string, std::string> get_client_config_overrides(const std::string &uuid);
+  void apply_client_display_routing(rtsp_stream::launch_session_t &session, const std::string &uuid);
 
   /**
    * @brief Encoder capabilities safe to expose to the browser WebRTC UI.

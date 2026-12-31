@@ -20,6 +20,7 @@
 
 // lib includes
 #include <boost/algorithm/string/join.hpp>
+#include <boost/algorithm/string/predicate.hpp>
 #include <MinHook.h>
 
 typedef long NTSTATUS;
@@ -1584,6 +1585,39 @@ namespace platf {
     return std::move(outputs.front());
   }
 
+  std::optional<bool> dxgi::capture_output_hdr_state(const std::string &output_name) {
+    if (output_name.empty()) return std::nullopt;
+    syncThreadDesktop();
+    dxgi::factory1_t factory;
+    if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory)) || !factory) return std::nullopt;
+    std::optional<bool> observed;
+    for (UINT a = 0;; ++a) {
+      dxgi::adapter_t::pointer adapter_ptr = nullptr;
+      const HRESULT adapter_result = factory->EnumAdapters1(a, &adapter_ptr);
+      if (adapter_result == DXGI_ERROR_NOT_FOUND) break;
+      if (FAILED(adapter_result) || !adapter_ptr) return std::nullopt;
+      dxgi::adapter_t adapter {adapter_ptr};
+      for (UINT o = 0;; ++o) {
+        dxgi::output_t::pointer output_ptr = nullptr;
+        const HRESULT output_result = adapter->EnumOutputs(o, &output_ptr);
+        if (output_result == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(output_result) || !output_ptr) return std::nullopt;
+        dxgi::output_t output {output_ptr};
+        DXGI_OUTPUT_DESC desc {};
+        if (FAILED(output->GetDesc(&desc))) return std::nullopt;
+        if (!desc.AttachedToDesktop || !boost::iequals(utf_utils::to_utf8(desc.DeviceName), output_name)) continue;
+        if (observed) return std::nullopt;
+        dxgi::output6_t::pointer output6_ptr = nullptr;
+        if (FAILED(output->QueryInterface(IID_IDXGIOutput6, (void **) &output6_ptr)) || !output6_ptr) return std::nullopt;
+        dxgi::output6_t output6 {output6_ptr};
+        DXGI_OUTPUT_DESC1 color {};
+        if (FAILED(output6->GetDesc1(&color))) return std::nullopt;
+        observed = color.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      }
+    }
+    return observed;
+  }
+
   std::shared_ptr<display_t> display(
     mem_type_e hwdevice_type,
     const std::string &display_name,
@@ -1591,13 +1625,56 @@ namespace platf {
     const std::optional<adapter_id_t> &required_adapter
   ) {
     std::optional<LUID> required_adapter_luid;
+    std::string verified_pnp_id;
     if (required_adapter) {
       required_adapter_luid = LUID {
         .LowPart = required_adapter->low_part,
         .HighPart = required_adapter->high_part,
       };
+      if (config.required_capture_adapter && !config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
+        // Description-only selection can follow the output to another GPU
+        // with the same description, even when startup inferred a PnP ID.
+        const auto owner = display_name.empty() ? resolve_adapter(config::video.adapter_name, {}) : resolve_output_adapter(display_name);
+        if (!owner || owner.description != config::video.adapter_name) {
+          return nullptr;
+        }
+        required_adapter_luid = owner.luid;
+      } else if (!config.required_capture_adapter_pnp_id.empty() &&
+                 (!config::video.adapter_pnp_id.empty() || hwdevice_type != mem_type_e::system || config.videoFormat == 3)) {
+        // A persistent identity can survive a driver restart. The encoder
+        // session initializes again on this device before it can send frames.
+        const auto adapter = resolve_adapter({}, config.required_capture_adapter_pnp_id);
+        if (adapter) {
+          required_adapter_luid = adapter.luid;
+          verified_pnp_id = config.required_capture_adapter_pnp_id;
+        } else {
+          if (!config::video.adapter_pnp_id.empty() || adapter.status != adapter_resolution_status_e::unknown) {
+            return nullptr;
+          }
+          // SetupAPI can temporarily lose an inferred identity. Keep the exact
+          // validated LUID only while DXGI still finds the output on that GPU.
+          const auto owner = resolve_output_adapter(display_name);
+          if (!owner || !adapter_luid_equal(*owner.luid, *required_adapter_luid) ||
+              (!owner.pnp_id.empty() && !boost::iequals(owner.pnp_id, config.required_capture_adapter_pnp_id))) {
+            return nullptr;
+          }
+        }
+      } else if (hwdevice_type == mem_type_e::system && config.videoFormat != 3 && config.required_capture_adapter) {
+        // CPU encoding can use the current owner of the selected output.
+        required_adapter_luid = resolve_output_adapter(display_name).luid;
+      }
+      if (!required_adapter_luid) {
+        return nullptr;
+      }
     }
 
+    const auto confirm_native_adapter = [&](std::shared_ptr<display_t> display) {
+      if (display && !verified_pnp_id.empty() &&
+          display->capture_adapter_id() == adapter_id_t {required_adapter_luid->HighPart, required_adapter_luid->LowPart}) {
+        display->verified_capture_adapter_pnp_id = std::move(verified_pnp_id);
+      }
+      return display;
+    };
     const auto &capture_mode = config::video.capture;
     const bool user_requested_ddx = capture_mode == "ddx";
     const bool default_to_wgc = dxgi::should_use_wgc_default();
@@ -1621,7 +1698,7 @@ namespace platf {
         if (frame_push_display->init(config, display_name, required_adapter_luid) == 0) {
           frame_push_selection = frame_push::policy::select(true, true, true, true, true);
           BOOST_LOG(info) << "capture=idd-push initialized the live frame-push session.";
-          return frame_push_display;
+          return confirm_native_adapter(std::move(frame_push_display));
         }
       }
 #else
@@ -1641,25 +1718,25 @@ namespace platf {
       if (prefer_wgc_backend) {
         auto disp = dxgi::display_wgc_ipc_vram_t::create(config, display_name, required_adapter_luid);
         if (disp || wgc_requested || frame_push_wgc_fallback) {
-          return disp;
+          return confirm_native_adapter(std::move(disp));
         }
       }
 
       auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
       if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+        return confirm_native_adapter(std::move(disp));
       }
     } else if (hwdevice_type == mem_type_e::system) {
       if (prefer_wgc_backend) {
         auto disp = dxgi::display_wgc_ipc_ram_t::create(config, display_name, required_adapter_luid);
         if (disp || wgc_requested || frame_push_wgc_fallback) {
-          return disp;
+          return confirm_native_adapter(std::move(disp));
         }
       }
 
       auto disp = std::make_shared<dxgi::display_ddup_ram_t>();
       if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+        return confirm_native_adapter(std::move(disp));
       }
     }
 

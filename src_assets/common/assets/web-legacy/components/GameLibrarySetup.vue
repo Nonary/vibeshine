@@ -25,6 +25,7 @@ interface LibraryOptions {
   recent_games?: number;
   recent_max_age_days?: number;
   include_tools?: boolean;
+  match_shortcut_artwork?: boolean;
   include_steam?: boolean;
 }
 const options = reactive<Record<string, LibraryOptions>>({});
@@ -119,7 +120,12 @@ async function load() {
               recent_max_age_days: Number(settings[id + '_recent_max_age_days'] ?? 30),
             }
           : { include_steam: flag(settings.lutris_include_steam, false) }),
-        ...(id === 'steam' ? { include_tools: flag(settings.steam_include_tools, false) } : {}),
+        ...(id === 'steam'
+          ? {
+              include_tools: flag(settings.steam_include_tools, false),
+              match_shortcut_artwork: flag(settings.steam_match_shortcut_artwork, true),
+            }
+          : {}),
       };
     }
     configured.value = selectedLibraries.value.length > 0;
@@ -291,6 +297,10 @@ watch(
               type="checkbox"
             />
             Remove uninstalled games from automatic sync</label
+          >
+          <label v-if="library.id === 'steam'"
+            ><input v-model="libraryOptions('steam').match_shortcut_artwork" type="checkbox" />
+            Find missing non-Steam box art by name using GameDB and IGDB</label
           >
           <label v-if="library.id === 'steam'"
             ><input v-model="libraryOptions('steam').include_tools" type="checkbox" /> Include Steam

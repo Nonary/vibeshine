@@ -43,10 +43,8 @@ namespace platf::steam::artwork {
     bool reused = false;
   };
 
-  // The official Steam CDN is intentionally the only production source for a
-  // missing/half-resolution portrait. A result seam keeps network
-  // behavior deterministic in component tests and leaves room for another
-  // provider to be added later without exposing arbitrary URLs to callers.
+  // Store games use the Steam CDN. Shortcuts can use GameDB/IGDB when no
+  // local portrait exists. Only fixed origins are used in production.
   enum class remote_fetch_status { success, not_found, failed };
   struct remote_fetch_result_t {
     remote_fetch_status status = remote_fetch_status::failed;
@@ -85,6 +83,6 @@ namespace platf::steam::artwork {
   // artwork_client_path. The source artwork_format is intentionally retained
   // for diagnostics and UI metadata.
   void prepare(std::vector<game_t> &games, const std::filesystem::path &appdata,
-               remote_fetcher_t fetcher = {});
+               remote_fetcher_t fetcher = {}, bool match_shortcut_artwork = true);
 
 }  // namespace platf::steam::artwork

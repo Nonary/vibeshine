@@ -13,6 +13,11 @@ namespace managed_app_focus {
 var result={windows:[],focused:false};
 var active=workspace.activeWindow;
 result.foreground_pid=active && active.normalWindow && !active.minimized ? Number(active.pid) : 0;
+if (result.foreground_pid && !active.skipTaskbar && !active.hidden && !workspace.showingDesktop) {
+  result.foreground_output=active.output ? String(active.output.name) : "";
+  result.single_output=!!workspace.screens && workspace.screens.length===1;
+  result.foreground_fullscreen=!!active.fullScreen;
+}
 var windows=workspace.windowList();
 // Prefer a fullscreen game over its launcher/dialog, without matching titles.
 windows.sort(function(a,b) { return Number(b.fullScreen)-Number(a.fullScreen); });

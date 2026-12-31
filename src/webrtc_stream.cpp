@@ -50,6 +50,7 @@
 #endif
 
 // local includes
+#include "app_display_policy.h"
 #include "audio.h"
 #include "config.h"
 #include "crypto.h"
@@ -75,6 +76,7 @@
 #include "webrtc_stream.h"
 
 #ifdef _WIN32
+  #include "display_device.h"
   #include "remote_display_topology.h"
   #include "src/platform/common.h"
   #include "src/platform/windows/display_helper_integration.h"
@@ -135,7 +137,6 @@ namespace webrtc_stream {
     constexpr int kDefaultFps = 60;
     constexpr int kDefaultAudioChannels = 2;
     constexpr int kDefaultAudioPacketMs = 10;
-    constexpr std::size_t kEncodedPrefixLogLimit = 5;
     constexpr auto kKeyframeRequestInterval = std::chrono::milliseconds {100};
     constexpr auto kVideoPacingSlackLatency = std::chrono::milliseconds {0};
     constexpr auto kVideoPacingSlackBalanced = std::chrono::milliseconds {2};
@@ -144,6 +145,8 @@ namespace webrtc_stream {
     constexpr auto kVideoPacingSlackMax = std::chrono::milliseconds {10};
     constexpr auto kVideoMaxFrameAgeMin = std::chrono::milliseconds {5};
     constexpr auto kVideoMaxFrameAgeMax = std::chrono::milliseconds {100};
+#ifdef SUNSHINE_ENABLE_WEBRTC  // only the WebRTC transport uses these
+    constexpr std::size_t kEncodedPrefixLogLimit = 5;
     constexpr auto kAudioMaxFrameAge = std::chrono::milliseconds {kDefaultAudioPacketMs * kMaxAudioFrames};
     constexpr auto kWebrtcStartupKeyframeHold = std::chrono::milliseconds {3000};
     constexpr auto kWebrtcStartupKeyframeDeadline = std::chrono::milliseconds {8000};
@@ -158,6 +161,7 @@ namespace webrtc_stream {
     constexpr std::size_t kVideoInflightFramesMin = 2;
     constexpr std::size_t kVideoInflightFramesMax = 6;
     constexpr std::size_t kVideoInflightKeyframeExtra = 2;
+#endif
 
     struct SharedEncodedPayloadReleaseContext {
       std::shared_ptr<std::vector<std::uint8_t>> payload;
@@ -196,10 +200,77 @@ namespace webrtc_stream {
     };
 
 #ifdef _WIN32
+    platf::adapter_resolution_t select_virtual_capture_adapter(
+      const std::string &device_id,
+      const platf::adapter_resolution_t &preferred,
+      std::chrono::steady_clock::time_point deadline
+    ) {
+      if (device_id.empty()) {
+        return preferred;
+      }
+
+      // The driver can accept a render preference before DXGI moves the output.
+      // Give that handoff a short window before Automatic uses the current owner.
+      constexpr auto poll_interval = std::chrono::milliseconds(50);
+      constexpr int max_polls = 11;
+      const auto shutdown = mail::process_shutdown_event();
+      const auto lookup_owner = [&] {
+        return platf::resolve_output_adapter(display_device::map_output_name(device_id));
+      };
+      platf::adapter_resolution_t owner;
+      for (int poll = 0; poll < max_polls; ++poll) {
+        // A missing sample is not a handoff. Keep any positive evidence
+        // provisional until the caller rechecks the exact publication.
+        if (auto sample = lookup_owner()) {
+          if (platf::adapter_luid_equal(*sample.luid, *preferred.luid)) {
+            return sample.pnp_id.empty() ? preferred : sample;
+          }
+          owner = std::move(sample);
+        }
+        if (poll + 1 == max_polls) {
+          break;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) {
+          break;
+        }
+        const auto wait = std::min(poll_interval, remaining);
+        if (shutdown) {
+          if (shutdown->view(wait)) {
+            break;
+          }
+        } else {
+          std::this_thread::sleep_for(wait);
+        }
+      }
+
+      if (config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty()) {
+        // The last nonpreferred sample is provisional. Take a fresh
+        // observation before publishing a lease or consulting the cache.
+        if (shutdown && shutdown->peek()) {
+          return preferred;
+        }
+        if (std::chrono::steady_clock::now() < deadline) {
+          if (auto sample = lookup_owner()) {
+            owner = std::move(sample);
+          }
+        }
+        if (owner) {
+          BOOST_LOG(info) << "WebRTC: validating the virtual output's current capture adapter.";
+        }
+        // Empty means unconfirmed. The caller still has to materialize
+        // the exact output even when APPLY used the entire wait budget.
+        return owner;
+      }
+      return preferred;
+    }
+
     void prepare_virtual_display_for_webrtc_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
-      std::optional<config::runtime_output_override_lease_t> &output_override_lease
+      std::optional<config::runtime_output_override_lease_t> &output_override_lease,
+      platf::adapter_resolution_t &preferred_virtual_adapter
     ) {
       if (!session) {
         return;
@@ -214,14 +285,18 @@ namespace webrtc_stream {
       };
 
       std::optional<std::string> app_output_override;
+      auto target_override = proc::display_policy::app_override_e::inherit;
       if (session->output_name_override) {
         app_output_override = boost::algorithm::trim_copy(*session->output_name_override);
       }
 
       if (app_output_override && !app_output_override->empty() && VDISPLAY::is_virtual_display_selection(*app_output_override)) {
         session->virtual_display = true;
+        target_override = proc::display_policy::app_override_e::virtual_display;
         app_output_override.reset();
         session->output_name_override.reset();
+      } else if (app_output_override) {
+        target_override = proc::display_policy::app_override_e::physical;
       }
       session->virtual_display_recreated_on_demand = false;
       session->virtual_display_needs_resume_apply = false;
@@ -233,8 +308,9 @@ namespace webrtc_stream {
           *session->virtual_display_mode_override != config::video_t::virtual_display_mode_e::disabled;
       }
       const bool metadata_requests_virtual = session->app_metadata && session->app_metadata->virtual_screen;
-      bool request_virtual_display =
-        session->virtual_display || config_requests_virtual || metadata_requests_virtual;
+      bool request_virtual_display = proc::display_policy::resolve_virtual_display_request(
+        session->virtual_display || config_requests_virtual || metadata_requests_virtual, target_override
+      ) || session->client_requests_virtual_display;
       const auto requested_virtual_display_mode =
         session->virtual_display_mode_override.value_or(config::video.virtual_display_mode);
       const bool shared_virtual_display_mode =
@@ -565,6 +641,11 @@ namespace webrtc_stream {
         );
 
       if (display_info) {
+        // Use the same render preference as the driver request during startup.
+        preferred_virtual_adapter = platf::resolve_preferred_render_adapter(
+          config::video.adapter_name,
+          config::video.adapter_pnp_id
+        );
         session->virtual_display = true;
         session->virtual_display_failed = false;
         if (display_info->device_id && !display_info->device_id->empty()) {
@@ -656,9 +737,11 @@ namespace webrtc_stream {
             recovery_session->virtual_display_hdr_enabled = result.hdr_enabled;
             if (recovery_session->virtual_display) {
               constexpr int kMaxApplyAttempts = 5;
+              const auto preparation = proc::display_policy::effective_preparation(config::video.dd.configuration_option, *recovery_session);
+              const bool configure_display = preparation != config::video_t::dd_t::config_option_e::disabled;
               bool applied = false;
 
-              for (int attempt = 1; attempt <= kMaxApplyAttempts; ++attempt) {
+              for (int attempt = 1; configure_display && attempt <= kMaxApplyAttempts; ++attempt) {
                 if (cancelled()) {
                   return {};
                 }
@@ -705,13 +788,16 @@ namespace webrtc_stream {
               }
 
               if (!cancelled() && mail::man) {
+                if (recovery_output_override_lease) {
+                  config::request_runtime_output_recovery(*recovery_output_override_lease);
+                }
                 mail::man->event<int>(mail::switch_display)->raise(-1);
               }
               if (cancelled()) {
                 return {};
               }
               BOOST_LOG(info) << "Virtual display recovery: requested WebRTC capture reinit to pick up recreated display"
-                              << (applied ? "." : " (apply did not succeed).");
+                              << (!configure_display || applied ? "." : " (apply did not succeed).");
             }
             std::function<void()> rollback_output_override;
             if (recovery_output_override_lease) {
@@ -876,9 +962,7 @@ namespace webrtc_stream {
       std::atomic_bool active {false};
       std::atomic_size_t pending_session_creations {0};
       std::atomic_bool teardown_in_progress {false};
-#if defined(_WIN32) || defined(__linux__)
       std::optional<config::runtime_output_override_lease_t> output_override_lease;
-#endif
       std::shared_ptr<safe::mail_raw_t> mail;
       std::shared_ptr<rtsp_stream::launch_session_t> launch_session;
       std::shared_ptr<void> normal_display_capture;
@@ -3105,15 +3189,13 @@ namespace webrtc_stream {
       }
 
       // Resolve display preparation after client and application fields.
-      const auto display_preparation = proc::display_policy::resolve_preparation(
-        config::video.dd.configuration_option,
-        launch_session->dd_config_option_override,
-        options.client_uuid ? proc::display_policy::preparation_override(nvhttp::get_client_config_overrides(*options.client_uuid)) : std::nullopt,
-        false,
-        proc::display_policy::virtual_display_override(*launch_session).value_or(false)
-      );
-      launch_session->dd_config_option_override = display_preparation.option;
-      launch_session->virtual_display_preparation_override = display_preparation.virtual_override;
+      if (options.client_uuid) {
+        nvhttp::apply_client_display_routing(*launch_session, *options.client_uuid);
+        if (const auto option = proc::display_policy::preparation_override(nvhttp::get_client_config_overrides(*options.client_uuid))) {
+          launch_session->dd_config_option_override = option;
+        }
+      }
+      launch_session->explicit_virtual_display_override = proc::display_policy::has_virtual_display_override(*launch_session);
 
       auto key = crypto::rand(16);
       launch_session->gcm_key.assign(key.begin(), key.end());
@@ -3388,11 +3470,21 @@ namespace webrtc_stream {
       }
 #endif
 
-#if defined(_WIN32) || defined(__linux__)
       std::optional<config::runtime_output_override_lease_t> pending_output_override_lease;
       auto output_override_guard = util::fail_guard([&]() {
         if (pending_output_override_lease) {
           (void) config::clear_runtime_output_name_override_if_lease(*pending_output_override_lease);
+        }
+      });
+#ifdef _WIN32
+      platf::adapter_resolution_t preferred_virtual_adapter;
+      std::optional<platf::adapter_id_t> required_capture_adapter;
+      std::string required_capture_adapter_pnp_id;
+      bool deferred_virtual_capture = false;
+      std::optional<video::encoder_probe_adapter_hint_lease_t> pending_adapter_hint;
+      auto pending_adapter_hint_guard = util::fail_guard([&] {
+        if (pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
         }
       });
 #endif
@@ -3436,8 +3528,12 @@ namespace webrtc_stream {
         prepare_virtual_display_for_webrtc_session(
           launch_session,
           allow_display_changes,
-          pending_output_override_lease
+          pending_output_override_lease,
+          preferred_virtual_adapter
         );
+        // Display APPLY and any codec-driven owner rechecks share one deadline.
+        const auto display_startup_deadline = std::chrono::steady_clock::now() +
+                                            display_helper_integration::kStreamStartApplyVerificationTimeout;
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
         }
@@ -3459,7 +3555,8 @@ namespace webrtc_stream {
           if (!request) {
             BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
           } else if (!display_helper_integration::apply(
-                       *request, nullptr, {}, display_helper_integration::ApplyRetryPolicy::StreamStart)) {
+                       *request, nullptr, {}, display_helper_integration::ApplyRetryPolicy::StreamStart,
+                       display_startup_deadline)) {
             BOOST_LOG(warning) << "Display helper: display setup did not complete; continuing WebRTC stream startup with the existing display.";
           }
         }
@@ -3494,7 +3591,131 @@ namespace webrtc_stream {
 #endif
 
 #ifdef _WIN32
-        if (!video::has_successful_encoder_probe()) {
+        const bool automatic_adapter = config::video.adapter_name.empty() && config::video.adapter_pnp_id.empty();
+        // Migration cannot enable a codec explicitly disabled by host policy.
+        if (options.codec == "av1"sv && config::video.av1_mode == 1) {
+          return std::string {"AV1 is disabled by host configuration."};
+        }
+        if (options.codec == "hevc"sv && config::video.hevc_mode == 1) {
+          return std::string {"HEVC is disabled by host configuration."};
+        }
+        deferred_virtual_capture = automatic_adapter && pending_output_override_lease &&
+                                   config::runtime_output_override_is_deferred(*pending_output_override_lease);
+        const auto select_capture_adapter = [&](const platf::adapter_resolution_t &adapter) {
+          required_capture_adapter = platf::adapter_id_t {adapter.luid->HighPart, adapter.luid->LowPart};
+          required_capture_adapter_pnp_id = config::video.adapter_pnp_id.empty() ?
+                                              adapter.pnp_id :
+                                              config::video.adapter_pnp_id;
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(adapter.luid, automatic_adapter);
+          if (!launch_session->virtual_display_device_id.empty()) {
+            (void) video::mark_pending_virtual_display_adapter_hint_ready_for_verification(*pending_adapter_hint);
+          }
+        };
+        const auto &device_id = launch_session->virtual_display_device_id;
+        const auto publication_is_current = [&] {
+          const auto publication = config::runtime_output_publication();
+          return publication && publication->device_id == device_id &&
+                 (!pending_output_override_lease || publication->lease == *pending_output_override_lease);
+        };
+        const auto selection_is_current = [&] {
+          const auto shutdown = mail::process_shutdown_event();
+          return (!shutdown || !shutdown->peek()) &&
+                 (!automatic_adapter || deferred_virtual_capture || device_id.empty() || publication_is_current());
+        };
+        const auto published_name = [&]() -> std::optional<std::string> {
+          if (auto exact = display_device::active_display_name_for_device_id(device_id); exact && !exact->empty()) {
+            return exact;
+          }
+          // The ordinary mapping also accepts friendly names. If CCD is
+          // inconclusive, corroborate the exact UUID through reverse membership.
+          auto mapped = display_device::map_output_name(device_id);
+          if (!mapped.empty() && display_device::output_is_active(mapped)) {
+            if (const auto source = display_device::active_display_source_for_display_name(mapped)) {
+              for (const auto &member : source->device_ids) {
+                if (boost::iequals(member, device_id)) {
+                  return mapped;
+                }
+              }
+            }
+          }
+          return std::nullopt;
+        };
+        std::string materialized_probe_output;
+        if (preferred_virtual_adapter && !deferred_virtual_capture) {
+          auto selected = select_virtual_capture_adapter(device_id, preferred_virtual_adapter, display_startup_deadline);
+          const bool unconfirmed = !selected;
+          if (unconfirmed) {
+            selected = preferred_virtual_adapter;
+          }
+          // Materialize a provisional fallback against the exact published
+          // virtual output before committing the lookup key and capture demand.
+          if (automatic_adapter && !device_id.empty() &&
+              (unconfirmed || !platf::adapter_luid_equal(*selected.luid, *preferred_virtual_adapter.luid)) &&
+              config::runtime_output_name_override() == device_id) {
+            const auto shutdown = mail::process_shutdown_event();
+            const auto provisional = selected;
+            for (int attempt = 0; ; ++attempt) {
+              // Materialization replaces the ordinary probe lookup. It
+              // must still sample the current owner when APPLY has spent
+              // the wait budget. Retry a missing response once immediately.
+              if (shutdown && shutdown->peek()) {
+                break;
+              }
+              if (attempt > 1) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  display_startup_deadline - std::chrono::steady_clock::now());
+                const auto wait = std::min(std::chrono::milliseconds {50}, remaining);
+                if (wait <= std::chrono::milliseconds::zero() || (shutdown && shutdown->view(wait))) {
+                  break;
+                }
+                if (!shutdown) {
+                  std::this_thread::sleep_for(wait);
+                }
+              }
+              // Do not make the provisional fallback authoritative if
+              // both inventories remain inconclusive. In that case keep
+              // the requested renderer as the probe expectation.
+              if (!attempt) {
+                selected = preferred_virtual_adapter;
+              }
+              // Re-read the whole mapping after a transient CCD or DXGI
+              // failure. Never pair a previous owner with a reassigned name.
+              auto output = published_name();
+              if (!output) {
+                continue;
+              }
+              auto owner = platf::resolve_output_adapter(*output);
+              if (!owner || published_name() != output) {
+                continue;
+              }
+              if (owner.pnp_id.empty()) {
+                if (platf::adapter_luid_equal(*owner.luid, *provisional.luid)) {
+                  owner.pnp_id = provisional.pnp_id;
+                } else if (platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid)) {
+                  owner.pnp_id = preferred_virtual_adapter.pnp_id;
+                }
+              }
+              selected = std::move(owner);
+              materialized_probe_output = std::move(*output);
+              break;
+            }
+            if (!selection_is_current()) {
+              return std::string {"The virtual display changed during encoder selection."};
+            }
+          }
+          if (!selection_is_current()) {
+            return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+          }
+          select_capture_adapter(selected);
+        }
+        bool encoder_probe_failed = false;
+        const auto validate_selected_adapter = [&](const std::string &probe_output = {}) -> std::optional<std::string> {
+          encoder_probe_failed = false;
+          if (video::has_successful_encoder_probe()) {
+            BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
+            return validate_requested_video_capabilities(options);
+          }
+
           VDISPLAY::ensure_display_result ensure_result {};
           auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
             VDISPLAY::cleanup_ensure_display(ensure_result);
@@ -3508,12 +3729,110 @@ namespace webrtc_stream {
             }
           }
 
-          const bool probe_failed = video::probe_encoders();
-          if (probe_failed) {
+          const auto probe_result = probe_output.empty() ? video::probe_encoders() :
+                                      video::probe_encoders_on_adapter(probe_output, *required_capture_adapter);
+          if (probe_result) {
+            encoder_probe_failed = true;
             return std::string {"Failed to initialize a video encoder on the selected adapter."};
           }
-        } else {
-          BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
+          return validate_requested_video_capabilities(options);
+        };
+        auto capability_error = validate_selected_adapter(materialized_probe_output);
+        if (!selection_is_current()) {
+          return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+        }
+        const auto hdr_policy = config::video.dd.hdr_request_override;
+        const bool hdr_requested = hdr_policy == config::video_t::dd_t::hdr_request_override_e::force_on ||
+          (hdr_policy != config::video_t::dd_t::hdr_request_override_e::force_off && options.hdr.value_or(false));
+        const bool hdr_allowed = (options.codec == "hevc"sv && config::video.hevc_mode != 2) ||
+                                 (options.codec == "av1"sv && config::video.av1_mode != 2);
+        // Automatic codec probing on the software encoder is H.264 only.
+        // Explicitly enabled software codecs still need normal validation.
+        const bool automatic_software_codec = config::video.encoder == "software" &&
+          ((options.codec == "av1"sv && config::video.av1_mode == 0) ||
+           (options.codec == "hevc"sv && config::video.hevc_mode == 0));
+        if (capability_error && !automatic_software_codec && (!hdr_requested || hdr_allowed) &&
+            automatic_adapter && pending_adapter_hint &&
+            !device_id.empty()) {
+          const auto shutdown = mail::process_shutdown_event();
+          constexpr auto recheck_interval = std::chrono::milliseconds(50);
+          const bool wait_for_codec_owner = options.codec == "av1"sv || options.codec == "hevc"sv ||
+                                            !config::video.encoder.empty();
+          for (int recheck = 0; capability_error; ++recheck) {
+            if (shutdown && shutdown->peek()) {
+              break;
+            }
+            // An encoder initialization failure can reflect a transient owner
+            // even after APPLY or the last wait uses the entire budget. Give
+            // it one final exact-output observation without another wait.
+            const auto now = std::chrono::steady_clock::now();
+            const bool at_deadline = now >= display_startup_deadline;
+            // A positive sub-millisecond remainder permits an immediate
+            // capability check even though it cannot fund another wait.
+            const bool last_observation = display_startup_deadline - now < std::chrono::milliseconds(1);
+            const bool final_observation = at_deadline || last_observation;
+            if (!selection_is_current() ||
+                (at_deadline && (!encoder_probe_failed || !publication_is_current()))) {
+              break;
+            }
+            const auto output = final_observation ? published_name().value_or(std::string {}) :
+                                                    display_device::map_output_name(device_id);
+            bool preferred_confirmed = false;
+            if (!output.empty() && display_device::output_is_active(output)) {
+              const auto owner = platf::resolve_output_adapter(output);
+              if (!selection_is_current()) {
+                break;
+              }
+              if (published_name() == output) {
+                preferred_confirmed = owner && preferred_virtual_adapter &&
+                                      platf::adapter_luid_equal(*owner.luid, *preferred_virtual_adapter.luid);
+                if (owner && *required_capture_adapter != platf::adapter_id_t {owner.luid->HighPart, owner.luid->LowPart}) {
+                  select_capture_adapter(owner);
+                  capability_error = validate_selected_adapter(final_observation ? output : std::string {});
+                  if (!selection_is_current() || published_name() != output) {
+                    return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+                  }
+                }
+              }
+            }
+            // A different owner can be visible while the render preference is
+            // taking effect. Require a fresh owner observation even if WGC
+            // has previously captured this output on the preferred adapter.
+            // The preferred renderer can lack the requested codec or encoder.
+            if (!capability_error || last_observation || !preferred_virtual_adapter ||
+                (!wait_for_codec_owner && (preferred_confirmed || recheck == 3))) {
+              break;
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+              display_startup_deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero()) {
+              continue;
+            }
+            const auto wait = std::min(recheck_interval, remaining);
+            if (shutdown) {
+              if (shutdown->view(wait)) {
+                break;
+              }
+            } else {
+              std::this_thread::sleep_for(wait);
+            }
+          }
+        }
+        if (!selection_is_current()) {
+          return std::string {"The virtual display changed or startup was cancelled during encoder selection."};
+        }
+        if (capability_error) {
+          return capability_error;
+        }
+        if (deferred_virtual_capture) {
+          // The probe above used the effective physical output. Keep shared
+          // admission paused until capture validates the deferred virtual one.
+          pending_adapter_hint = video::set_pending_virtual_display_adapter_hint(std::nullopt, true);
+        }
+        // Configured adapters have a live resolver for active cache lookups.
+        if (!automatic_adapter && pending_adapter_hint) {
+          (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+          pending_adapter_hint.reset();
         }
 #else
         if (video::probe_encoders()) {
@@ -3522,15 +3841,27 @@ namespace webrtc_stream {
 #endif
       }
 
-      if (const auto capability_error = validate_requested_video_capabilities(options)) {
-        return capability_error;
+#ifdef _WIN32
+      if (rtsp_active)
+#endif
+      {
+        if (const auto capability_error = validate_requested_video_capabilities(options)) {
+          return capability_error;
+        }
       }
 
       // Capability probing can change the active HEVC/AV1 modes. Rebuild the
       // request afterward so the capture, session state, and cache key all
       // reflect the verified adapter rather than the pre-probe configuration.
       video_config = build_video_config(options, prefer_10bit_sdr);
+#ifdef _WIN32
+      video_config.required_capture_adapter = required_capture_adapter;
+      video_config.required_capture_adapter_pnp_id = std::move(required_capture_adapter_pnp_id);
+      video_config.capture_adapter_hint_lease = pending_adapter_hint;
+      video_config.deferred_virtual_capture = deferred_virtual_capture;
+#endif
       apply_rtsp_video_overrides(video_config, rtsp_config);
+      video_config.capture_qualification = launch_session->capture_qualification;
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
@@ -3582,12 +3913,10 @@ namespace webrtc_stream {
         webrtc_capture.app_id = effective_app_id > 0 ? std::optional<int> {effective_app_id} : std::nullopt;
         webrtc_capture.config_key = desired_key;
         webrtc_capture.published_bitrate_kbps.reset();
-#if defined(_WIN32) || defined(__linux__)
         if (pending_output_override_lease) {
           webrtc_capture.output_override_lease = pending_output_override_lease;
         }
         output_override_guard.disable();
-#endif
 #ifdef __linux__
         linux_private_display_guard.disable();
 #endif
@@ -3600,7 +3929,21 @@ namespace webrtc_stream {
 #endif
         webrtc_capture.active.store(true, std::memory_order_release);
 
-        webrtc_capture.video_thread = std::thread([mail, video_config]() mutable {
+        webrtc_capture.video_thread = std::thread([
+          mail,
+          video_config
+#ifdef _WIN32
+          , pending_adapter_hint
+#endif
+        ]() mutable {
+#ifdef _WIN32
+          // Clear the verified lookup identity when this video worker exits.
+          auto adapter_hint_guard = util::fail_guard([&] {
+            if (pending_adapter_hint) {
+              (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
+            }
+          });
+#endif
           video::capture(mail, video_config, nullptr);
         });
         webrtc_capture.audio_thread = std::thread([mail, audio_config]() mutable {
@@ -3615,6 +3958,9 @@ namespace webrtc_stream {
         launch_session->virtual_display_guid_bytes
       );
       webrtc_capture.pending_session_creations.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+      pending_adapter_hint_guard.disable();
+#endif
       return std::nullopt;
     }
 
@@ -3742,12 +4088,14 @@ namespace webrtc_stream {
             BOOST_LOG(debug) << "WebRTC: stopped idle capture and is checking for final shared platform teardown.";
           }
 #ifdef _WIN32
-          const bool keep_rtss_running =
-            rtsp_owns_runtime || proc::proc.current_app_id() > 0;
-          platf::frame_limiter_streaming_stop(
-            platf::frame_limiter_owner::webrtc,
-            keep_rtss_running
-          );
+          if (proc::proc.current_app_id() > 0) {
+            platf::frame_limiter_streaming_suspend(platf::frame_limiter_owner::webrtc);
+          } else {
+            platf::frame_limiter_streaming_stop(
+              platf::frame_limiter_owner::webrtc,
+              rtsp_owns_runtime
+            );
+          }
 #elif defined(__linux__)
           platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::webrtc);
 #endif
@@ -3771,9 +4119,7 @@ namespace webrtc_stream {
         webrtc_capture.launch_session.reset();
         if (finalized_shared_runtime) {
           // The centralized finalizer invalidates any output override lease.
-#if defined(_WIN32) || defined(__linux__)
           webrtc_capture.output_override_lease.reset();
-#endif
         }
         webrtc_capture.teardown_in_progress.store(false, std::memory_order_release);
         teardown_flag_owned = false;

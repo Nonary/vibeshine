@@ -49,6 +49,9 @@ namespace platf::foreground_app {
     std::string source;
   };
 
+  // nullopt delegates a non-Desktop launch to the regular activity observer.
+  std::optional<state_t> desktop_rtx_snapshot(const std::optional<RECT> &capture_rect, bool always);
+
   state_t snapshot(
     const std::optional<RECT> &capture_rect = std::nullopt,
     DWORD game_hint_pid = 0,

@@ -25,7 +25,7 @@ function addCmd() {
   const template = {
     do: '',
     undo: '',
-    ...(platform.value === 'windows' ? { elevated: false } : {}),
+    ...(platform.value === 'windows' || platform.value === 'linux' ? { elevated: false } : {}),
   };
   if (!config.value) return;
   const current = Array.isArray(config.value.global_prep_cmd) ? config.value.global_prep_cmd : [];
@@ -48,6 +48,13 @@ function removeCmd(index: number) {
 
 <template>
   <div id="general" class="config-page">
+    <ConfigFieldRenderer
+      v-if="platform === 'macos'"
+      v-model="config.lid_close_ends_streams"
+      setting-key="lid_close_ends_streams"
+      class="mb-3"
+    />
+
     <ConfigFieldRenderer v-model="config.locale" setting-key="locale" class="mb-6" />
 
     <ConfigFieldRenderer
@@ -86,7 +93,7 @@ function removeCmd(index: number) {
             </div>
             <div class="flex items-center gap-2">
               <Checkbox
-                v-if="platform === 'windows'"
+                v-if="platform === 'windows' || platform === 'linux'"
                 :id="`global_prep_cmd_elevated_${index}`"
                 v-model="command.elevated"
                 :label="$t('_common.elevated')"

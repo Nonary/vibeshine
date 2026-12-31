@@ -185,6 +185,10 @@ namespace display_helper_integration {
   // stream APPLY/REVERT and deliberately never creates or restores snapshots.
   bool apply_remote_composed_topology(const DisplayTopologyDefinition &topology);
 
+  // Apply and read back HDR on one already-active Remote Monitor target.
+  // A false return means the requested state was not verified.
+  bool apply_remote_monitor_hdr_state(const std::string &device_id, bool enabled, bool allow_mutation);
+
 #ifdef _WIN32
   enum class ApplyVerificationStatus {
     Verified,
@@ -204,6 +208,12 @@ namespace display_helper_integration {
   ApplyVerificationStatus wait_for_apply_verification(
     const ApplyVerificationTicket &ticket,
     std::chrono::milliseconds timeout);
+
+  // Milliseconds left in the bounded stream-start budget of the most recent
+  // APPLY, clamped at zero, or nullopt when that APPLY was not a bounded stream
+  // start. Capture start uses it to keep its own settling waits inside the
+  // client's first-video deadline; unbounded applies keep their full waits.
+  std::optional<std::chrono::milliseconds> remaining_stream_start_budget();
 
 #endif
 

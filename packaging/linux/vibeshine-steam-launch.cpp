@@ -313,7 +313,7 @@ namespace {
   // Start the client in its own transient user unit. Launching it from this
   // process would place it in the game's unit, and systemd kills that whole
   // control group the moment the game exits, taking Steam down with it.
-  bool start_steam_client() {
+  bool start_steam_client(std::string_view initial_command = "-silent") {
     const std::string unit = "vibeshine-steam-client-" + std::to_string(::time(nullptr));
     std::vector<std::string> arguments = {
       "systemd-run", "--user", "--quiet", "--collect",
@@ -329,7 +329,7 @@ namespace {
       }
     }
     arguments.emplace_back("/usr/bin/steam");
-    arguments.emplace_back("-silent");
+    arguments.emplace_back(initial_command);
     std::vector<char *> argv;
     argv.reserve(arguments.size() + 1);
     for (auto &argument : arguments) {
@@ -605,16 +605,6 @@ namespace {
     return result;
   }
 
-  std::uint64_t current_boot_ticks() {
-    const long ticks_per_sec = sysconf(_SC_CLK_TCK);
-    if (ticks_per_sec <= 0) return 0;
-    timespec boot {};
-    if (clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return 0;
-    return static_cast<std::uint64_t>(boot.tv_sec) * static_cast<std::uint64_t>(ticks_per_sec) +
-           static_cast<std::uint64_t>(boot.tv_nsec) *
-             static_cast<std::uint64_t>(ticks_per_sec) / 1000000000ULL;
-  }
-
   int lock_big_picture_state(const char *path) {
     const int state = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (state < 0) return -1;
@@ -627,6 +617,20 @@ namespace {
       return -1;
     }
     return state;
+  }
+
+  int big_picture_ui(std::string_view uri) {
+    if (!install_clean_environment()) return 126;
+    if (uri == "steam://close/bigpicture") {
+      // The client may exit during teardown. Leave its UI without starting it.
+      execl("/usr/bin/steam", "/usr/bin/steam", "-ifrunning", uri.data(), nullptr);
+    } else if (!steam_client_running(steam_state_directory())) {
+      // Keep a cold client outside the short-lived command's cgroup.
+      return start_steam_client("-gamepadui") ? 0 : 1;
+    } else {
+      execl("/usr/bin/steam", "/usr/bin/steam", uri.data(), nullptr);
+    }
+    return errno == ENOENT ? 127 : 126;
   }
 
   // Runs as the selected desktop user. The machine host cannot inspect or
@@ -671,7 +675,7 @@ namespace {
           }
         }
         if (close_games) {
-          const auto started_after_ticks = current_boot_ticks();
+          const auto started_after_ticks = platf::steam::lifecycle::current_boot_ticks();
           const auto baseline = big_picture_snapshot();
           if (!baseline) throw std::runtime_error("baseline unavailable");
           if (!started_after_ticks && !baseline->complete) {
@@ -742,10 +746,10 @@ namespace {
 
 int main(int argc, char **argv) {
   openlog("vibeshine-steam-launch", LOG_PID, LOG_USER);
-  if (argc == 3 && std::string_view(argv[1]) == "--big-picture" &&
-      (std::string_view(argv[2]) == "steam://open/bigpicture" ||
-       std::string_view(argv[2]) == "steam://close/bigpicture")) {
-    return big_picture(argv[2]);
+  if (argc == 3 && (std::string_view(argv[2]) == "steam://open/bigpicture" ||
+                    std::string_view(argv[2]) == "steam://close/bigpicture")) {
+    if (std::string_view(argv[1]) == "--big-picture-ui") return big_picture_ui(argv[2]);
+    if (std::string_view(argv[1]) == "--big-picture") return big_picture(argv[2]);
   }
   std::uint32_t app_id = 0;
   const auto policy = parse_policy(argc, argv, app_id);

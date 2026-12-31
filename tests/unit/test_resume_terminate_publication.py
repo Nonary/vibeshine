@@ -49,6 +49,10 @@ to_bool = function(config, "  bool to_bool(std::string &boolean) {")
 bool_f = function(config, "  void bool_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, bool &input) {")
 parse = between(config, "    bool app_resume_terminate = true;", '    generic_f(vars, "dd_configuration_option"')
 publication = between(config, "    g_app_resume_terminate.store(", "\n") + "\n"
+# The fixture injects failure before publication. Verify that the production
+# apply cannot run another fallible step (such as Linux HDR notification) after it.
+apply_body = between(config, apply_entry, "\n  }")
+assert apply_body.rstrip().endswith(publication.rstrip()), "publish only after apply_config side effects"
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
 hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
 

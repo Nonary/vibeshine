@@ -300,7 +300,7 @@ with tempfile.TemporaryDirectory(prefix="wake-recovery-backend-") as directory:
 
 def extract_backend_classifier(path):
     backend_source = (root / path).read_text()
-    signature = "std::optional<bool> classify_virtual_display_output(const std::string &output_identifier)"
+    signature = "std::optional<bool> classify_virtual_display_output("
     begin = backend_source.index(signature)
     brace = backend_source.index("{", begin)
     depth, end = 1, brace + 1
@@ -313,8 +313,10 @@ def extract_backend_classifier(path):
 sunshine_classifier = extract_backend_classifier("src/platform/windows/virtual_display_sunshine.cpp")
 sudovda_classifier = extract_backend_classifier("src/platform/windows/virtual_display_sudovda.cpp")
 classifier_program = r'''
+#include <algorithm>
 #include <cassert>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 namespace display_device {

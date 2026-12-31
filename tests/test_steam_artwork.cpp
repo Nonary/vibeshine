@@ -453,3 +453,115 @@ TEST(SteamArtwork, PreparedCoverSurvivesMissingSourceAndOfflineCdn) {
   EXPECT_EQ(games[0].artwork_client_path, cached);
   fs::remove_all(root);
 }
+
+namespace {
+  platf::steam::artwork::remote_fetch_result_t json_reply(std::string_view text) {
+    return {platf::steam::artwork::remote_fetch_status::success, {text.begin(), text.end()}};
+  }
+}
+
+TEST(SteamArtwork, FindsUniqueShortcutTitlesAndCachesByIdAndName) {
+  using namespace platf::steam::artwork;
+  const auto root = test_root();
+  std::vector<platf::steam::game_t> games(3);
+  games[0].app_id = 0xf1234567U;
+  games[0].name = " PORTAL_2 ";
+  games[1].app_id = 0xf1234568U;
+  games[1].name = "Portal";
+  games[2].app_id = 0xf1234569U;
+  games[2].name = "Port";
+  std::vector<std::string> requests;
+  const auto fetch = [&](const std::string &url) -> remote_fetch_result_t {
+    requests.push_back(url);
+    if (url == "https://raw.githubusercontent.com/LizardByte/GameDB/gh-pages/buckets/po.json") {
+      return json_reply(R"({"72":{"name":"Portal 2"},"73":{"name":"Portal"},"74":{"name":"PORTAL"}})");
+    }
+    if (url == "https://raw.githubusercontent.com/LizardByte/GameDB/gh-pages/games/72.json") {
+      return json_reply(R"({"name":"Portal 2","cover":{"url":"//images.igdb.com/igdb/image/upload/t_thumb/co1rs4.jpg"}})");
+    }
+    if (url == "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co1rs4.png") {
+      return {remote_fetch_status::success, full_portrait_png()};
+    }
+    ADD_FAILURE() << url;
+    return {};
+  };
+  prepare(games, root, fetch, false);
+  EXPECT_TRUE(requests.empty());
+  prepare(games, root, fetch);
+  ASSERT_EQ(requests.size(), 3U);  // One index for all titles, one unambiguous result.
+  const auto cached = cache_path(root, games[0].app_id);
+  EXPECT_EQ(games[0].artwork_client_path, cached);
+  EXPECT_EQ(png_size(cached), std::make_pair(600U, 900U));
+  EXPECT_TRUE(games[1].artwork_client_path.empty());
+  EXPECT_TRUE(games[2].artwork_client_path.empty());
+  prepare(games, root, fetch);
+  prepare(games, root, fetch, false);
+  EXPECT_EQ(requests.size(), 3U);
+  EXPECT_EQ(games[0].artwork_client_path, cached);
+  games[0].name = "Portal 3";
+  prepare(games, root, fetch);
+  EXPECT_EQ(requests.size(), 4U);
+  EXPECT_TRUE(games[0].artwork_client_path.empty());
+  fs::remove_all(root);
+}
+
+TEST(SteamArtwork, LocalShortcutGridWinsAtAnyResolutionAndIndependentlyOfNameMatching) {
+  using namespace platf::steam::artwork;
+  const auto root = test_root();
+  fs::create_directories(root);
+  std::vector<platf::steam::game_t> games(1);
+  auto &game = games.front();
+  game.app_id = 0xf1234567U;
+  game.name = "Portal 2";
+  game.artwork_path = root / "4045620583p.png";
+  std::ofstream(game.artwork_path, std::ios::binary).write(reinterpret_cast<const char *>(one_pixel_png), sizeof(one_pixel_png));
+  for (const bool enabled : {false, true}) {
+    prepare(games, root, [](const std::string &url) -> remote_fetch_result_t {
+      ADD_FAILURE() << url;
+      return {};
+    }, enabled);
+    EXPECT_EQ(png_size(game.artwork_client_path), std::make_pair(1U, 1U));
+  }
+  fs::remove_all(root);
+}
+
+TEST(SteamArtwork, RejectsMismatchedRecordsExternalUrlsAndInvalidImages) {
+  using namespace platf::steam::artwork;
+  const auto root = test_root();
+  std::vector<platf::steam::game_t> games(1);
+  games[0].name = "Portal";
+  games[0].app_id = 0x80000001U;
+  for (auto record : {
+         R"({"name":"Wrong","cover":{"url":"//images.igdb.com/igdb/image/upload/t_thumb/wrong.jpg"}})",
+         R"({"name":"Portal","cover":{"url":"https://other.invalid/image.jpg"}})",
+         R"({"name":"Portal","cover":{"url":"//images.igdb.com/igdb/image/upload/t_thumb/invalid.jpg"}})",
+         R"({"name":"Portal","cover":null})", "bad JSON"}) {
+    ++games[0].app_id;
+    prepare(games, root, [&](const std::string &url) -> remote_fetch_result_t {
+      if (url.ends_with("/buckets/po.json")) return json_reply(R"({"1":{"name":"Portal"}})");
+      if (url.ends_with("/games/1.json")) return json_reply(record);
+      EXPECT_EQ(url, "https://images.igdb.com/igdb/image/upload/t_cover_big_2x/invalid.png");
+      return {remote_fetch_status::success, {0, 1, 2}};
+    });
+    EXPECT_TRUE(games[0].artwork_client_path.empty());
+  }
+  fs::remove_all(root);
+}
+
+TEST(SteamArtwork, LimitsOfflineShortcutRequests) {
+  using namespace platf::steam::artwork;
+  const auto root = test_root();
+  std::vector<platf::steam::game_t> games(10);
+  unsigned count = 0;
+  for (auto &game : games) {
+    game.app_id = 0x80000000U + count;
+    game.name = std::to_string(count++) + " games";
+  }
+  unsigned requests = 0;
+  prepare(games, root, [&](const std::string &) -> remote_fetch_result_t {
+    ++requests;
+    return {};
+  });
+  EXPECT_EQ(requests, 2U);
+  fs::remove_all(root);
+}

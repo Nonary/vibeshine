@@ -98,9 +98,14 @@ int main() {
   // With the setting off, cached Resume and Terminate tiles are refused.
   config::app_resume_terminate = false;
   for (const auto id : {remote_session::secondary_resume_id, remote_session::resume_id,
-                        remote_session::secondary_terminate_id, remote_session::terminate_id}) {
+                        remote_session::secondary_terminate_id, remote_session::terminate_id,
+                        2147483601, 2147483604}) {  // Legacy Resume and Terminate IDs.
     const auto result = route("viewer", id, 42);
     assert(result.status == 404 && result.message == turned_off);
+  }
+  for (const auto control : {control_e::resume, control_e::terminate}) {
+    const auto result = route("viewer", 0, 42, remote_session::synthetic_uuid(control));
+    assert(result.control == control && result.status == 404 && result.message == turned_off);
   }
   // A cached running-game copy and the Remote Input and Monitor tiles still work.
   auto result = route("viewer", running_copy, 42);
@@ -119,7 +124,9 @@ int main() {
   // A retained Remote Monitor can always be resumed, even with no game running.
   remote_gate_state.owner = {.role = remote_session::role_e::monitor, .retained = true};
   assert(route("viewer", remote_session::resume_id, 0).status == 0);
+  assert(route("viewer", remote_session::terminate_id, 42).status == 0);
   remote_gate_state = {};
+  assert(route("viewer", remote_session::terminate_id, 42).status == 404);
 
   // A removed built-in reports its own reason first.
   removed_controls = {control_e::input};
@@ -145,8 +152,10 @@ def fixture(source: str) -> str:
         return block.replace('      return;', '      return {tree.status, tree.message, ' + control + '};')
 
     return PREAMBLE + r'''
-outcome_t route(const std::string &client, int id, int current_appid) {
-  args_t args {{"appid", std::to_string(id)}};
+outcome_t route(const std::string &client, int id, int current_appid, const std::string &uuid = {}) {
+  args_t args;
+  if (id) args.emplace("appid", std::to_string(id));
+  if (!uuid.empty()) args.emplace("appuuid", uuid);
   tree_t tree;
   const identity_t request_identity {client};
 ''' + returning(launch_prefix, 'remote_session::control_e::none') + r'''

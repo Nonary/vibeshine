@@ -94,6 +94,9 @@ add_custom_target(generate_windows_versioninfo
             "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
             "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
             "-DPROJECT_VERSION_PRERELEASE=${PROJECT_VERSION_PRERELEASE}"
+            "-DPROJECT_BUILD_CHANNEL=${PROJECT_BUILD_CHANNEL}"
+            "-DPROJECT_STABLE_ANCHOR_TAG=$ENV{STABLE_ANCHOR_TAG}"
+            "-DPROJECT_STABLE_ANCHOR_COMMIT=$ENV{STABLE_ANCHOR_COMMIT}"
             -P "${CMAKE_SOURCE_DIR}/cmake/prep/emit_windows_versioninfo.cmake"
     COMMAND ${CMAKE_COMMAND} -E touch "${SUNSHINE_WINDOWS_VERSIONINFO_STAMP}"
     BYPRODUCTS
@@ -252,6 +255,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_base.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_output_monitor.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/hdr_converter.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/hdr_converter.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nv_truehdr.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nv_truehdr.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/rtx_hdr_policy.h"
@@ -339,6 +344,7 @@ list(PREPEND PLATFORM_LIBRARIES
         avrt
         cfgmgr32
         d3d11
+        bcrypt
         D3DCompiler
         dwmapi
         dxgi
@@ -377,8 +383,8 @@ if(SUNSHINE_ENABLE_PYROWAVE)
             "${CMAKE_SOURCE_DIR}/src/platform/windows/pyrowave_d3d11_core.h"
             "${CMAKE_SOURCE_DIR}/src/platform/windows/pyrowave_d3d11_core.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/windows/pyrowave_encode.cpp")
-    if(SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12)
-        list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12=1)
+    if(SUNSHINE_PYROWAVE_D3D12_CONVERSION)
+        list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_PYROWAVE_D3D12_CONVERSION=1)
         list(APPEND PLATFORM_LIBRARIES d3d12)
         list(APPEND PLATFORM_TARGET_FILES
                 "${CMAKE_SOURCE_DIR}/src/platform/windows/pyrowave_d3d12_conversion.h"

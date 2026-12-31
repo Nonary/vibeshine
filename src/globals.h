@@ -48,6 +48,9 @@ namespace mail {
   MAIL(video_packets);
   MAIL(audio_packets);
   MAIL(switch_display);
+#ifdef _WIN32
+  MAIL(recover_capture_display);  // Device ID accompanying an owned-display restart
+#endif
 
   // Local mail
   MAIL(touch_port);
@@ -57,5 +60,11 @@ namespace mail {
   MAIL(hdr);
   MAIL(dynamic_bitrate);  // Runtime encoder bitrate change (kbps), posted from the HTTP /bitrate handler
 #undef MAIL
+
+  // The main loop and HTTP teardown both view this process event without
+  // consuming it. Session-local shutdown events are independent.
+  inline safe::mail_raw_t::event_t<bool> process_shutdown_event() {
+    return man ? man->event<bool>(shutdown) : nullptr;
+  }
 
 }  // namespace mail

@@ -11,9 +11,12 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #ifdef SUNSHINE_STEAM_ARTWORK_NETWORK
   #include <curl/curl.h>
@@ -808,13 +811,152 @@ namespace platf::steam::artwork {
     return sync_to(source, cache_path(appdata, app_id));
   }
 
-  void prepare(std::vector<game_t> &games, const fs::path &appdata, remote_fetcher_t fetcher) {
+  namespace {
+    // Same public index as the web cover picker. Request a two-character
+    // bucket and public game/cover IDs, never any shortcut command fields.
+    constexpr std::string_view game_db = "https://raw.githubusercontent.com/LizardByte/GameDB/gh-pages/";
+
+    std::string search_bucket(std::string_view name) {
+      std::string bucket;
+      unsigned chars = 0;
+      for (unsigned char c : name) {
+        if ((c & 0xc0) == 0x80) continue;
+        if (++chars > 2) break;
+        if (c < 128 && std::isalnum(c)) bucket += static_cast<char>(std::tolower(c));
+      }
+      return bucket.empty() ? "@" : bucket;
+    }
+
+    std::string normalized_title(std::string_view name) {
+      std::string title;
+      bool space = false;
+      for (unsigned char c : name) {
+        if (std::isspace(c) || c == ':' || c == '-' || c == '_') {
+          space = !title.empty();
+        } else {
+          if (space) title += ' ';
+          space = false;
+          title += static_cast<char>(std::tolower(c));
+        }
+      }
+      return title;
+    }
+
+    nlohmann::json game_db_json(const std::string &resource, const remote_fetcher_t &fetch) {
+      const auto result = fetch(std::string(game_db) + resource + ".json");
+      if (result.status != remote_fetch_status::success || result.bytes.size() > max_remote_bytes) return {};
+      return nlohmann::json::parse(result.bytes, nullptr, false);
+    }
+
+    std::string db_title(const nlohmann::json &entry) {
+      const auto name = entry.find("name");
+      if (name == entry.end() || !name->is_string()) return {};
+      return normalized_title(name->get_ref<const std::string &>());
+    }
+
+    // Never follow a URL from the database. Rebuild a fixed IGDB URL from a
+    // simple image identifier, and validate the PNG before publishing it.
+    bool download_cover(const std::string &id, const std::string &title, const fs::path &output,
+                        const remote_fetcher_t &fetch) {
+      if (id.empty() || id.size() > 10 || id.find_first_not_of("0123456789") != std::string::npos) return false;
+      const auto record = game_db_json("games/" + id, fetch);
+      if (!record.is_object() || db_title(record) != title || !record.contains("cover")) return false;
+      const auto &cover = record.at("cover");
+      const auto url = cover.find("url");
+      if (url == cover.end() || !url->is_string()) return false;
+      std::string_view thumbnail = url->get_ref<const std::string &>();
+      if (thumbnail.starts_with("https:")) thumbnail.remove_prefix(6);
+      constexpr std::string_view prefix = "//images.igdb.com/igdb/image/upload/t_thumb/";
+      if (!thumbnail.starts_with(prefix) || !thumbnail.ends_with(".jpg")) return false;
+      const auto slug = thumbnail.substr(prefix.size(), thumbnail.size() - prefix.size() - 4);
+      if (slug.empty() || slug.size() > 64 || !std::all_of(slug.begin(), slug.end(), [](unsigned char c) {
+            return c < 128 && (std::isalnum(c) || c == '_' || c == '-');
+          })) return false;
+      const auto image = fetch("https://images.igdb.com/igdb/image/upload/t_cover_big_2x/" + std::string(slug) + ".png");
+      return image.status == remote_fetch_status::success && import_png(image.bytes, output);
+    }
+
+    void match_shortcuts(const std::map<std::string, std::vector<game_t *>> &pending,
+                         const fs::path &appdata, const remote_fetcher_t &fetch) {
+      // Don't multiply a network outage by the size of the library. The next
+      // sync resumes with uncached games rather than blocking indefinitely.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      unsigned failures = 0;
+      const auto exhausted = [&]() {
+        return failures >= 2 || std::chrono::steady_clock::now() >= deadline;
+      };
+      const remote_fetcher_t bounded_fetch = [&](const std::string &url) {
+        if (exhausted()) return remote_fetch_result_t {};
+        auto result = fetch(url);
+        if (result.status == remote_fetch_status::failed) ++failures;
+        return result;
+      };
+      // Read each bucket once per sync and discard it before moving on. Do
+      // not guess between remakes or pick the first partial name match.
+      for (const auto &[bucket, games] : pending) {
+        if (exhausted()) break;
+        const auto index = game_db_json("buckets/" + bucket, bounded_fetch);
+        std::unordered_map<std::string, std::string> matches;
+        if (index.is_object()) {
+          for (const auto &[id, entry] : index.items()) {
+            const auto [it, inserted] = matches.try_emplace(db_title(entry), id);
+            if (!inserted) it->second.clear();
+          }
+        }
+        for (auto *game : games) {
+          const auto title = normalized_title(game->name);
+          const auto output = cache_path(appdata, game->app_id);
+          const auto failure = output.string() + ".failed";
+          const auto match = matches.find(title);
+          const source_fingerprint_t origin {"gamedb:" + title};
+          if (match != matches.end() && download_cover(match->second, title, output, bounded_fetch)) {
+            write_meta(sidecar_path(output), origin);
+            game->artwork_client_path = output;
+            std::error_code ec;
+            fs::remove(failure, ec);
+          } else {
+            std::error_code ec;
+            fs::create_directories(output.parent_path(), ec);
+            write_meta(failure, origin);
+          }
+          if (exhausted()) return;
+        }
+      }
+    }
+  }  // namespace
+
+  void prepare(std::vector<game_t> &games, const fs::path &appdata, remote_fetcher_t fetcher,
+               bool match_shortcut_artwork) {
+    std::map<std::string, std::vector<game_t *>> pending;
     for (auto &game : games) {
       game.artwork_client_path.clear();
       auto source = !game.artwork_path.empty() ? game.artwork_path : game.boxart_path;
       if (!game.session_artwork_revision.empty()) {
         source = session_cover("steam", game.app_id, game.session_artwork_revision,
                                appdata / "covers" / ("steam_" + std::to_string(game.app_id) + "_local.png"));
+      }
+      if (is_shortcut(game.app_id)) {
+        // A custom Steam grid portrait wins at any resolution. Shortcut IDs
+        // have no store page and must never be queried on the Steam CDN.
+        if (!source.empty()) {
+          game.artwork_client_path = game.session_artwork_revision.empty() ?
+                                       sync(game.app_id, source, appdata).client_path : source;
+          if (!game.artwork_client_path.empty()) continue;
+        }
+        const auto title = normalized_title(game.name);
+        if (title.empty()) continue;
+        const auto cached = cache_path(appdata, game.app_id);
+        const source_fingerprint_t origin {"gamedb:" + title};
+        source_fingerprint_t previous;
+        if (read_meta(sidecar_path(cached), previous) && previous == origin && valid_png_bytes(read_bytes(cached))) {
+          game.artwork_client_path = cached;
+          continue;
+        }
+        if (!match_shortcut_artwork) continue;
+        const auto failure = cached.string() + ".failed";
+        if (recent_failure_marker(failure) && read_meta(failure, previous) && previous == origin) continue;
+        pending[search_bucket(title)].push_back(&game);
+        continue;
       }
       // Steam's local library_600x900.jpg is commonly 300x450. Never upscale
       // it: use the official fixed-origin 600x900 CDN asset when available,
@@ -851,5 +993,6 @@ namespace platf::steam::artwork {
         game.artwork_client_path = result.client_path;
       }
     }
+    if (!pending.empty()) match_shortcuts(pending, appdata, fetcher ? fetcher : fetch_remote);
   }
 }  // namespace platf::steam::artwork

@@ -42,7 +42,6 @@
 #include "config_key.h"
 #include "config_playnite.h"
 #include "config_lutris.h"
-#include "display_device.h"
 #include "display_helper_integration.h"
 #include "config_steam.h"
 #include "entry_handler.h"
@@ -69,9 +68,11 @@
 #endif
 
 #ifdef _WIN32
+  #include "display_device.h"
   #include "platform/windows/hotkey_manager.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/rtx_hdr_runtime.h"
+  #include "platform/windows/virtual_display.h"
 
   #include <shellapi.h>
   #include <Windows.h>
@@ -84,14 +85,6 @@
 
 namespace fs = std::filesystem;
 using namespace std::literals;
-
-#ifdef _WIN32
-namespace VDISPLAY {
-  bool is_virtual_display_output(const std::string &output_identifier);
-  bool is_virtual_display_selection(const std::string &output_identifier);
-  bool has_active_physical_display();
-}  // namespace VDISPLAY
-#endif
 
 #define CA_DIR "credentials"
 #define PRIVATE_KEY_FILE CA_DIR "/cakey.pem"
@@ -923,6 +916,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
     false,  // remote_monitor_mute_audio
@@ -967,7 +961,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    20,  // minimum_fps_target (0 = framerate)
+    20,  // minimum_fps_target (FPS; 0 uses the capture/encoder path fallback)
     true,  // wgc_pacing_smoothing
     true  // wgc_direct_encoder_input
   };
@@ -993,6 +987,9 @@ namespace config {
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
+
+    0,  // pacing_max_bitrate_kbps (0 = legacy 1 Gbps Ethernet assumption)
+    0,  // packetsize (0 = off)
   };
 
   nvhttp_t nvhttp {
@@ -1036,6 +1033,7 @@ namespace config {
 
     true,  // keyboard enabled
     true,  // mouse enabled
+    "auto",  // Windows keyboard and mouse input backend
     true,  // controller enabled
     true,  // always send scancodes
     true,  // high resolution scrolling
@@ -1075,7 +1073,7 @@ namespace config {
     #endif
 
     int default_min_log_level() {
-      if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+      if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
         return 1;
       }
       return 2;
@@ -1114,6 +1112,7 @@ namespace config {
     // Serverinfo, applist and launch read this from HTTP threads while a
     // configuration save may be resetting and rewriting `video`.
     std::atomic<bool> g_app_resume_terminate {true};
+    std::atomic<bool> g_pyrowave_high_priority {true};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
@@ -1127,6 +1126,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1158,6 +1158,10 @@ namespace config {
 
   bool get_app_resume_terminate() {
     return g_app_resume_terminate.load(std::memory_order_acquire);
+  }
+
+  bool get_pyrowave_high_priority() {
+    return g_pyrowave_high_priority.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1653,21 +1657,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -1723,6 +1727,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool pyrowave_high_priority = true;
+    bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -1733,6 +1739,7 @@ namespace config {
     int_between_f(vars, "nvenc_preset", video.nv.quality_preset, {1, 7});
     int_between_f(vars, "nvenc_vbv_increase", video.nv.vbv_percentage_increase, {0, 400});
     bool_f(vars, "nvenc_spatial_aq", video.nv.adaptive_quantization);
+    bool_f(vars, "nvenc_temporal_aq", video.nv.temporal_aq);
     generic_f(vars, "nvenc_split_encode", video.nv.split_encode_mode, nv::split_encode_mode_from_view);
     generic_f(vars, "nvenc_twopass", video.nv.two_pass, nv::twopass_from_view);
     bool_f(vars, "nvenc_h264_cavlc", video.nv.h264_cavlc);
@@ -1836,6 +1843,12 @@ namespace config {
     int_f(vars, "vk_rc_mode", video.vk.rc_mode);
 
     bool_f(vars, "rtx_hdr", video.rtx_hdr.enabled);
+    bool_f(vars, "rtx_hdr_desktop_always", video.rtx_hdr.desktop_always);
+#ifdef _WIN32
+    generic_f(vars, "hdr_provider", video.rtx_hdr.auto_hdr, [](std::string_view name) {
+      return name == "auto_hdr";
+    });
+#endif
     bool_f(vars, "rtx_hdr_force_sdr", video.rtx_hdr.force_sdr);
     int_between_f(vars, "rtx_hdr_sdr_brightness", video.rtx_hdr.sdr_brightness, {0, 100});
     int_between_f(vars, "rtx_hdr_contrast", video.rtx_hdr.contrast, {-100, 100});
@@ -1863,7 +1876,7 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     const auto virtual_display_mode_it = vars.find("virtual_display_mode");
-    const bool virtual_display_mode_specified =
+    [[maybe_unused]] const bool virtual_display_mode_specified =
       virtual_display_mode_it != vars.end() && !virtual_display_mode_it->second.empty();
     generic_f(vars, "virtual_display_mode", video.virtual_display_mode, virtual_display_mode_from_view);
 #ifdef _WIN32
@@ -1886,6 +1899,7 @@ namespace config {
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
+    bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
     bool_f(vars, "remote_monitor_disconnect_on_client_disconnect", video.remote_monitor_disconnect_on_client_disconnect);
@@ -2076,7 +2090,6 @@ namespace config {
     string_f(vars, "virtual_sink", audio.virtual_sink);
     bool_f(vars, "stream_audio", audio.stream);
     string_restricted_f(vars, "audio_format", audio.format, {"opus"sv, "ac3"sv, "eac3"sv});
-    bool_f(vars, "high_quality_audio", audio.high_quality_audio);
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
 
@@ -2141,9 +2154,11 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 255});
     vars.erase("pyrowave_send_rate_mbps");
     int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
+    int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
+    int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     int_between_f(vars, "video_max_batch_size_kb", stream.video_max_batch_size_kb, {0, 64});
     bool_f(vars, "pacing_batch_demand_limit", stream.pacing_batch_demand_limit);
     bool_f(vars, "host_adaptive_pacing", stream.host_adaptive_pacing);
@@ -2196,6 +2211,7 @@ namespace config {
 
     bool_f(vars, "mouse", input.mouse);
     bool_f(vars, "keyboard", input.keyboard);
+    string_restricted_f(vars, "keyboard_mouse_backend", input.keyboard_mouse_backend, {"auto"sv, "sendinput"sv, "vhf"sv});
     bool_f(vars, "controller", input.controller);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
@@ -2203,6 +2219,7 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
 
+    bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
     bool_f(vars, "notify_pre_releases", sunshine.notify_pre_releases);
     bool_f(vars, "system_tray", sunshine.system_tray);
 
@@ -2283,9 +2300,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2365,8 +2383,7 @@ namespace config {
     // Publish the completed timeout after configuration parsing and side effects succeed.
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
-    // Requests keep seeing the last completed value, never the reset default.
-    g_app_resume_terminate.store(app_resume_terminate, std::memory_order_release);
+    g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.
@@ -2374,9 +2391,12 @@ namespace config {
 #ifdef __linux__
     platf::rtx_hdr::notify_live_settings_changed();
 #endif
+    // Keep the previous value visible until all apply_config side effects succeed.
+    g_app_resume_terminate.store(app_resume_terminate, std::memory_order_release);
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2405,7 +2425,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2448,6 +2468,7 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
@@ -2547,6 +2568,8 @@ namespace config {
 #ifdef _WIN32
     std::optional<std::string> g_deferred_virtual_output_name_override;
     std::uint64_t g_deferred_virtual_output_override_lease {0};
+    std::optional<display_device::active_display_source_t> g_deferred_virtual_output_source;
+    std::uint64_t g_runtime_output_recovery_lease {0};
 #endif
 
     // Runtime config override map applied on top of config file values (not persisted).
@@ -2609,7 +2632,7 @@ namespace config {
 
 #ifdef _WIN32
     bool is_rtx_hdr_live_key(std::string_view key) {
-      return key == "rtx_hdr" ||
+      return key == "rtx_hdr" || key == "hdr_provider" || key == "rtx_hdr_desktop_always" ||
              key == "rtx_hdr_sdr_brightness" ||
              key == "rtx_hdr_contrast" ||
              key == "rtx_hdr_saturation" ||
@@ -2621,7 +2644,7 @@ namespace config {
       const std::unordered_map<std::string, std::string> &before,
       const std::unordered_map<std::string, std::string> &after
     ) {
-      for (const auto key : {"rtx_hdr"sv, "rtx_hdr_sdr_brightness"sv, "rtx_hdr_contrast"sv, "rtx_hdr_saturation"sv, "rtx_hdr_middle_gray"sv, "rtx_hdr_peak_brightness"sv}) {
+      for (const auto key : {"rtx_hdr"sv, "hdr_provider"sv, "rtx_hdr_desktop_always"sv, "rtx_hdr_sdr_brightness"sv, "rtx_hdr_contrast"sv, "rtx_hdr_saturation"sv, "rtx_hdr_middle_gray"sv, "rtx_hdr_peak_brightness"sv}) {
         const auto before_it = before.find(std::string(key));
         const auto after_it = after.find(std::string(key));
         if (before_it == before.end() && after_it == after.end()) {
@@ -2732,6 +2755,7 @@ namespace config {
         "nvenc_preset",
         "nvenc_twopass",
         "nvenc_spatial_aq",
+        "nvenc_temporal_aq",
         "nvenc_split_encode",
         "nvenc_vbv_increase",
         "nvenc_realtime_hags",
@@ -2763,6 +2787,10 @@ namespace config {
         "vk_tune",
         "vk_rc_mode",
         "rtx_hdr",
+        "rtx_hdr_desktop_always",
+#ifdef _WIN32
+        "hdr_provider",
+#endif
         "rtx_hdr_force_sdr",
         "rtx_hdr_sdr_brightness",
         "rtx_hdr_contrast",
@@ -2795,22 +2823,13 @@ namespace config {
     }
 
 #ifdef _WIN32
-    bool is_virtual_output_override(const std::optional<std::string> &output_name) {
-      if (!output_name || output_name->empty()) {
-        return false;
-      }
-      if (VDISPLAY::is_virtual_display_selection(*output_name)) {
-        return true;
-      }
-      return VDISPLAY::is_virtual_display_output(*output_name);
-    }
-
     struct deferred_virtual_output_reapply_worker_t {
       // `worker` is declared last so its destructor requests stop and joins
       // while the mutex/condition variable it uses are still alive.
       std::mutex mutex;
       std::condition_variable wake;
       bool shutdown_requested {false};
+      bool rescan_requested {false};
       std::jthread worker;
 
       ~deferred_virtual_output_reapply_worker_t() {
@@ -2853,8 +2872,9 @@ namespace config {
     ) {
       std::unique_lock<std::mutex> lock(worker.mutex);
       worker.wake.wait_for(lock, delay, [&] {
-        return worker.shutdown_requested || stop_token.stop_requested();
+        return worker.rescan_requested || worker.shutdown_requested || stop_token.stop_requested();
       });
+      worker.rescan_requested = false;
       return worker.shutdown_requested || stop_token.stop_requested();
     }
 
@@ -2975,6 +2995,7 @@ namespace config {
             return;
           }
         }
+        worker.rescan_requested = true;
       }
       worker.wake.notify_all();
     }
@@ -2991,6 +3012,9 @@ namespace config {
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+#ifdef _WIN32
+      g_deferred_virtual_output_source.reset();
+#endif
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3004,9 +3028,17 @@ namespace config {
 #ifdef _WIN32
       // Lock screen can black out external outputs. Defer virtual override only when we
       // have a usable physical fallback; otherwise keep virtual to avoid capture loss.
-      if (is_virtual_output_override(output_name) &&
-          platf::is_lock_screen_active() &&
+      std::set<std::string> device_ids;
+      if (!output_name->empty() && platf::is_lock_screen_active() &&
+          (VDISPLAY::is_virtual_display_selection(*output_name) ||
+           VDISPLAY::is_virtual_display_output(*output_name, &device_ids)) &&
           VDISPLAY::has_active_physical_display()) {
+        // Keep the identity from the same inventory that identified the virtual output.
+        if (device_ids.size() == 1) {
+          output_name = *device_ids.begin();
+        } else if (device_ids.size() > 1) {
+          g_deferred_virtual_output_source = display_device::active_display_source_for_display_name(*output_name, &device_ids);
+        }
         if (!g_deferred_virtual_output_name_override || *g_deferred_virtual_output_name_override != *output_name) {
           BOOST_LOG(info) << "Lock screen active; deferring virtual output override until unlock.";
         }
@@ -3172,6 +3204,9 @@ namespace config {
       g_deferred_virtual_output_override_lease = 0;
       cleared = true;
     }
+    if (cleared) {
+      g_deferred_virtual_output_source.reset();
+    }
 #endif
     return cleared;
   }
@@ -3209,6 +3244,56 @@ namespace config {
     return g_runtime_output_name_override;
   }
 
+#ifdef _WIN32
+  bool runtime_output_override_is_deferred(runtime_output_override_lease_t lease) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_deferred_virtual_output_name_override && g_deferred_virtual_output_override_lease == lease;
+  }
+
+  bool runtime_output_matches_deferred_source(const std::string &output_name, const display_device::active_display_source_t &source) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_runtime_output_name_override == output_name && g_deferred_virtual_output_source == source;
+  }
+
+  std::optional<display_device::active_display_source_t> runtime_output_deferred_source(const std::string &output_name) {
+    std::shared_lock lock(g_output_override_mutex);
+    return g_runtime_output_name_override == output_name ? g_deferred_virtual_output_source : std::nullopt;
+  }
+
+  std::optional<runtime_output_recovery_t> runtime_output_publication() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_runtime_output_name_override) {
+      return runtime_output_recovery_t {g_runtime_output_override_lease, *g_runtime_output_name_override};
+    }
+    return std::nullopt;
+  }
+
+  void request_runtime_output_recovery(runtime_output_override_lease_t lease) {
+    std::unique_lock lock(g_output_override_mutex);
+    if (lease && (lease == g_runtime_output_override_lease || lease == g_deferred_virtual_output_override_lease)) {
+      g_runtime_output_recovery_lease = lease;
+    }
+  }
+
+  std::optional<runtime_output_override_lease_t> deferred_runtime_output_recovery_lease() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_deferred_virtual_output_name_override && g_runtime_output_recovery_lease &&
+        g_deferred_virtual_output_override_lease == g_runtime_output_recovery_lease) {
+      return g_runtime_output_recovery_lease;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<runtime_output_recovery_t> published_runtime_output_recovery() {
+    std::shared_lock lock(g_output_override_mutex);
+    if (g_runtime_output_recovery_lease && g_runtime_output_override_lease == g_runtime_output_recovery_lease &&
+        g_runtime_output_name_override) {
+      return runtime_output_recovery_t {g_runtime_output_override_lease, *g_runtime_output_name_override};
+    }
+    return std::nullopt;
+  }
+#endif
+
   std::string get_active_output_name() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
     if (g_runtime_output_name_override) {
@@ -3243,6 +3328,8 @@ namespace config {
       const auto prev_dd_snapshot_exclude_devices = video.dd.snapshot_exclude_devices;
       const auto prev_dd_dummy_plug = video.dd.wa.dummy_plug_hdr10;
 #ifdef _WIN32
+      const auto prev_desktop_always = video.rtx_hdr.desktop_always;
+      const auto prev_auto_hdr = video.rtx_hdr.auto_hdr;
       const auto prev_rtx_hdr_enabled = video.rtx_hdr.enabled;
       const auto prev_rtx_hdr_sdr_brightness = video.rtx_hdr.sdr_brightness;
       const auto prev_rtx_hdr_contrast = video.rtx_hdr.contrast;
@@ -3287,6 +3374,8 @@ namespace config {
 #ifdef _WIN32
         const bool rtx_hdr_live_changed =
           prev_rtx_hdr_enabled != video.rtx_hdr.enabled ||
+          prev_auto_hdr != video.rtx_hdr.auto_hdr ||
+          prev_desktop_always != video.rtx_hdr.desktop_always ||
           prev_rtx_hdr_sdr_brightness != video.rtx_hdr.sdr_brightness ||
           prev_rtx_hdr_contrast != video.rtx_hdr.contrast ||
           prev_rtx_hdr_saturation != video.rtx_hdr.saturation ||
