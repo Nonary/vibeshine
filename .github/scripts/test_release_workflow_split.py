@@ -1202,7 +1202,7 @@ class WindowsWorkflowEfficiencyTest(unittest.TestCase):
             "mingw-w64-${{ matrix.toolchain }}-miniupnpc",
             "mingw-w64-${{ matrix.toolchain }}-ninja",
             "mingw-w64-${{ matrix.toolchain }}-nlohmann-json",
-            "mingw-w64-${{ matrix.toolchain }}-onevpl",
+            "mingw-w64-${{ matrix.toolchain }}-libvpl",
             "mingw-w64-${{ matrix.toolchain }}-openssl",
             "mingw-w64-${{ matrix.toolchain }}-opus",
             "mingw-w64-${{ matrix.toolchain }}-sqlite3",
