@@ -55,10 +55,13 @@ hot_finish = between(config, "      display_transition::apply(", "    } catch")
 assert config.count("g_remote_controls.store(") == 2
 assert startup.count("g_remote_controls.store(") == hot_finish.count("g_remote_controls.store(") == 1
 
-serverinfo = between(nvhttp, "    const auto remote_controls = config::get_remote_control_settings();", '    tree.put("root.currentgame"')
-applist = between(nvhttp, "    auto projection = remote_session::project(", "\n") + "\n"
-launch_gate = between(nvhttp, "      // Cached Resume and Terminate tiles follow the setting that hides them.", "      const auto decision = remote_session::dispatch(")
-terminate_check = between(nvhttp, "remote_session::requires_termination_confirmation(", ") {")
+# Match the request code itself so wrapping the calls or editing comments is harmless.
+serverinfo = between(nvhttp, "  void serverinfo(", '    tree.put("root.currentgame"')
+serverinfo = serverinfo[serverinfo.index("const auto remote_controls ="):]
+applist = between(nvhttp, "auto projection = remote_session::project(", ";") + ";\n"
+launch = nvhttp[nvhttp.index("  void launch("):]
+launch_gate = between(launch, "const auto remote_controls =", "const auto decision = remote_session::dispatch(")
+terminate_check = between(launch, "remote_session::requires_termination_confirmation(", ") {")
 for name, statement in {"serverinfo": serverinfo, "applist": applist, "launch": launch_gate}.items():
     # Each request path must read the published value, never the reset-in-progress config objects.
     assert statement.count("config::get_remote_control_settings()") == 1, name

@@ -125,8 +125,8 @@ TEST(RemoteSession, SecondaryClientsSeeTheBusyGameWithoutResumeOrTerminate) {
   ASSERT_EQ(observer.catalogue.size(), 4);
   EXPECT_EQ(observer.catalogue[0].id, 1);
   EXPECT_EQ(observer.catalogue[1].id, 42);
-  EXPECT_EQ(observer.catalogue[2].id, remote_session::input_id);
-  EXPECT_EQ(observer.catalogue[3].id, remote_session::monitor_id);
+  EXPECT_EQ(observer.catalogue[2].id, remote_session::secondary_input_id);
+  EXPECT_EQ(observer.catalogue[3].id, remote_session::secondary_monitor_id);
 
   EXPECT_FALSE(remote_session::exposes_active_game(caller("other"), game(), {}, false));
   EXPECT_TRUE(remote_session::exposes_active_game(caller("other"), game(), {}, false, false, false));
@@ -207,6 +207,22 @@ TEST(RemoteSession, HiddenResumeAndTerminateTilesAreRefused) {
   }
 }
 
+TEST(RemoteSession, HiddenControlsCannotReappearThroughConfiguredUuids) {
+  using remote_session::control_e;
+  const std::vector<remote_session::app_t> configured {
+    {1, "ordinary", "Resume", false},
+    {2, remote_session::synthetic_uuid(control_e::resume), "Custom resume", false},
+    {3, remote_session::synthetic_uuid(control_e::terminate), "Custom terminate", false},
+    {4, remote_session::synthetic_uuid(control_e::running_game), "Custom game copy", false},
+  };
+  const auto projection = remote_session::project(caller("other"), game(), {}, configured, false, false);
+  ASSERT_EQ(projection.catalogue.size(), 3);
+  EXPECT_EQ(projection.catalogue.front().uuid, "ordinary");
+  for (const auto &app : projection.catalogue) {
+    EXPECT_TRUE(remote_session::control_enabled(remote_session::identify(app.id, app.uuid), remote_session::role_e::none, false, false));
+  }
+}
+
 TEST(RemoteSession, InputTileSurvivesTeardownForBothGameOwnersAndSecondaryClients) {
   for (const auto &uuid : {"owner", "secondary"}) {
     for (const bool game_running : {false, true}) {
@@ -224,6 +240,21 @@ TEST(RemoteSession, InputTileSurvivesTeardownForBothGameOwnersAndSecondaryClient
       ASSERT_NE(after, after_cleanup.catalogue.end());
       EXPECT_EQ(before->id, after->id);
       EXPECT_EQ(before->uuid, after->uuid);
+    }
+  }
+}
+
+TEST(RemoteSession, TogglingGameControlsPreservesSecondaryRemoteTilesAcrossInputTeardown) {
+  const auto other = caller("secondary");
+  const auto before = remote_session::project(other, game(), {.role = remote_session::role_e::input}, {}, true, false);
+  const auto after = remote_session::project(other, game(), {}, {}, false, false);
+  const auto enabled = remote_session::project(other, game(), {}, {}, false);
+  ASSERT_EQ(after.catalogue.size(), 2);
+  for (const auto &tile : after.catalogue) {
+    for (const auto *projection : {&before, &enabled}) {
+      EXPECT_TRUE(std::any_of(projection->catalogue.begin(), projection->catalogue.end(), [&](const auto &candidate) {
+        return candidate.id == tile.id && candidate.uuid == tile.uuid && candidate.title == tile.title;
+      })) << tile.title;
     }
   }
 }
@@ -340,6 +371,7 @@ TEST(RemoteSession, CatalogueTransitionsDoNotDuplicateMoonlightRows) {
     remote_session::project(caller("other"), {}, {}, configured, false),
     remote_session::project(caller("owner"), game(), {}, configured, false),
     remote_session::project(caller("other"), game(), {}, configured, false),
+    remote_session::project(caller("other"), game(), {}, configured, false, false),
     remote_session::project(caller("other"), game(), {}, configured, true),
     remote_session::project(caller("other"), {}, {.role = remote_session::role_e::input}, configured, true),
     remote_session::project(caller("other"), game(), {.role = remote_session::role_e::input}, configured, true),

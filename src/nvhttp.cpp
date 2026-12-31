@@ -4625,7 +4625,14 @@ namespace nvhttp {
       .app = current_app ? remote_session::app_t {static_cast<std::int32_t>(util::from_view(current_app->id)), current_app->uuid, current_app->name, false} : remote_session::app_t {},
     };
     const auto remote_gate = remote_role_gate_snapshot_for_client(identity.uuid);
-    auto projection = remote_session::project(caller, game, remote_gate.owner, remote_configured_apps, remote_gate.active, config::get_remote_control_settings().app_resume_terminate);
+    auto projection = remote_session::project(
+      caller,
+      game,
+      remote_gate.owner,
+      remote_configured_apps,
+      remote_gate.active,
+      config::get_remote_control_settings().app_resume_terminate
+    );
     // An existing input owner retains its reconnect tile; disconnect and
     // resume controls remain independent of launch tile visibility.
     const bool input_removed = system_remote_app_removed(remote_session::control_e::input);

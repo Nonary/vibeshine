@@ -290,8 +290,9 @@ namespace remote_session {
         for (const auto &configured_app : configured) uuids.push_back(configured_app.uuid);
         if (!monitor_profile_uuid_error(app.uuid, uuids).empty()) return false;
       }
-      const auto control = identify(0, app.uuid);
-      return app.catalogue_visible && control != control_e::input && control != control_e::monitor &&
+      // Launch resolves fixed control UUIDs before configured applications.
+      // Only the projection below may add these actions to the catalogue.
+      return app.catalogue_visible && identify(0, app.uuid) == control_e::none &&
              (app.monitor_profile || !reserved_name(app.title));
     });
     if (owner.role == role_e::monitor) {
@@ -315,26 +316,8 @@ namespace remote_session {
       });
       return result;
     }
-    // Moonlight refreshes the catalogue before asynchronous input teardown
-    // completes, then caches it. Keep the owner's Remote Input tile visible
-    // so leaving a stream does not remove its reconnect entry.
-    if (!game.running && !remote_sessions_active && owner.role == role_e::none) {
-      result.catalogue = std::move(visible_configured);
-      result.catalogue.push_back(synthetic(control_e::input));
-      result.catalogue.push_back(synthetic(control_e::monitor));
-      return result;
-    }
-    if (owns_game(caller, game) || (game.running && !resume_terminate_enabled(resume_terminate, remote_sessions_active))) {
-      // With Resume/Terminate off, other clients see the real busy game, as
-      // its owner does, and resume or quit it through Moonlight's own controls.
-      result.free = false;
-      result.current_game = game.app.id;
-      result.catalogue = visible_configured;
-      result.catalogue.push_back(synthetic(control_e::input));
-      result.catalogue.push_back(synthetic(control_e::monitor));
-      return result;
-    }
-    if (game.running) {
+    const bool secondary = game.running && !owns_game(caller, game);
+    if (secondary && resume_terminate_enabled(resume_terminate, remote_sessions_active)) {
       // Secondary clients are told the host is free so they can choose any
       // configured app. Keep that complete catalogue, but add a distinct,
       // resume-only copy of the active game at the front. The configured copy
@@ -345,13 +328,16 @@ namespace remote_session {
         prioritized_secondary_control(control_e::terminate),
       };
       result.catalogue.insert(result.catalogue.end(), visible_configured.begin(), visible_configured.end());
-      result.catalogue.push_back(prioritized_secondary_control(control_e::input));
-      result.catalogue.push_back(prioritized_secondary_control(control_e::monitor));
-      return result;
+    } else {
+      result.free = !game.running;
+      if (game.running) result.current_game = game.app.id;
+      result.catalogue = std::move(visible_configured);
     }
-    result.catalogue = visible_configured;
-    result.catalogue.push_back(synthetic(control_e::input));
-    result.catalogue.push_back(synthetic(control_e::monitor));
+    // Moonlight can cache the list before asynchronous input teardown ends.
+    // Keep the reconnect IDs and sort order stable when the pair disappears.
+    const auto remote_tile = secondary ? prioritized_secondary_control : synthetic;
+    result.catalogue.push_back(remote_tile(control_e::input));
+    result.catalogue.push_back(remote_tile(control_e::monitor));
     return result;
   }
 
