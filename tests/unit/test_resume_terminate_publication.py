@@ -410,6 +410,9 @@ int main() {
   check(scenarios.front(), true);
   config::load_at_startup({{"app_resume_terminate", "false"}});
   check(scenarios.front(), false);
+  // /serverinfo also serves public HTTP discovery. It must not disclose the
+  // active application's ID and UUID to callers without a paired identity.
+  assert(!remote_session::exposes_active_game({}, running_game, {}, false, false, false));
 
   // A previously deferred save is on disk, but must not become live just
   // because the user toggles catalogue entries in a separate PATCH.

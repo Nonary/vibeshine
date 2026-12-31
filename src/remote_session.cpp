@@ -270,7 +270,7 @@ namespace remote_session {
     const bool replacement_confirmation_active,
     const bool resume_terminate
   ) {
-    if (!game.running) return false;
+    if (!game.running || !caller.paired) return false;
     if (replacement_confirmation_active) return true;
     // Every client sees the busy game when Resume/Terminate is off, unless
     // remote sessions are active and Moonlight's Quit would be refused.

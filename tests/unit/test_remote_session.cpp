@@ -130,7 +130,8 @@ TEST(RemoteSession, SecondaryClientsSeeTheBusyGameWithoutResumeOrTerminate) {
 
   EXPECT_FALSE(remote_session::exposes_active_game(caller("other"), game(), {}, false));
   EXPECT_TRUE(remote_session::exposes_active_game(caller("other"), game(), {}, false, false, false));
-  EXPECT_TRUE(remote_session::exposes_active_game({}, game(), {}, false, false, false));
+  // Public HTTP discovery and unpaired HTTPS clients have no client identity.
+  EXPECT_FALSE(remote_session::exposes_active_game({}, game(), {}, false, false, false));
   EXPECT_FALSE(remote_session::exposes_active_game({}, {}, {}, false, false, false));
   // A client attached as Remote Input or Remote Monitor keeps the free view.
   EXPECT_FALSE(remote_session::exposes_active_game(caller("other"), game(), {.role = remote_session::role_e::input}, true, false, false));
