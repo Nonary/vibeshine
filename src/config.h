@@ -566,6 +566,8 @@ namespace config {
   // and before this apply dispatches REVERT. It cannot veto REVERT and must not
   // recursively enter the configuration gate.
   void apply_config_now(const display_transition::before_mutation_f &before_display_mutation = {});
+  // Publish a visibility-only save without installing deferred stream settings.
+  void apply_app_resume_terminate_now(std::string_view saved_config);
   void mark_deferred_reload();
   void maybe_apply_deferred();
 

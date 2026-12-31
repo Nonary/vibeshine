@@ -4,8 +4,8 @@
 Compiles the production reset helper, remote control parser and publication,
 hot-apply lock entry, display transition, and remote_session decisions. Runs
 the nvhttp busy-state check, catalogue projection and cached-tile launch gate.
-HTTP transport, the rest of configuration parsing, file I/O and display side
-effects are not compiled. Unrelated config fields are value-initialized.
+Exercises the save decision with in-memory files. HTTP transport, JSON and
+display side effects are not compiled. Unrelated config fields are value-initialized.
 
 Deterministic pauses check every stage of an apply that overlaps a request:
 requests never wait for the apply write gate and never see the reset default
@@ -20,8 +20,9 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
 compiler = sys.argv[2] if len(sys.argv) > 2 else "c++"
-config = (root / "src/config.cpp").read_text()
-nvhttp = (root / "src/nvhttp.cpp").read_text()
+config = (root / "src/config.cpp").read_text(encoding="utf-8")
+nvhttp = (root / "src/nvhttp.cpp").read_text(encoding="utf-8")
+http = (root / "src/confighttp.cpp").read_text(encoding="utf-8")
 
 
 def between(source, start, end):
@@ -39,6 +40,13 @@ def function(source, first):
     raise ValueError("unterminated function")
 
 
+hot_policy = function(http, "    bool is_rtx_hdr_live_key(") + function(http, "    bool can_hot_apply_during_session(")
+save = function(http, "  static void save_and_apply_config(")
+post = function(http, "  void saveConfig(")
+removed_keys = between(post, "      const auto previous = config::parse_config(", "      save_and_apply_config(")
+for handler in (post, function(http, "  void patchConfig(")):
+    assert "save_and_apply_config(" in handler
+parser = between(config, "  bool endline(char ch)", "  void string_f(")
 publication_state = between(config, "    std::atomic<remote_control_settings_t> g_remote_controls", "\n") + "\n"
 getter = function(config, "  remote_control_settings_t get_remote_control_settings() {")
 reset = function(config, "    void reset_runtime_config_to_defaults() {")
@@ -52,7 +60,8 @@ startup = between(config, "      const auto remote_controls = apply_config(", " 
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
 hot_install = between(config, "      remote_control_settings_t remote_controls;", "        if (sunshine.session_history_enabled")
 hot_finish = between(config, "      display_transition::apply(", "    } catch")
-assert config.count("g_remote_controls.store(") == 2
+toggle_apply = function(config, "  void apply_app_resume_terminate_now(")
+assert config.count("g_remote_controls.store(") == 3
 assert startup.count("g_remote_controls.store(") == hot_finish.count("g_remote_controls.store(") == 1
 
 # Match the request code itself so wrapping the calls or editing comments is harmless.
@@ -71,6 +80,8 @@ launch_gate = launch_gate.replace("        return;\n", "        return false;\n"
 
 program = r'''
 #include "src/config.h"
+#include "src/config_key.h"
+#include "src/utility.h"
 #include "src/remote_session.h"
 #include <algorithm>
 #include <atomic>
@@ -80,8 +91,10 @@ program = r'''
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -89,6 +102,7 @@ program = r'''
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#define BOOST_LOG(level) std::cerr
 using namespace std::literals;
 // Scheduling hooks are fixture-only. Production has no hooks or extra locks.
 std::function<void(int)> apply_test_hook = [](int) {};
@@ -106,7 +120,7 @@ frame_limiter_t frame_limiter {}, default_frame_limiter {};
 rtss_t rtss {}, default_rtss {};
 lossless_scaling_t lossless_scaling {}, default_lossless_scaling {};
 sunshine_t sunshine {}, default_sunshine {};
-''' + reset + helpers + to_bool + bool_f + r'''
+''' + reset + parser + helpers + to_bool + bool_f + r'''
 // The production entry calls the full production reset before this option block.
 ''' + apply_entry + r'''
   (void) control_peer_timeout;
@@ -133,6 +147,46 @@ bool has_active_stream_sessions() { return active_stream; }
 ''' + hot_finish + r'''
     apply_test_hook(6); // published while the writer still holds the gate
   }
+bool deferred = false;
+void mark_deferred_reload() { deferred = true; }
+std::unordered_map<std::string, std::string> command_line_overrides;
+void merge_config_overrides(std::unordered_map<std::string, std::string> &vars,
+                            const std::unordered_map<std::string, std::string> &overrides) {
+  for (const auto &[key, value] : overrides) vars[key] = value;
+}
+''' + toggle_apply + r'''
+}
+using config::has_active_stream_sessions;
+namespace file_handler {
+std::string persisted;
+bool fail_write = false;
+std::string read_file(const char *) { return persisted; }
+int write_file(const char *, const std::string &contents) {
+  if (fail_write) return -1;
+  persisted = contents;
+  config::fixture_hot_vars = config::parse_config(contents);
+  return 0;
+}
+}
+namespace nlohmann { using json = std::unordered_map<std::string, bool>; }
+using resp_https_t = nlohmann::json *;
+using req_https_t = int;
+void bad_request(resp_https_t response, req_https_t, const char *) { (*response)["status"] = false; }
+void send_response(resp_https_t response, nlohmann::json output) { *response = std::move(output); }
+#ifdef _WIN32
+void reconcile_vulkan_hdr_layer_from_body(const nlohmann::json &) {}
+#endif
+''' + hot_policy + save + r'''
+// The HTTP adapters supply the serialized file after merging a PATCH, or
+// the replacement file for POST. Include removed keys only for POST.
+auto save_settings(std::set<std::string> changed_keys, const std::string &contents, bool replace = false) {
+  nlohmann::json response;
+  const std::string config_file = "fixture";
+  if (replace) {
+''' + removed_keys + r'''
+  }
+  save_and_apply_config(&response, 0, {}, config_file, contents, changed_keys);
+  return response;
 }
 
 struct tree_t {
@@ -311,7 +365,7 @@ void overlap(int stage, bool before, const std::optional<std::string> &next, boo
 }
 
 // Free-running applies race request threads across every scenario.
-std::uint64_t hammer(const std::vector<std::string> &values, bool either, int applies) {
+std::uint64_t hammer(const std::vector<std::string> &values, bool either, int applies, bool toggle_only = false) {
   constexpr int reader_count = 3;
   std::atomic_bool run {true};
   std::atomic<int> ready {0};
@@ -322,7 +376,12 @@ std::uint64_t hammer(const std::vector<std::string> &values, bool either, int ap
       bool counted = false;
       for (std::size_t i = r; run.load(std::memory_order_acquire); ++i) {
         const auto &scenario = scenarios[i % scenarios.size()];
-        check_snapshot();
+        if (toggle_only) {
+          const auto settings = config::get_remote_control_settings();
+          assert(settings.confirm_app_replacement && !settings.terminate_on_first_request);
+        } else {
+          check_snapshot();
+        }
         if (either) check_either(scenario);
         else check(scenario, false);
         reads.fetch_add(1, std::memory_order_relaxed);
@@ -334,7 +393,11 @@ std::uint64_t hammer(const std::vector<std::string> &values, bool either, int ap
     });
   }
   while (ready.load(std::memory_order_acquire) != reader_count) std::this_thread::yield();
-  for (int i = 0; i != applies; ++i) apply(values[i % values.size()]);
+  for (int i = 0; i != applies; ++i) {
+    const auto &value = values[i % values.size()];
+    if (toggle_only) config::apply_app_resume_terminate_now("app_resume_terminate = " + value);
+    else apply(value);
+  }
   run.store(false, std::memory_order_release);
   for (auto &reader : readers) reader.join();
   assert(reads.load() > 0);
@@ -347,6 +410,41 @@ int main() {
   check(scenarios.front(), true);
   config::load_at_startup({{"app_resume_terminate", "false"}});
   check(scenarios.front(), false);
+
+  // A previously deferred save is on disk, but must not become live just
+  // because the user toggles catalogue entries in a separate PATCH.
+  const std::string pending = "remote_monitor_terminate_on_first_request = true\n";
+  const std::string enabled = "app_resume_terminate = true\n";
+  const std::string disabled = "app_resume_terminate = false\n";
+  const std::set<std::string> toggle {"app_resume_terminate"};
+  assert(save_settings({"remote_monitor_terminate_on_first_request"}, pending).at("deferred"));
+  config::video.qp = 42;
+  file_handler::fail_write = true;
+  assert(!save_settings(toggle, pending + enabled).at("status"));
+  check(scenarios.front(), false);
+  file_handler::fail_write = false;
+  assert(save_settings(toggle, pending + enabled).at("appliedNow"));
+  check(scenarios.front(), true);
+  assert(!config::get_remote_control_settings().terminate_on_first_request);
+  assert(save_settings(toggle, pending + disabled).at("appliedNow"));
+  check(scenarios.front(), false);
+  assert(save_settings(toggle, pending).at("appliedNow"));
+  check(scenarios.front(), true);
+  config::command_line_overrides = {{"app_resume_terminate", "off"}};
+  assert(save_settings(toggle, pending + enabled).at("appliedNow"));
+  check(scenarios.front(), false);
+  config::command_line_overrides.clear();
+  assert(config::video.qp == 42 && config::deferred);
+  assert(!config::get_remote_control_settings().terminate_on_first_request);
+
+  // Replacing the file also removes a deferred setting, so the toggle must
+  // wait for the full reload. Dropping just the toggle restores its default.
+  assert(save_settings(toggle, enabled, true).at("deferred"));
+  check(scenarios.front(), false);
+  assert(save_settings({}, "", true).at("appliedNow"));
+  check(scenarios.front(), true);
+  assert(save_settings({"port", "app_resume_terminate"}, disabled + "port = 1234\n").at("restartRequired"));
+  check(scenarios.front(), true);
 
   // Confirmation rules can also be configured independently of visibility.
   const auto &gate = scenarios.front().remote_gate;
@@ -403,6 +501,9 @@ int main() {
   apply("false");
   const auto steady = hammer({"false", "no"}, false, 5000);
   const auto toggling = hammer({"true", "false"}, true, 5000);
+  apply("true");
+  const auto patches = hammer({"false", "true"}, true, 5000, true);
+  std::printf("toggle-only reads=%llu\n", (unsigned long long) patches);
   std::printf("steady reads=%llu toggling reads=%llu\n", (unsigned long long) steady, (unsigned long long) toggling);
 }
 '''
@@ -439,7 +540,7 @@ with tempfile.TemporaryDirectory(prefix="resume-terminate-publication-") as dire
     src = pathlib.Path(directory) / "test.cpp"
     remote_session = pathlib.Path(directory) / "remote_session.o"
     binary = pathlib.Path(directory) / "test"
-    src.write_text(program)
+    src.write_text(program, encoding="utf-8")
     common = [compiler, "-std=c++23", "-O1", "-pthread", *sanitizer, "-I", str(root)]
     # Production remote_session.cpp builds with the project's own warning set.
     subprocess.run([*common, "-c", str(root / "src/remote_session.cpp"), "-o", str(remote_session)], check=True)

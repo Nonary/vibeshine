@@ -2555,7 +2555,7 @@ namespace config {
   // Hot-reload manager
   namespace {
     std::atomic<bool> g_deferred_reload {false};
-    std::mutex g_apply_mutex;  // serialize apply_config_now()
+    std::mutex g_apply_mutex;  // serialize full and visibility-only applies
     std::shared_mutex g_apply_gate;  // writers=apply; readers=session start/resume
     std::shared_mutex g_output_override_mutex;
     std::optional<std::string> g_runtime_output_name_override;
@@ -3296,6 +3296,20 @@ namespace config {
       return *g_runtime_output_name_override;
     }
     return video.output_name;
+  }
+
+  void apply_app_resume_terminate_now(std::string_view saved_config) {
+    // Only the command line can override this host setting. Keep both live
+    // confirmation rules, even if a previous PATCH has deferred new values.
+    auto vars = parse_config(saved_config);
+    merge_config_overrides(vars, command_line_overrides);
+    bool enabled = remote_control_settings_t {}.app_resume_terminate;
+    bool_f(vars, "app_resume_terminate", enabled);
+
+    std::lock_guard lock(g_apply_mutex);
+    auto controls = get_remote_control_settings();
+    controls.app_resume_terminate = enabled;
+    g_remote_controls.store(controls, std::memory_order_release);
   }
 
   void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {

@@ -3134,6 +3134,69 @@ namespace confighttp {
   }
 #endif
 
+  static std::string config_file_snapshot() {
+    // A concurrent full apply temporarily resets sunshine, including the path.
+    auto gate = config::acquire_apply_read_gate();
+    return config::sunshine.config_file;
+  }
+
+  static void save_and_apply_config(
+    resp_https_t response,
+    req_https_t request,
+    [[maybe_unused]] const nlohmann::json &body,
+    const std::string &config_file,
+    const std::string &contents,
+    const std::set<std::string> &changed_keys
+  ) {
+    if (file_handler::write_file(config_file.c_str(), contents) != 0) {
+      bad_request(response, request, "Could not save the configuration file");
+      return;
+    }
+
+#ifdef _WIN32
+    reconcile_vulkan_hdr_layer_from_body(body);
+#endif
+
+    // Detect restart-required keys
+    static const std::set<std::string> restart_required_keys = {
+      "port",
+      "address_family",
+      "upnp",
+      "pkey",
+      "cert"
+    };
+    bool restart_required = false;
+    for (const auto &k : changed_keys) {
+      if (restart_required_keys.count(k)) {
+        restart_required = true;
+        break;
+      }
+    }
+
+    bool applied_now = false;
+    bool deferred = false;
+    if (!restart_required) {
+      if (changed_keys.size() == 1 && changed_keys.contains("app_resume_terminate")) {
+        config::apply_app_resume_terminate_now(contents);
+        applied_now = true;
+      } else if (can_hot_apply_during_session(changed_keys) || !has_active_stream_sessions()) {
+        // Apply immediately
+        config::apply_config_now();
+        applied_now = true;
+      } else {
+        config::mark_deferred_reload();
+        deferred = true;
+      }
+    }
+
+    nlohmann::json output_tree;
+    output_tree["status"] = true;
+    output_tree["appliedNow"] = applied_now;
+    output_tree["deferred"] = deferred;
+    output_tree["restartRequired"] = restart_required;
+    send_response(response, output_tree);
+  }
+
   void saveConfig(resp_https_t response, req_https_t request) {
     if (!check_content_type(response, request, "application/json")) {
       return;
@@ -3149,7 +3212,6 @@ namespace confighttp {
     try {
       // TODO: Input Validation
       std::stringstream config_stream;
-      nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
       normalize_adapter_config_pair(input_tree);
       std::set<std::string> changed_keys;
@@ -3163,47 +3225,14 @@ namespace confighttp {
         // we should migrate the config file to straight json and get rid of all this nonsense
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
-
-#ifdef _WIN32
-      reconcile_vulkan_hdr_layer_from_body(input_tree);
-#endif
-
-      // Detect restart-required keys
-      static const std::set<std::string> restart_required_keys = {
-        "port",
-        "address_family",
-        "upnp",
-        "pkey",
-        "cert"
-      };
-      bool restart_required = false;
-      for (const auto &k : changed_keys) {
-        if (restart_required_keys.count(k)) {
-          restart_required = true;
-          break;
-        }
+      // POST replaces the whole file. Count omitted settings as changes
+      // when deciding whether the save can take effect during a stream.
+      const auto config_file = config_file_snapshot();
+      const auto previous = config::parse_config(file_handler::read_file(config_file.c_str()));
+      for (const auto &entry : previous) {
+        changed_keys.insert(entry.first);
       }
-
-      bool applied_now = false;
-      bool deferred = false;
-
-      if (!restart_required) {
-        if (can_hot_apply_during_session(changed_keys) || !has_active_stream_sessions()) {
-          // Apply immediately
-          config::apply_config_now();
-          applied_now = true;
-        } else {
-          config::mark_deferred_reload();
-          deferred = true;
-        }
-      }
-
-      output_tree["status"] = true;
-      output_tree["appliedNow"] = applied_now;
-      output_tree["deferred"] = deferred;
-      output_tree["restartRequired"] = restart_required;
-      send_response(response, output_tree);
+      save_and_apply_config(response, request, input_tree, config_file, config_stream.str(), changed_keys);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SaveConfig: "sv << e.what();
       bad_request(response, request, e.what());
@@ -3229,7 +3258,6 @@ namespace confighttp {
     std::stringstream ss;
     ss << request->content.rdbuf();
     try {
-      nlohmann::json output_tree;
       nlohmann::json patch_tree = nlohmann::json::parse(ss);
       if (!patch_tree.is_object()) {
         bad_request(response, request, "PATCH body must be a JSON object");
@@ -3237,9 +3265,9 @@ namespace confighttp {
       }
       normalize_adapter_config_patch(patch_tree);
 
-      // Load existing config into a map
+      const auto config_file = config_file_snapshot();
       std::unordered_map<std::string, std::string> current = config::parse_config(
-        file_handler::read_file(config::sunshine.config_file.c_str())
+        file_handler::read_file(config_file.c_str())
       );
 
       // Track which keys are being modified to detect restart requirements
@@ -3272,46 +3300,7 @@ namespace confighttp {
       for (const auto &kv : current) {
         config_stream << kv.first << " = " << kv.second << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
-
-#ifdef _WIN32
-      reconcile_vulkan_hdr_layer_from_body(patch_tree);
-#endif
-
-      // Detect restart-required keys
-      static const std::set<std::string> restart_required_keys = {
-        "port",
-        "address_family",
-        "upnp",
-        "pkey",
-        "cert"
-      };
-      bool restart_required = false;
-      for (const auto &k : changed_keys) {
-        if (restart_required_keys.count(k)) {
-          restart_required = true;
-          break;
-        }
-      }
-
-      bool applied_now = false;
-      bool deferred = false;
-      if (!restart_required) {
-        if (can_hot_apply_during_session(changed_keys) || !has_active_stream_sessions()) {
-          // Apply immediately
-          config::apply_config_now();
-          applied_now = true;
-        } else {
-          config::mark_deferred_reload();
-          deferred = true;
-        }
-      }
-
-      output_tree["status"] = true;
-      output_tree["appliedNow"] = applied_now;
-      output_tree["deferred"] = deferred;
-      output_tree["restartRequired"] = restart_required;
-      send_response(response, output_tree);
+      save_and_apply_config(response, request, patch_tree, config_file, config_stream.str(), changed_keys);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "PatchConfig: "sv << e.what();
       bad_request(response, request, e.what());
